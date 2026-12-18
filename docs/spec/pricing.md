@@ -11,7 +11,7 @@ Generic mechanics for turning measurements into priced amounts: dimensional rate
 ```ts
 interface RateCard {
   id: RateCardId;
-  version: string; // opaque; changes whenever any entry changes
+  version: string; // opaque; (id, version) names one immutable card
   effectiveFrom: Instant; // inclusive
   effectiveTo?: Instant; // exclusive
   currency: string;
@@ -29,6 +29,7 @@ interface RateEntry {
 }
 ```
 
+- **Identity.** A card's `(id, version)` names immutable pricing rules: any change to any field (entries, `required`, dates, currency, basis) needs a new version. `validateRateCards(cards)` rejects two cards with the same id and version that differ in any field with `RateCardConflict`. A priced amount's `rateCard` reference therefore always identifies the rules that produced it.
 - **Validation** (`validateRateCard`): ids and decimals valid, `per` a positive power of ten (so every price is an exact decimal), `unitPrice ≥ 0`, `effectiveTo > effectiveFrom` when present, no two entries for the same meter with identical `match`, and every `required` meter billed by some entry. Two entries for one meter where neither `match` is a subset of the other and both could match one activity (overlapping keys with compatible values) are rejected as `AmbiguousRate`, because specificity cannot order them.
 - **Selection.** For a measurement of meter M with dimensions D, the applicable entries are those for M whose `match` ⊆ D. The most specific (most keys) wins. No applicable entry → the measurement is unpriced.
 - **Effective dating.** A card applies to an activity when `effectiveFrom ≤ occurredAt < effectiveTo`. `selectCard(cards, occurredAt)` picks the applicable card with the latest `effectiveFrom`; two applicable cards with the same `effectiveFrom` are an `AmbiguousRate` error.
@@ -39,11 +40,11 @@ interface RateEntry {
 
 - The card **bills** the meters that appear in at least one of its entries. Measurements of other meters are ignored (a card that bills billable minutes ignores wall minutes).
 - `required` lists the billed meters every priced activity must measure (input and output tokens for a model card). A billed meter that is not required and is absent counts as zero (cached input on a request that had none). A required meter that is absent makes the cost unknown: the source did not see it, which is not the same as zero.
-- Every required meter present, and every present billed measurement has an applicable entry → `{ kind: 'priced', amounts: [{ amount: Σ quantity × unitPrice / per, currency, basis: card.basis, rateCard: { id, version } }] }`. Because `per` is a power of ten the amount is exact; pricing never rounds.
-- A required meter absent, a present billed measurement with no applicable entry (its dimensions match none), or no billed measurement at all → `{ kind: 'unknown', reason }` naming the meters. A partial price is never returned as if it were the whole cost.
+- At least one billed measurement present, every required meter present, and every present billed measurement has an applicable entry → `{ kind: 'priced', amounts: [{ amount: Σ quantity × unitPrice / per, currency, basis: card.basis, rateCard: { id, version } }] }`. Because `per` is a power of ten the amount is exact; pricing never rounds.
+- Otherwise (no billed measurement present, a required meter absent, or a present billed measurement with no applicable entry) → `{ kind: 'unknown', reason }` naming the meters. A partial price is never returned as if it were the whole cost.
 - A card outside its effective dates throws `RateCardNotEffective`.
 
-_Example._ Card: `input` tokens at 3 per 1 000 000 when `model = m1`; `output` at 15 per 1 000 000 when `model = m1`; both required. Activity: 1 200 input, 300 output, `model = m1`. Cost: 0.0036 + 0.0045 = 0.0081. The same activity with no `output` measurement: unknown, naming `output`.
+_Example._ Card: `input` tokens at 3 per 1 000 000 when `model = m1`; `output` at 15 per 1 000 000 when `model = m1`; both required. Activity: 1 200 input, 300 output, `model = m1`. Cost: 0.0036 + 0.0045 = 0.0081. The same activity with no `output` measurement: unknown, naming `output`. A card whose only meter is optional, on an activity that measures nothing it bills: unknown (nothing to price is not a price of zero).
 
 ## 4. Derived meters
 

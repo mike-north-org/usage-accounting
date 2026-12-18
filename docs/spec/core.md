@@ -131,11 +131,11 @@ A line is **committed** once its revision 0 is in its home ledger. A line that i
 
 ### 5.3 Recording
 
-`source.record(input)` where `input` is the facts plus `id`, optional `aliases` and `hints: AttributionHint[]` (possibly empty). The handle's authority (12.2) applies first: `id` and every alias must be in the handle's namespaces, and every evidence ref's `source` must be one of the handle's sources, else `OutsideAuthority`.
+`source.record(input)` where `input` is the facts plus `id`, optional `aliases` and `hints: AttributionHint[]` (possibly empty). The handle's authority (12.2) applies first: `id`, every alias and every hint's `kind` must be in the handle's namespaces, and every evidence ref's `source` must be one of the handle's sources, else `OutsideAuthority`. A handle therefore cannot present another package's hints.
 
 1. **Validate** the facts (sections 4 and 5.1). Invalid input throws and touches no port.
 2. **Look up** every key in the identity index. Keys mapped to two or more lines → `{ status: 'ambiguous', lineIds }`, nothing changes. (Combining such lines is the Draft merge contract, section 9.) Keys mapped to one line L → step 5 with L. No key mapped → step 3.
-3. **Resolve the posting against one directory version.** Read `v = directory.version()` once; call `directory.resolve(hints, occurredAt, v)`. A cost object that exists and is not retired at `v` → posted there. `undefined`, or an object missing or retired at `v`, → suspense. Build the complete revision-0 record (facts, posting, hints, stamps, `directoryVersion = v`) as the **intent**.
+3. **Resolve the posting against one directory version.** Read `v = directory.version()` once; call `directory.resolve(hints, occurredAt, v, source)`, where `source` is the first evidence ref's source, so the composer can apply its own trust in each source's hints. A cost object that exists and is not retired at `v` → posted there. `undefined`, or an object missing or retired at `v`, → suspense. Build the complete revision-0 record (facts, posting, hints, stamps, `directoryVersion = v`) as the **intent**.
 4. **Claim** the key set with the proposal `{ lineId: id, home: route(namespace(id)), intent }` (section 10.2). `claimed` → step 5 with this line. `existing` (another caller claimed first) → step 5 with that line; this call's intent is discarded. `ambiguous` → as in step 2.
 5. **Attach and complete.** With line L: claim the full key set for L, which adds any new aliases atomically and re-checks ambiguity. If L is pending, `appendIfAbsent` the intent stored in the index for L to L's home ledger. The directory is not consulted again: completing a pending line always succeeds, whatever has happened to the directory since its intent was built.
 6. Return `{ status: 'created', line }` when this call's append stored revision 0, else `{ status: 'existing', line }`. The returned line is the stored line's effective view (section 8). An `existing` result never changes facts or posting, even if the input's differ; new aliases were attached in step 5.
@@ -154,14 +154,15 @@ _Example — racing writers._ Two followers call `record(a)` concurrently with d
 
 `source.correct({ lineId, revision, facts, correctionKey })` appends a full replacement of the line's facts as revision `revision`. The **command content** is `(revision, facts)`, compared by canonical encoding (10.1).
 
-`lineId` may be the canonical id or any alias; it is resolved through the identity index. Unknown → `UnknownActivity`. The line must be in the handle's namespaces and the facts' evidence refs must name the handle's sources, else `OutsideAuthority`. A pending line is completed first (5.3, step 5). Then, in this order:
+In this order:
 
-1. **Validate** the facts exactly as `record` does (sections 4 and 5.1).
-2. Read the line once (`readLine`) and use that one snapshot for steps 3 to 5.
-3. **Replay check.** If a revision with this `correctionKey` exists: same command content → return the line; different content (including a different revision number) → `CorrectionKeyConflict`. This check comes before revision and rank, so a lost response can always be retried with the same command.
-4. `revision` must equal the snapshot's highest revision + 1, else `RevisionConflict` naming that revision. A writer that gets `RevisionConflict` re-reads the line and decides afresh; its next attempt is a **new command** with a new `correctionKey`.
-5. Evidence rank (6.3) against the snapshot's highest revision.
-6. `appendIfAbsent` keyed `(lineId, revision)`. If the stored record is not this call's: same `correctionKey` and content → return the line (a concurrent copy of the same command won); same key, different content → `CorrectionKeyConflict`; another key → `RevisionConflict`.
+1. **Check without touching a port.** Validate the facts exactly as `record` does (sections 4 and 5.1). `lineId` must be in the handle's namespaces (every key of a line is, 5.3) and the facts' evidence refs must name the handle's sources, else `OutsideAuthority`. A failure here changes nothing, not even a pending line.
+2. Resolve `lineId` (canonical id or alias) through the identity index; unknown → `UnknownActivity`. Complete a pending line (5.3, step 5).
+3. Read the line once (`readLine`) and use that one snapshot for steps 4 to 6.
+4. **Replay check.** If a revision with this `correctionKey` exists: same command content → return the line; different content (including a different revision number) → `CorrectionKeyConflict`. This check comes before revision and rank, so a lost response can always be retried with the same command.
+5. `revision` must equal the snapshot's highest revision + 1, else `RevisionConflict` naming that revision. A writer that gets `RevisionConflict` re-reads the line and decides afresh; its next attempt is a **new command** with a new `correctionKey`.
+6. Evidence rank (6.3) against the snapshot's highest revision.
+7. `appendIfAbsent` keyed `(lineId, revision)`. If the stored record is not this call's: same `correctionKey` and content → return the line (a concurrent copy of the same command won); same key, different content → `CorrectionKeyConflict`; another key → `RevisionConflict`.
 
 A correction cannot change the id, aliases, posting, source or home ledger. A correction record carries no directory version: it names no cost object.
 
@@ -173,7 +174,7 @@ The effective facts of a line are those of its highest revision included at the 
 
 A correction whose `evidenceRank` is lower than the current highest revision's rank throws `StaleEvidence`. Equal rank is allowed (a price fix from the same source); among equal ranks the higher revision wins. Sources declare their ranks; a typical order is report snapshot < preview stream < transcript < provider-reported charge.
 
-_Validation._ Property test: for any interleaving of corrections from several writers, including concurrent copies of one command, that retry on `RevisionConflict` with fresh keys, revisions are contiguous from 0, no `correctionKey` appears twice on a line, and the effective facts equal those of the highest revision. Unit tests: a lost-response replay of an older revision's key returns the line unchanged after newer revisions exist; a correction with an unknown meter or an over-scale quantity is rejected before any port is touched.
+_Validation._ Property test: for any interleaving of corrections from several writers, including concurrent copies of one command, that retry on `RevisionConflict` with fresh keys, revisions are contiguous from 0, no `correctionKey` appears twice on a line, and the effective facts equal those of the highest revision. Unit tests: a lost-response replay of an older revision's key returns the line unchanged after newer revisions exist; a correction with an unknown meter or an over-scale quantity is rejected before any port is touched, and leaves a pending line pending.
 
 ## 7. Assignments and suspense
 
@@ -292,6 +293,7 @@ interface CostObjectDirectory {
     hints: readonly AttributionHint[],
     occurredAt: Instant,
     atVersion: number,
+    source: SourceId,
   ): Promise<CostObjectId | undefined>;
 }
 
@@ -307,7 +309,7 @@ Directory rules core relies on (the in-memory directory in `/testing` enforces t
 
 - Single parent, acyclic at every version.
 - Cost objects are never deleted; retirement is a flag. A retired object still appears in reports for lines already posted to it.
-- Every query is answered for the version it names, so two calls with the same version agree.
+- Versions are consecutive integers starting at 0; every change increments the version by exactly 1. Every version from 0 to the current one stays readable forever, and every query is answered for the version it names, so two calls with the same version agree.
 - `resolve` uses event time, so a session reused across tasks is attributed to the task it belonged to when the usage happened, including on replay.
 
 ## 12. Handles
@@ -352,6 +354,7 @@ A `ReportingCut` is `{ positions: Readonly<Record<LedgerId, number>>, directoryV
 - A cut is **valid** if it names exactly the books' ledgers, every position is between -1 (the empty prefix) and that ledger's current head, and `directoryVersion` is at most the directory's current version. Anything else throws `InvalidCut`. Ledgers are append-only, so the records a valid cut includes never change afterwards.
 - A valid cut is **coherent** if its `directoryVersion` is at least the largest `directoryVersion` among the records it includes; otherwise `IncoherentCut`. `report`, `line` and `lines` check both, in that order.
 - `books.cut()` reads every ledger's head, then the directory version, so the cut it returns is valid and coherent.
+- Because every version up to the current one is readable (section 11), a valid cut's directory version always names a snapshot.
 - A cost object exists in a cut if `createdAtVersion ≤ cut.directoryVersion`.
 
 _Note — causality across ledgers._ Heads are read one ledger at a time, so a cut may include a record appended to ledger Y after a record to ledger X that it does not include. Each line's records live in one ledger, so each line's view in a cut is a prefix of that line's history; across lines a cut is not causally ordered. A composer that needs a causally consistent report across ledgers uses one ledger or quiesces writers before `cut()`. The topology property (13.3) compares reports over cuts that include the same records.
