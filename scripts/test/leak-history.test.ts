@@ -8,6 +8,72 @@ import { describe, expect, it } from 'vitest';
 describe.skipIf(Number(process.versions.node.split('.')[0]) < 24)(
   'history scanning',
   () => {
+    it('scans divergent base and head objects in one bare store', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'fork-scan-'));
+      const repo = join(dir, 'source');
+      const store = join(dir, 'objects.git');
+      const secret = ['synthetic', 'fork', 'needle'].join('-');
+      const env = {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_AUTHOR_NAME: 'Writer',
+        GIT_AUTHOR_EMAIL: 'writer@example.com',
+        GIT_COMMITTER_NAME: 'Writer',
+        GIT_COMMITTER_EMAIL: 'writer@example.com',
+      };
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: repo,
+          env,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+      try {
+        execFileSync('git', ['init', '-q', repo]);
+        git('commit', '--allow-empty', '-q', '-m', 'root');
+        git('checkout', '-qb', 'fork');
+        git('commit', '--allow-empty', '-q', '-m', secret);
+        const head = git('rev-parse', 'HEAD');
+        git('checkout', '-q', '-');
+        git('commit', '--allow-empty', '-q', '-m', 'base');
+        const base = git('rev-parse', 'HEAD');
+        execFileSync('git', ['init', '--bare', '-q', store]);
+        execFileSync('git', [
+          '--git-dir',
+          store,
+          'fetch',
+          '-q',
+          repo,
+          base,
+          head,
+        ]);
+        const result = spawnSync(
+          process.execPath,
+          [
+            resolve('scripts/leak-check.ts'),
+            '--git-dir',
+            store,
+            '--range',
+            `${base}..${head}`,
+          ],
+          {
+            encoding: 'utf8',
+            env: {
+              ...env,
+              LEAK_DENYLIST: secret,
+              LEAK_DENYLIST_FILE: undefined,
+            },
+          },
+        );
+        expect(result.status).toBe(1);
+        expect(result.stdout).toContain('private-denylist #1');
+        expect(result.stdout).not.toContain(secret);
+        expect(result.stderr).not.toContain(secret);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
     it('exempts trailer addresses in reachable headers only', () => {
       const repo = mkdtempSync(join(tmpdir(), 'trailer-test-'));
       const author = ['writer', 'synthetic.test'].join('@');
@@ -58,6 +124,26 @@ describe.skipIf(Number(process.versions.node.split('.')[0]) < 24)(
             },
           );
         expect(check(`${base}..${good}`).status).toBe(0);
+        git(
+          'commit',
+          '--allow-empty',
+          '-q',
+          '--author',
+          `Other <${other}>`,
+          '-m',
+          `change\n\nCo-authored-by: Other <${other}>`,
+        );
+        expect(check(`${good}..HEAD`).stdout).toContain('email');
+        git('reset', '--hard', '-q', good);
+        git(
+          'commit',
+          '--allow-empty',
+          '-q',
+          '-m',
+          `change\n\nCo-authored-by: Writer <${author}>\n\nordinary body`,
+        );
+        expect(check(`${good}..HEAD`).stdout).toContain('email');
+        git('reset', '--hard', '-q', good);
         git(
           'commit',
           '--allow-empty',

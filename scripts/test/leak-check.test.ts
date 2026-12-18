@@ -7,6 +7,22 @@ import { describe, expect, it } from 'vitest';
 import { loadDenylist, scan } from '../leak-check.ts';
 
 describe('leak scanner', () => {
+  it('rejects duplicate archive members before extraction', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'archive-test-'));
+    try {
+      writeFileSync(join(dir, 'sample'), 'synthetic');
+      const archive = join(dir, 'sample.tgz');
+      execFileSync('tar', ['-czf', archive, '-C', dir, 'sample', 'sample']);
+      const result = spawnSync(
+        'python3',
+        ['scripts/validate-archive.py', archive],
+        { encoding: 'utf8' },
+      );
+      expect(result.status).not.toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('rejects an explicitly configured missing denylist file', () => {
     expect(() =>
       loadDenylist({

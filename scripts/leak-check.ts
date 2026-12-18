@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /** Exceptions are exact reviewed values at a single repository path. */
@@ -23,6 +23,8 @@ export function scan(
   denylist: RegExp[],
   exceptions: Exception[] = [],
   commitEmails: ReadonlySet<string> = new Set(),
+  trailerStart = Number.POSITIVE_INFINITY,
+  parsedTrailers: ReadonlySet<string> = new Set(),
 ): string[] {
   const findings: string[] = [];
   const rules: [string, RegExp][] = [
@@ -52,6 +54,8 @@ export function scan(
           const match = result[0];
           if (
             name === 'email' &&
+            index >= trailerStart &&
+            parsedTrailers.has(line.trim()) &&
             trailerAddress === match &&
             result.index === line.lastIndexOf('<') + 1 &&
             commitEmails.has(match.toLowerCase())
@@ -133,12 +137,13 @@ export function loadDenylist(env: NodeJS.ProcessEnv): RegExp[] {
 }
 
 /** Read repository objects without ever surfacing Git's potentially private output. */
-function git(root: string, args: string[]): Buffer {
+function git(root: string, args: string[], input?: Buffer): Buffer {
   try {
     return execFileSync('git', args, {
       cwd: root,
+      input,
       maxBuffer: 256 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch {
     throw new Error('Unable to read repository objects');
@@ -188,6 +193,12 @@ async function main(): Promise<void> {
   const findings: string[] = [];
   const rootIndex = process.argv.indexOf('--root');
   const root = rootIndex >= 0 ? (process.argv[rootIndex + 1] ?? '.') : '.';
+  const gitDirIndex = process.argv.indexOf('--git-dir');
+  if (gitDirIndex >= 0) {
+    const gitDir = process.argv[gitDirIndex + 1];
+    if (!gitDir) throw new Error('A Git directory is required');
+    process.env.GIT_DIR = resolve(gitDir);
+  }
   const index = process.argv.indexOf('--range');
   const range = index >= 0 ? process.argv[index + 1] : undefined;
   const filesIndex = process.argv.indexOf('--files');
@@ -281,20 +292,42 @@ async function main(): Promise<void> {
     }
   }
   if (range) {
-    const commitEmails = await reachableEmails(root, tree);
+    const trustedIndex = process.argv.indexOf('--trusted-base');
+    const trusted =
+      trustedIndex >= 0
+        ? process.argv[trustedIndex + 1]
+        : range.includes('..')
+          ? range.split('..')[0]
+          : tree;
+    if (!trusted) throw new Error('A trusted base is required');
+    const commitEmails = await reachableEmails(root, trusted);
     const commits = git(root, ['rev-list', '--reverse', range])
       .toString()
       .trim()
       .split('\n')
       .filter(Boolean);
     for (const commit of commits) {
+      const message = git(root, ['show', '-s', '--format=%B', commit]);
+      const lines = message.toString().trimEnd().split(/\r?\n/);
+      let trailerStart = lines.length - 1;
+      while (trailerStart > 0 && lines[trailerStart - 1]?.trim())
+        trailerStart--;
+      const parsedTrailers = new Set(
+        git(root, ['interpret-trailers', '--parse'], message)
+          .toString()
+          .trimEnd()
+          .split('\n')
+          .map((line) => line.trim()),
+      );
       findings.push(
         ...scan(
-          git(root, ['show', '-s', '--format=%B', commit]).toString(),
+          message.toString(),
           `commit ${commit}`,
           denylist,
           [],
           commitEmails,
+          trailerStart,
+          parsedTrailers,
         ),
       );
       const records = git(root, [

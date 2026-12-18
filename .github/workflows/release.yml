@@ -1,12 +1,32 @@
 # The npm environment must require reviewers, prevent bypass, and restrict branches to main.
 # npm trusted publishing must name this repository, release.yml, and the npm environment.
+# Build follows the private source and full-history scan; archives contain output from
+# public source and dependencies. The archive scan checks again before publication.
 name: Release
 on: workflow_dispatch
 permissions:
   contents: read
 jobs:
+  scan-source:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: leak-check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Scan release history
+        env:
+          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: node scripts/leak-check.ts --root . --range "$RELEASE_SHA" --trusted-base "$RELEASE_SHA"
   build:
     if: github.ref == 'refs/heads/main'
+    needs: scan-source
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,6 +45,8 @@ jobs:
           LEAK_DENYLIST_OPTIONAL: '1'
         run: |
           for archive in artifacts/*.tgz; do
+            tar -tzf "$archive" > /dev/null
+            python3 scripts/validate-archive.py "$archive"
             unpack="$(mktemp -d)"
             tar -xzf "$archive" -C "$unpack"
             node -e 'if (JSON.parse(require("fs").readFileSync(process.argv[1])).version === "0.0.0") process.exit(1)' "$unpack/package/package.json"
@@ -52,11 +74,6 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - name: Scan release history
-        env:
-          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
-          RELEASE_SHA: ${{ github.sha }}
-        run: node scripts/leak-check.ts --root . --range "$RELEASE_SHA"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: packages
@@ -67,6 +84,8 @@ jobs:
         run: |
           (cd artifacts && sha256sum -c SHA256SUMS)
           for archive in artifacts/*.tgz; do
+            tar -tzf "$archive" > /dev/null
+            python3 scripts/validate-archive.py "$archive"
             unpack="$(mktemp -d)"
             tar -xzf "$archive" -C "$unpack"
             node scripts/leak-check.ts --files "$unpack"
@@ -74,7 +93,7 @@ jobs:
           done
   publish:
     if: github.ref == 'refs/heads/main'
-    needs: [build, scan]
+    needs: scan
     runs-on: ubuntu-latest
     environment: npm
     permissions:
