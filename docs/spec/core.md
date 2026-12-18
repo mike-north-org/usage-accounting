@@ -30,7 +30,7 @@ Every identifier in the system is **namespaced**: `<namespace>:<local>`.
 - The namespace is everything before the **first** `:`.
 - One owner per namespace. A source package owns the namespaces of the activities it records; a vendor package owns its rate-card and pool namespaces; the composer owns cost-object namespaces.
 
-Typed ids are branded strings: `ActivityId`, `MeterId`, `CostObjectId`, `PoolId`, `RateCardId`, `SourceId`. Constructors validate and throw `InvalidId` with the offending value. `LedgerId`s are plain names chosen by the composer (`[a-z0-9][a-z0-9-]*`) and are not namespaced.
+Typed ids are branded strings: `ActivityId`, `MeterId`, `CostObjectId`, `PoolId`, `RateCardId`, `SourceId`. Constructors validate and throw `InvalidId` with the offending value. Ids, like dimension keys and values, must be strings in Unicode NFC, so that equal text always has one encoding. `LedgerId`s are plain names chosen by the composer (`[a-z0-9][a-z0-9-]*`) and are not namespaced.
 
 Command keys that callers supply for idempotent records (`correctionKey`, `assignmentId`) are non-empty strings. Their scope is one line: the same key on two different lines names two different commands.
 
@@ -80,7 +80,7 @@ interface ActivityFacts {
   evidence: readonly EvidenceRef[]; // { source: SourceId; ref: string }
   /** At most one quantity per meter. May be empty only when cost is priced (a reported charge with no metered quantity). */
   measurements: readonly Quantity[];
-  /** Dimensions used for pricing and grouping: model, runner class, context tier. Keys and values are plain strings. */
+  /** Dimensions used for pricing and grouping: model, runner class, context tier. Keys and values are plain strings in Unicode NFC. */
   dimensions: Readonly<Record<string, string>>;
   cost: Cost;
   funding: Funding;
@@ -94,7 +94,7 @@ type Cost =
 
 interface PricedAmount {
   amount: Decimal; // exact, never rounded at storage; may be zero, never negative
-  currency: string; // ISO 4217 code, or a namespaced pseudo-currency such as `vendor-x:credits`
+  currency: string; // three uppercase letters (ISO 4217 form; membership in the ISO list is not checked), or a namespaced pseudo-currency such as `vendor-x:credits`
   basis: 'reported' | 'estimate' | 'list' | 'included';
   rateCard?: { id: RateCardId; version: string };
 }
@@ -112,7 +112,7 @@ interface Draw {
 
 Rules (violations throw `InvalidActivity` naming the rule):
 
-- `basis` of a priced amount: `reported` is what the vendor charged; `estimate` is computed from a rate card; `list` is a list-price value of something paid another way; `included` means covered by an allowance at zero marginal cost. Several amounts may coexist, at most one per (currency, basis).
+- `basis` of a priced amount: `reported` is what the vendor charged; `estimate` is computed from a rate card; `list` is a list-price value of something paid another way; `included` means covered by an allowance at zero marginal cost. Several amounts may coexist, at most one per (currency, basis). An `included` amount must be zero.
 - An empty `draws` array means nothing was drawn. Unknown funding is `{ kind: 'unknown' }`, never an empty array. At most one draw per (pool, unit).
 - In this slice a draw is an observation the source or vendor evidence supplied. Core checks its shape only; it does not check the pool exists or that the unit matches a pool definition (funding.md, which is Draft, will).
 - Facts never contain conversation text, prompts, file contents or credentials. Core cannot check this; it is a rule for every source package and is checked in their reviews.
@@ -131,7 +131,7 @@ A line is **committed** once its revision 0 is in its home ledger. A line that i
 
 ### 5.3 Recording
 
-`source.record(input)` where `input` is the facts plus `id`, optional `aliases` and `hints: AttributionHint[]` (possibly empty). The handle's authority (12.2) applies first: `id`, every alias and every hint's `kind` must be in the handle's namespaces, and every evidence ref's `source` must be one of the handle's sources, else `OutsideAuthority`. A handle therefore cannot present another package's hints.
+`source.record({ id, aliases?, hints, facts })`: `facts` is an `ActivityFacts` value, the same shape `correct` replaces; `hints` may be empty. The handle's authority (12.2) applies first: `id`, every alias and every hint's `kind` must be in the handle's namespaces, and every evidence ref's `source` must be one of the handle's sources, else `OutsideAuthority`. A handle therefore cannot present another package's hints.
 
 1. **Validate** the facts (sections 4 and 5.1). Invalid input throws and touches no port.
 2. **Look up** every key in the identity index. Keys mapped to two or more lines → `{ status: 'ambiguous', lineIds }`, nothing changes. (Combining such lines is the Draft merge contract, section 9.) Keys mapped to one line L → L's canonical id must be in the handle's namespaces (else `OutsideAuthority`, nothing changes), then step 5 with L. No key mapped → step 3.
@@ -324,7 +324,7 @@ Directory rules core relies on (the in-memory directory in `/testing` enforces t
 - `source(authority): SourceContext` — the handle given to one evidence-source package (12.2);
 - `assign(input)` — section 7;
 - `cut(): Promise<ReportingCut>` — a current coherent cut (13.1);
-- `report(cut, options?)` — section 13;
+- `report(cut, { asOf })` — section 13; `asOf` is required, so the same cut and options always give the same report;
 - `line(id: ActivityId, cut)` and `lines(cut)` — effective views at a cut, by canonical id, with the same cut checks as `report`;
 - `pendingLines()` — lines claimed but not committed (an observability metric; any `record`, `correct` or `assign` that reaches one completes it).
 

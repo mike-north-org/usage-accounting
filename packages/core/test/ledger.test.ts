@@ -1,0 +1,170 @@
+/** Ledger append and read contracts. @see ../../../docs/spec/core.md */
+import { expect, it } from 'vitest';
+import { activityId, costObjectId, ledgerId } from '../src/ids.js';
+import { MemoryLedger } from '../src/testing/ledger.js';
+import type { LedgerRecord } from '../src/records.js';
+import { instant } from '../src/instant.js';
+import { sourceId } from '../src/ids.js';
+import { Decimal } from '../src/decimal.js';
+
+const lineId = activityId('source-a:one');
+const record: LedgerRecord = {
+  kind: 'revision',
+  lineId,
+  revision: 0,
+  directoryVersion: 0,
+  aliases: [],
+  posting: { kind: 'suspense' },
+  hints: [],
+  homeLedger: ledgerId('ledger-a'),
+  recordedAt: instant('2024-01-01T00:00:00Z'),
+  source: sourceId('source-a:log'),
+  facts: {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence: [{ source: sourceId('source-a:log'), ref: 'item-1' }],
+    measurements: [],
+    dimensions: { label: 'before' },
+    cost: {
+      kind: 'priced',
+      amounts: [
+        { amount: Decimal.parse('1'), currency: 'ABC', basis: 'reported' },
+      ],
+    },
+    funding: { kind: 'unknown', reason: 'unknown' },
+    evidenceRank: 0,
+  },
+};
+
+// core.md 10.1: concurrent appends of one key yield exactly one position.
+it('atomically deduplicates concurrent appends and preserves order', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const results = await Promise.all(
+    Array.from({ length: 20 }, () => ledger.appendIfAbsent(record)),
+  );
+  expect(results.filter((result) => result.appended)).toHaveLength(1);
+  expect(await ledger.head()).toBe(0);
+  const entries = [];
+  for await (const entry of ledger.read(0, 10)) entries.push(entry);
+  expect(entries).toEqual([{ position: 0, record }]);
+});
+
+// core.md 10.1: keys include line identity and record kind, and duplicate keys return the winner.
+it('keeps compound keys distinct and returns the stored competing payload', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const other = activityId('source-a:two');
+  const first = {
+    ...record,
+    facts: { ...record.facts, dimensions: { label: 'first' } },
+  };
+  const rival = {
+    ...record,
+    facts: { ...record.facts, dimensions: { label: 'rival' } },
+  };
+  const [winner, loser] = await Promise.all([
+    ledger.appendIfAbsent(first),
+    ledger.appendIfAbsent(rival),
+  ]);
+  expect(winner).toMatchObject({ appended: true, position: 0, record: first });
+  expect(loser).toMatchObject({ appended: false, position: 0, record: first });
+  const correction = {
+    kind: 'revision' as const,
+    lineId,
+    revision: 1,
+    correctionKey: 'same',
+    facts: record.facts,
+  };
+  expect(await ledger.appendIfAbsent(correction)).toMatchObject({
+    appended: true,
+    position: 1,
+  });
+  expect(
+    await ledger.appendIfAbsent({ ...correction, lineId: other }),
+  ).toMatchObject({ appended: true, position: 2 });
+  const target = costObjectId('project:one');
+  expect(
+    await ledger.appendIfAbsent({
+      kind: 'assignment',
+      lineId,
+      assignmentId: 'same',
+      costObject: target,
+      directoryVersion: 0,
+    }),
+  ).toMatchObject({ appended: true, position: 3 });
+  expect(
+    await ledger.appendIfAbsent({
+      kind: 'assignment',
+      lineId: other,
+      assignmentId: 'same',
+      costObject: target,
+      directoryVersion: 0,
+    }),
+  ).toMatchObject({ appended: true, position: 4 });
+  const positions: number[] = [];
+  for await (const entry of ledger.read(0, 9)) positions.push(entry.position);
+  expect(positions).toEqual([0, 1, 2, 3, 4]);
+});
+
+// core.md 10.1: an append derives its key and stored value from one snapshot.
+it('snapshots an accessor-backed record once before keying it', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  let reads = 0;
+  const input = {
+    ...record,
+    get lineId() {
+      reads++;
+      return reads === 1
+        ? activityId('source-a:one')
+        : activityId('source-a:two');
+    },
+  };
+  const first = await ledger.appendIfAbsent(input);
+  const second = await ledger.appendIfAbsent(record);
+  expect(reads).toBe(1);
+  expect(first.record.lineId).toBe(activityId('source-a:one'));
+  expect(second.appended).toBe(false);
+  expect(second.record.lineId).toBe(first.record.lineId);
+});
+
+// core.md 10.1: reads yield only integer positions inside the requested inclusive range.
+it('does not interpret negative range ends as array offsets', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  await ledger.appendIfAbsent(record);
+  await ledger.appendIfAbsent({
+    ...record,
+    lineId: activityId('source-a:two'),
+  });
+  const entries = [];
+  for await (const entry of ledger.read(0, -2)) entries.push(entry);
+  expect(entries).toEqual([]);
+  const fractional = [];
+  for await (const entry of ledger.read(0.5, 1.5))
+    fractional.push(entry.position);
+  expect(fractional).toEqual([1]);
+  const nonzero = [];
+  for await (const entry of ledger.read(1, 5)) nonzero.push(entry.position);
+  expect(nonzero).toEqual([1]);
+});
+
+// core.md 10.1: line reads return only records for the requested canonical id.
+it('reads records by line', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  await ledger.appendIfAbsent(record);
+  expect(await ledger.readLine(lineId)).toEqual([{ position: 0, record }]);
+  expect(await ledger.readLine(activityId('source-a:other'))).toEqual([]);
+});
+
+// core.md 10.1: appended records cannot be modified by callers.
+it('isolates stored records from mutation', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const input = {
+    ...record,
+    facts: { ...record.facts, dimensions: { ...record.facts.dimensions } },
+  };
+  await ledger.appendIfAbsent(input);
+  (input.facts.dimensions as Record<string, string>).label = 'after';
+  const entries = [];
+  for await (const entry of ledger.read(0, 0)) entries.push(entry);
+  expect(entries[0]?.record).toMatchObject({
+    facts: { dimensions: { label: 'before' } },
+  });
+});
