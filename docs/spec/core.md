@@ -136,8 +136,8 @@ A line is **committed** once its revision 0 is in its home ledger. A line that i
 1. **Validate** the facts (sections 4 and 5.1). Invalid input throws and touches no port.
 2. **Look up** every key in the identity index. Keys mapped to two or more lines → `{ status: 'ambiguous', lineIds }`, nothing changes. (Combining such lines is the Draft merge contract, section 9.) Keys mapped to one line L → L's canonical id must be in the handle's namespaces (else `OutsideAuthority`, nothing changes), then step 5 with L. No key mapped → step 3.
 3. **Resolve the posting against one directory version.** Read `v = directory.version()` once; call `directory.resolve(hints, occurredAt, v, source)`, where `source` is the first evidence ref's source, so the composer can apply its own trust in each source's hints. A cost object that exists and is not retired at `v` → posted there. `undefined`, or an object missing or retired at `v`, → suspense. Build the complete revision-0 record (facts, posting, hints, stamps, `directoryVersion = v`) as the **intent**.
-4. **Claim** the key set with the proposal `{ lineId: id, home: route(namespace(id)), intent }` (section 10.2). `claimed` → step 5 with this line. `existing` (another caller claimed first) → step 5 with that line; this call's intent is discarded. `ambiguous` → as in step 2.
-5. **Attach and complete.** With line L: claim the full key set for L, which adds any new aliases atomically and re-checks ambiguity. If L is pending, `appendIfAbsent` the intent stored in the index for L to L's home ledger. The directory is not consulted again: completing a pending line always succeeds, whatever has happened to the directory since its intent was built.
+4. **Claim** the key set with the proposal `{ lineId: id, home: route(namespace(id)), intent }` (section 10.2), with the handle's namespaces as `scope`. `claimed` → step 5 with this line. `outside` → `OutsideAuthority`, nothing changed. `existing` (another caller claimed first) → step 5 with that line; this call's intent is discarded. `ambiguous` → as in step 2.
+5. **Attach and complete.** With line L: claim the full key set for L with the handle's namespaces as `scope` (`outside` → `OutsideAuthority`), which adds any new aliases atomically and re-checks ambiguity. If L is pending, `appendIfAbsent` the intent stored in the index for L to L's home ledger. The directory is not consulted again: completing a pending line always succeeds, whatever has happened to the directory since its intent was built.
 6. Return `{ status: 'created', line }` when this call's append stored revision 0, else `{ status: 'existing', line }`. The returned line is the stored line's effective view (section 8). An `existing` result never changes facts or posting, even if the input's differ; new aliases were attached in step 5.
 
 _Rationale._ "First arrival claims the id" keeps record idempotent and crash-safe. Storing the intent with the claim means a crash between claim and append can be completed by any later caller, with exactly the record the first caller validated. A richer representation that arrives second corrects the line's facts (6.3). Its posting is not changed by a correction: if two representations of one activity disagree on where it belongs, the composer settles it with an assignment (section 7). Per-object totals can therefore depend on arrival order until the composer assigns; that is a stated limit of this slice.
@@ -247,9 +247,12 @@ interface IdentityIndexPort {
   claim(
     keys: readonly ActivityId[],
     proposal: { lineId: ActivityId; home: LedgerId; intent: LedgerRecord },
+    /** Namespaces the caller may write; an existing line outside them is never changed. */
+    scope: readonly string[],
   ): Promise<
     | { kind: "claimed" | "existing"; line: IndexEntry }
     | { kind: "ambiguous"; lineIds: readonly ActivityId[] }
+    | { kind: "outside"; lineId: ActivityId }
   >;
   lookup(key: ActivityId): Promise<IndexEntry | undefined>;
   claims(): AsyncIterable<{
@@ -267,7 +270,7 @@ interface IndexEntry {
 }
 ```
 
-`claim` semantics: all keys unmapped → all map to `proposal`, stored with its intent → `claimed`. All mapped keys map to one line L → unmapped keys are added to L → `existing` with L's stored entry (not the proposal's). Mapped keys map to two or more lines → `ambiguous`, nothing changes. The adapter must make `claim` atomic over the whole key set.
+`claim` semantics: all keys unmapped → all map to `proposal`, stored with its intent → `claimed`. All mapped keys map to one line L whose canonical id is outside `scope` → `outside`, nothing changes. All mapped keys map to one line L inside `scope` → unmapped keys are added to L → `existing` with L's stored entry (not the proposal's). The scope check and the alias write are one atomic step, so a racing claim cannot make a handle attach keys to a line it may not write. Mapped keys map to two or more lines → `ambiguous`, nothing changes. The adapter must make `claim` atomic over the whole key set.
 
 Alias lookup is a **live** operation (`source.line`, `correct`, `assign`). Reads at a cut address lines by canonical id only.
 
