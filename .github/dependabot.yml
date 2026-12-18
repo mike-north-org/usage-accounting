@@ -1,0 +1,22 @@
+# Keep actions and development dependencies current in grouped updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      development:
+        dependency-type: development
+    ignore:
+      - dependency-name: '@types/node'
+        update-types: [version-update:semver-major]

@@ -1,0 +1,115 @@
+/** Exercises the scanner against synthetic content and commit messages. */
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { describe, expect, it } from 'vitest';
+import { loadDenylist, scan } from '../leak-check.ts';
+
+describe('leak scanner', () => {
+  it('detects private network, identity, path and fingerprint values', () => {
+    const samples: [string, string][] = [
+      ['private-ipv4', ['10', '1', '2', '3'].join('.')],
+      ['private-ipv6', ['fd12', '', '1'].join(':')],
+      ['email', ['person', 'private.test'].join('@')],
+      ['home-path', ['', 'Users', 'person', 'file'].join('/')],
+      ['fingerprint', 'a'.repeat(64)],
+    ];
+    for (const [rule, value] of samples) {
+      expect(scan(value, 'fixture', [])).toContain(`fixture:1: ${rule}`);
+    }
+  });
+
+  it('accepts public examples and GitHub no-reply addresses', () => {
+    expect(scan(['test', 'example.com'].join('@'), 'fixture', [])).toEqual([]);
+    expect(
+      scan(['user', 'users.noreply.github.com'].join('@'), 'fixture', []),
+    ).toEqual([]);
+    expect(scan('172.15.1.1 172.32.1.1 2001:db8::1', 'fixture', [])).toEqual(
+      [],
+    );
+  });
+
+  it('covers address ranges, paths and email exceptions', () => {
+    const cases: [string, string][] = [
+      ['private-ipv4', ['172', '16', '0', '1'].join('.')],
+      ['private-ipv4', ['172', '31', '0', '1'].join('.')],
+      ['private-ipv4', ['192', '168', '0', '1'].join('.')],
+      ['private-ipv6', ['fc00', '', '1'].join(':')],
+      ['home-path', ['', 'home', 'person', 'file'].join('/')],
+      ['home-path', ['C:', 'Users', 'person', 'file'].join('\\')],
+    ];
+    for (const [rule, value] of cases)
+      expect(scan(value, 'fixture', [])).toContain(`fixture:1: ${rule}`);
+    for (const domain of ['example.com', 'example.org', 'example.net'])
+      expect(scan(['test', domain].join('@'), 'fixture', [])).toEqual([]);
+    expect(scan(['noreply', 'private.test'].join('@'), 'fixture', [])).toEqual(
+      [],
+    );
+    expect(scan('a'.repeat(40), 'fixture', [])).toEqual([]);
+  });
+
+  it('honors rule-specific allowances but never allows private entries', () => {
+    const value = ['10', '1', '2', '3'].join('.');
+    expect(
+      scan(`${value} leak-check: allow private-ipv4`, 'fixture', [
+        new RegExp(value),
+      ]),
+    ).toEqual(['fixture:1: private-denylist #1']);
+  });
+
+  it('reports commit labels without disclosing private matches', () => {
+    const secret = ['made', 'up', 'name'].join('-');
+    const findings = scan(secret, 'commit abc', [new RegExp(secret)]);
+    expect(findings).toEqual(['commit abc:1: private-denylist #1']);
+    expect(findings.join()).not.toContain(secret);
+  });
+
+  it('loads patterns from the environment and a private file', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'leak-test-'));
+    try {
+      const file = join(dir, 'patterns');
+      writeFileSync(file, '# ignored\nsecond-pattern\n');
+      const patterns = loadDenylist({
+        LEAK_DENYLIST: 'first-pattern',
+        LEAK_DENYLIST_FILE: file,
+      });
+      expect(scan('FIRST-PATTERN second-pattern', 'fixture', patterns)).toEqual(
+        ['fixture:1: private-denylist #1', 'fixture:1: private-denylist #2'],
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(Number(process.versions.node.split('.')[0]) < 24)(
+    'scans a real commit range through the command',
+    () => {
+      const hash =
+        execFileSync('git', ['rev-list', '--max-parents=0', 'HEAD'], {
+          encoding: 'utf8',
+        })
+          .trim()
+          .split('\n')[0] ?? '';
+      const subject = execFileSync('git', ['show', '-s', '--format=%s', hash], {
+        encoding: 'utf8',
+      }).trim();
+      const escaped = subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const result = spawnSync(
+        process.execPath,
+        ['scripts/leak-check.ts', '--commits', hash],
+        {
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            LEAK_DENYLIST: `^${escaped}$`,
+            LEAK_DENYLIST_FILE: join(tmpdir(), 'nonexistent-leak-patterns'),
+          },
+        },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain(`commit ${hash}:1: private-denylist #1`);
+      expect(result.stdout).not.toContain(subject);
+    },
+  );
+});

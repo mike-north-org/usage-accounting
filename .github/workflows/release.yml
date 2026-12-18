@@ -1,0 +1,30 @@
+# Trusted publishing uses OIDC; required reviewers on the npm environment gate every publish.
+name: Release
+# Releases are started deliberately by a maintainer.
+on: workflow_dispatch
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - run: |
+          current="$(npm --version)"
+          if [ "$(printf '%s\n' 11.5.1 "$current" | sort -V | head -n1)" != 11.5.1 ]; then
+            npm install -g npm@11
+          fi
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+        env:
+          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
+      - run: pnpm changeset publish
