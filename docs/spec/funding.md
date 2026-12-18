@@ -51,7 +51,7 @@ interface Reading {
   readingId: string;
   observedAt: Instant;
   window?: string;
-  measure: "used" | "remaining" | "used-fraction";
+  measure: 'used' | 'remaining' | 'used-fraction';
   value: Decimal;
   source: SourceId;
 }
@@ -59,14 +59,14 @@ interface Reading {
 type PoolEvent =
   // refill, refund, reset: never draws
   | {
-      kind: "refill" | "refund";
+      kind: 'refill' | 'refund';
       pool: PoolId;
       eventId: string;
       at: Instant;
       amount: Decimal;
     }
   | {
-      kind: "reset";
+      kind: 'reset';
       pool: PoolId;
       eventId: string;
       at: Instant;

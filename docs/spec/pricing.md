@@ -15,7 +15,7 @@ interface RateCard {
   effectiveFrom: Instant; // inclusive
   effectiveTo?: Instant; // exclusive
   currency: string;
-  basis: "list" | "estimate"; // what pricing with this card produces
+  basis: 'list' | 'estimate'; // what pricing with this card produces
   entries: readonly RateEntry[];
   required: readonly MeterId[]; // billed meters that must be measured; see section 3
 }

@@ -89,19 +89,19 @@ interface ActivityFacts {
 }
 
 type Cost =
-  | { kind: "priced"; amounts: readonly PricedAmount[] } // one or more
-  | { kind: "unknown"; reason: string };
+  | { kind: 'priced'; amounts: readonly PricedAmount[] } // one or more
+  | { kind: 'unknown'; reason: string };
 
 interface PricedAmount {
   amount: Decimal; // exact, never rounded at storage; may be zero, never negative
   currency: string; // ISO 4217 code, or a namespaced pseudo-currency such as `vendor-x:credits`
-  basis: "reported" | "estimate" | "list" | "included";
+  basis: 'reported' | 'estimate' | 'list' | 'included';
   rateCard?: { id: RateCardId; version: string };
 }
 
 type Funding =
-  | { kind: "drawn"; draws: readonly Draw[] } // may be empty: nothing was drawn
-  | { kind: "unknown"; reason: string };
+  | { kind: 'drawn'; draws: readonly Draw[] } // may be empty: nothing was drawn
+  | { kind: 'unknown'; reason: string };
 
 interface Draw {
   pool: PoolId;
@@ -250,9 +250,9 @@ interface IdentityIndexPort {
     /** Namespaces the caller may write; an existing line outside them is never changed. */
     scope: readonly string[],
   ): Promise<
-    | { kind: "claimed" | "existing"; line: IndexEntry }
-    | { kind: "ambiguous"; lineIds: readonly ActivityId[] }
-    | { kind: "outside"; lineId: ActivityId }
+    | { kind: 'claimed' | 'existing'; line: IndexEntry }
+    | { kind: 'ambiguous'; lineIds: readonly ActivityId[] }
+    | { kind: 'outside'; lineId: ActivityId }
   >;
   lookup(key: ActivityId): Promise<IndexEntry | undefined>;
   claims(): AsyncIterable<{
@@ -333,7 +333,7 @@ Directory rules core relies on (the in-memory directory in `/testing` enforces t
 ```ts
 interface SourceContext {
   readonly meters: MeterRegistry;
-  readonly costObjects: Pick<CostObjectDirectory, "get" | "version">; // read-only
+  readonly costObjects: Pick<CostObjectDirectory, 'get' | 'version'>; // read-only
   readonly clock: { now(): Instant };
   record(input: RecordInput): Promise<RecordResult>;
   correct(input: CorrectInput): Promise<LineView>;
