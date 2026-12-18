@@ -134,7 +134,7 @@ A line is **committed** once its revision 0 is in its home ledger. A line that i
 `source.record(input)` where `input` is the facts plus `id`, optional `aliases` and `hints: AttributionHint[]` (possibly empty). The handle's authority (12.2) applies first: `id`, every alias and every hint's `kind` must be in the handle's namespaces, and every evidence ref's `source` must be one of the handle's sources, else `OutsideAuthority`. A handle therefore cannot present another package's hints.
 
 1. **Validate** the facts (sections 4 and 5.1). Invalid input throws and touches no port.
-2. **Look up** every key in the identity index. Keys mapped to two or more lines → `{ status: 'ambiguous', lineIds }`, nothing changes. (Combining such lines is the Draft merge contract, section 9.) Keys mapped to one line L → step 5 with L. No key mapped → step 3.
+2. **Look up** every key in the identity index. Keys mapped to two or more lines → `{ status: 'ambiguous', lineIds }`, nothing changes. (Combining such lines is the Draft merge contract, section 9.) Keys mapped to one line L → L's canonical id must be in the handle's namespaces (else `OutsideAuthority`, nothing changes), then step 5 with L. No key mapped → step 3.
 3. **Resolve the posting against one directory version.** Read `v = directory.version()` once; call `directory.resolve(hints, occurredAt, v, source)`, where `source` is the first evidence ref's source, so the composer can apply its own trust in each source's hints. A cost object that exists and is not retired at `v` → posted there. `undefined`, or an object missing or retired at `v`, → suspense. Build the complete revision-0 record (facts, posting, hints, stamps, `directoryVersion = v`) as the **intent**.
 4. **Claim** the key set with the proposal `{ lineId: id, home: route(namespace(id)), intent }` (section 10.2). `claimed` → step 5 with this line. `existing` (another caller claimed first) → step 5 with that line; this call's intent is discarded. `ambiguous` → as in step 2.
 5. **Attach and complete.** With line L: claim the full key set for L, which adds any new aliases atomically and re-checks ambiguity. If L is pending, `appendIfAbsent` the intent stored in the index for L to L's home ledger. The directory is not consulted again: completing a pending line always succeeds, whatever has happened to the directory since its intent was built.
@@ -157,7 +157,7 @@ _Example — racing writers._ Two followers call `record(a)` concurrently with d
 In this order:
 
 1. **Check without touching a port.** Validate the facts exactly as `record` does (sections 4 and 5.1). `lineId` must be in the handle's namespaces (every key of a line is, 5.3) and the facts' evidence refs must name the handle's sources, else `OutsideAuthority`. A failure here changes nothing, not even a pending line.
-2. Resolve `lineId` (canonical id or alias) through the identity index; unknown → `UnknownActivity`. Complete a pending line (5.3, step 5).
+2. Resolve `lineId` (canonical id or alias) through the identity index; unknown → `UnknownActivity`. The resolved canonical id must be in the handle's namespaces, else `OutsideAuthority` and nothing changes. Then complete a pending line (5.3, step 5).
 3. Read the line once (`readLine`) and use that one snapshot for steps 4 to 6.
 4. **Replay check.** If a revision with this `correctionKey` exists: same command content → return the line; different content (including a different revision number) → `CorrectionKeyConflict`. This check comes before revision and rank, so a lost response can always be retried with the same command.
 5. `revision` must equal the snapshot's highest revision + 1, else `RevisionConflict` naming that revision. A writer that gets `RevisionConflict` re-reads the line and decides afresh; its next attempt is a **new command** with a new `correctionKey`.
@@ -351,7 +351,7 @@ _Crash safety for followers._ A follower records an activity first and advances 
 
 A `ReportingCut` is `{ positions: Readonly<Record<LedgerId, number>>, directoryVersion: number }`, with one position for every ledger the books know.
 
-- A cut is **valid** if it names exactly the books' ledgers, every position is between -1 (the empty prefix) and that ledger's current head, and `directoryVersion` is at most the directory's current version. Anything else throws `InvalidCut`. Ledgers are append-only, so the records a valid cut includes never change afterwards.
+- A cut is **valid** if it names exactly the books' ledgers, every position is an integer between -1 (the empty prefix) and that ledger's current head, and `directoryVersion` is an integer between 0 and the directory's current version. Anything else throws `InvalidCut`. Ledgers are append-only, so the records a valid cut includes never change afterwards.
 - A valid cut is **coherent** if its `directoryVersion` is at least the largest `directoryVersion` among the records it includes; otherwise `IncoherentCut`. `report`, `line` and `lines` check both, in that order.
 - `books.cut()` reads every ledger's head, then the directory version, so the cut it returns is valid and coherent.
 - Because every version up to the current one is readable (section 11), a valid cut's directory version always names a snapshot.
