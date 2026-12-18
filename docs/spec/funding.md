@@ -1,6 +1,15 @@
 # Funding: `@usage-accounting/core/funding`
 
-Status: Proposed. Depends on [core.md](core.md).
+Status: **Draft.** Intent is recorded here; the contract is not settled and must not be implemented until this document is Proposed. Review found these open questions, which the next revision must answer:
+
+- Reads at a cut: a funding-store position in the read contract, so `remaining` at a cut cannot change when a backdated grant arrives later.
+- Which window a posted draw belongs to (billing time vs `occurredAt`), and how grants, expirations and events at window boundaries count.
+- Partial capacity: represent a known partial draw plus an unknown remainder instead of hiding the known part; a discrepancy rule for provider-reported overdrafts.
+- A total order for demands (one canonical demand per activity; a provider sequence when available).
+- Publishing a recomputed split atomically against one demand snapshot, so no cut shows half of a reallocation.
+- Validating pool references, units and scale before draws reach balances.
+
+Depends on [core.md](core.md).
 
 ## 1. Scope
 
@@ -13,19 +22,21 @@ It is a separate entry point with its own store so that an accounting consumer t
 ```ts
 interface Pool {
   id: PoolId;
-  unit: string;                    // what draws are counted in: a currency, "minutes", "percent"
+  unit: string; // what draws are counted in: a currency, "minutes", "percent"
   maxScale: number;
 }
 
-interface Window {                 // capacity that resets on a schedule
+interface Window {
+  // capacity that resets on a schedule
   pool: PoolId;
-  id: string;                      // unique within the pool, e.g. the start instant
-  start: Instant;                  // inclusive
-  end: Instant;                    // exclusive
-  capacity?: Decimal;              // in the pool's unit, when known
+  id: string; // unique within the pool, e.g. the start instant
+  start: Instant; // inclusive
+  end: Instant; // exclusive
+  capacity?: Decimal; // in the pool's unit, when known
 }
 
-interface Grant {                  // capacity added outside a window: credits, tranches
+interface Grant {
+  // capacity added outside a window: credits, tranches
   pool: PoolId;
   grantId: string;
   amount: Decimal;
@@ -33,19 +44,33 @@ interface Grant {                  // capacity added outside a window: credits, 
   expiresAt?: Instant;
 }
 
-interface Reading {                // an observed balance
+interface Reading {
+  // an observed balance
   pool: PoolId;
   readingId: string;
   observedAt: Instant;
   window?: string;
-  measure: 'used' | 'remaining' | 'used-fraction';
+  measure: "used" | "remaining" | "used-fraction";
   value: Decimal;
   source: SourceId;
 }
 
-type PoolEvent =                   // refill, refund, reset: never draws
-  | { kind: 'refill' | 'refund'; pool: PoolId; eventId: string; at: Instant; amount: Decimal }
-  | { kind: 'reset'; pool: PoolId; eventId: string; at: Instant; window: string };
+type PoolEvent =
+  // refill, refund, reset: never draws
+  | {
+      kind: "refill" | "refund";
+      pool: PoolId;
+      eventId: string;
+      at: Instant;
+      amount: Decimal;
+    }
+  | {
+      kind: "reset";
+      pool: PoolId;
+      eventId: string;
+      at: Instant;
+      window: string;
+    };
 ```
 
 ## 3. Funding store port
@@ -56,13 +81,17 @@ An append-only store with `appendIfAbsent` keyed on (kind, pool, id) and range r
 
 ```ts
 interface FundingContext {
-  definePool(pool: Pool): Promise<void>;           // identical repeat is a no-op; conflicting is PoolConflict
+  definePool(pool: Pool): Promise<void>; // identical repeat is a no-op; conflicting is PoolConflict
   recordWindow(w: Window): Promise<void>;
   recordGrant(g: Grant): Promise<void>;
   recordReading(r: Reading): Promise<void>;
   recordEvent(e: PoolEvent): Promise<void>;
   /** Observation arithmetic only: capacity + grants + refills + refunds − posted draws over the window, at a cut. */
-  remaining(pool: PoolId, window: string, cut: ReportingCut): Promise<Decimal | undefined>;
+  remaining(
+    pool: PoolId,
+    window: string,
+    cut: ReportingCut,
+  ): Promise<Decimal | undefined>;
   latestReading(pool: PoolId, asOf: Instant): Promise<Reading | undefined>;
 }
 ```
@@ -81,12 +110,15 @@ interface SpillRule {
 
 interface Demand {
   activity: ActivityId;
-  evidenceTime: Instant;           // the provider's billing or completion time
-  amount: Decimal;                 // in the tiers' unit
-  reported?: readonly Draw[];      // a provider-reported debit, if any
+  evidenceTime: Instant; // the provider's billing or completion time
+  amount: Decimal; // in the tiers' unit
+  reported?: readonly Draw[]; // a provider-reported debit, if any
 }
 
-function inferSplits(rule: SpillRule, demands: readonly Demand[]): ReadonlyMap<ActivityId, Funding>;
+function inferSplits(
+  rule: SpillRule,
+  demands: readonly Demand[],
+): ReadonlyMap<ActivityId, Funding>;
 ```
 
 - Demands are processed in order of `(evidenceTime, activity id)`, **never** in input order. The result is the same for any permutation of the input.
@@ -97,6 +129,6 @@ function inferSplits(rule: SpillRule, demands: readonly Demand[]): ReadonlyMap<A
 
 `planSplitCorrections(previous, next)` compares two results and lists the activities whose funding changed, so the caller can issue corrections. When a late demand arrives with an evidence time earlier than demands already split in the same window, the caller re-runs `inferSplits` for the window and corrects every changed activity. Late evidence therefore revises the split; it never lets two activities both claim the last unit of a tier.
 
-*Example.* Included-minutes tier with capacity 10, then paid unbounded. Jobs A (evidence 10:00, 6 minutes) and B (10:05, 6 minutes) arrive B first. Result: A → included 6; B → included 4 + paid 2. If C (09:55, 3 minutes) arrives later: C → included 3; A → included 6; B → included 1 + paid 5; A is unchanged, B gets a correction.
+_Example._ Included-minutes tier with capacity 10, then paid unbounded. Jobs A (evidence 10:00, 6 minutes) and B (10:05, 6 minutes) arrive B first. Result: A → included 6; B → included 4 + paid 2. If C (09:55, 3 minutes) arrives later: C → included 3; A → included 6; B → included 1 + paid 5; A is unchanged, B gets a correction.
 
-*Validation.* Property tests: split results are independent of input order; the sum of draws per tier never exceeds its capacity; the sum of each activity's draws equals its demand unless funding is unknown.
+_Validation._ Property tests: split results are independent of input order; the sum of draws per tier never exceeds its capacity; the sum of each activity's draws equals its demand unless funding is unknown.
