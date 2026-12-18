@@ -12,4 +12,4 @@ The first release uses the same workflow. If npm cannot configure trusted publis
 
 ## Repository settings
 
-Create the `leak-check` environment with a deployment branch rule allowing only main. Store `LEAK_DENYLIST` only in that environment and remove repository and organization copies. Configure the `npm` environment for required maintainer reviewers, main-only deployments, and no administrator bypass. Protect main by requiring the `Leak check` and `ci` jobs.
+Create the `leak-check` environment with a deployment branch rule allowing only main. Store `LEAK_DENYLIST` only in that environment and remove repository and organization copies. Configure the `npm` environment for required maintainer reviewers, main-only deployments, and no administrator bypass. Protect main by requiring the `Leak check`, `ci`, `check`, `runtime (22.14.0)`, `runtime (22)` and `runtime (24)` checks, so every job must report success itself.
