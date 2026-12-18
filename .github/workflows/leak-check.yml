@@ -1,0 +1,45 @@
+# Only code on main receives the secret; PR contents are read as data.
+# pull_request_target is safe here because no code from the head checkout runs.
+name: Leak check
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  leak-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.after }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.event.after }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Scan committed objects
+        env:
+          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: |
+          if [ ! -f trusted/scripts/leak-check.ts ]; then
+            echo '::notice::Leak scanner is bootstrapping.'
+            exit 0
+          fi
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            node trusted/scripts/leak-check.ts --root head --range "$HEAD"
+          else
+            node trusted/scripts/leak-check.ts --root head --range "$BASE..$HEAD"
+          fi

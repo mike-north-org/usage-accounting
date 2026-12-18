@@ -7,6 +7,31 @@ import { describe, expect, it } from 'vitest';
 import { loadDenylist, scan } from '../leak-check.ts';
 
 describe('leak scanner', () => {
+  it('allows only a reviewed exact value and path, never a denylist match', () => {
+    const value = ['person', 'host'].join('@');
+    const rules = [{ path: 'fixture', rule: 'email', value }];
+    expect(scan(value, 'fixture', [], rules)).toEqual([]);
+    expect(scan(value, 'other', [], rules)).toContain('other:1: email');
+    expect(scan(value, 'fixture', [new RegExp(value)], rules)).toContain(
+      'fixture:1: private-denylist #1',
+    );
+  });
+  it('does not honor inline markers and finds addresses followed by punctuation', () => {
+    expect(
+      scan(
+        ['person', 'private.test. leak-check: allow email'].join('@'),
+        'fixture',
+        [],
+      ),
+    ).toContain('fixture:1: email');
+    expect(scan(['10', '1', '2', '3', ''].join('.'), 'fixture', [])).toContain(
+      'fixture:1: private-ipv4',
+    );
+    expect(scan(['fd00', '', '1.'].join(':'), 'fixture', [])).toContain(
+      'fixture:1: private-ipv6',
+    );
+    expect(scan('fd00:1', 'fixture', [])).toEqual([]);
+  });
   it('distinguishes package specifiers from single-label mailboxes', () => {
     for (const text of [
       'name@1.2.3',
@@ -52,9 +77,9 @@ describe('leak scanner', () => {
 
   it('does not honor markers in commit messages', () => {
     const value = ['person', 'intranet'].join('@');
-    expect(
-      scan(`${value} leak-check: allow email`, 'commit', [], false),
-    ).toContain('commit:1: email');
+    expect(scan(`${value} leak-check: allow email`, 'commit', [])).toContain(
+      'commit:1: email',
+    );
   });
   it('detects private network, identity, path and fingerprint values', () => {
     const samples: [string, string][] = [
@@ -104,7 +129,7 @@ describe('leak scanner', () => {
       scan(`${value} leak-check: allow private-ipv4`, 'fixture', [
         new RegExp(value),
       ]),
-    ).toEqual(['fixture:1: private-denylist #1']);
+    ).toEqual(['fixture:1: private-ipv4', 'fixture:1: private-denylist #1']);
   });
 
   it('reports commit labels without disclosing private matches', () => {

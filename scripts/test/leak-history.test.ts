@@ -100,6 +100,29 @@ describe.skipIf(Number(process.versions.node.split('.')[0]) < 24)(
         writeFileSync(join(repo, 'file'), 'cleaner');
         const cleanHead = commit('clean');
         expect(check(head, cleanHead).status).toBe(0);
+        rmSync(join(repo, 'file'));
+        symlinkSync(secret, join(repo, 'file'));
+        commit('type change');
+        rmSync(join(repo, 'file'));
+        const removed = commit('remove link');
+        expect(check(cleanHead, removed).stdout).toContain(
+          'private-denylist #1',
+        );
+        writeFileSync(join(repo, 'source'), 'clean');
+        const renameBase = commit('source');
+        git('mv', 'source', secret);
+        commit('rename');
+        rmSync(join(repo, secret));
+        const renameEnd = commit('remove renamed');
+        const renamed = check(renameBase, renameEnd);
+        expect(renamed.stdout).toContain('private-denylist #1');
+        expect(renamed.stdout).not.toContain(secret);
+        writeFileSync(join(repo, 'unstaged'), secret);
+        const local = spawnSync(process.execPath, [scanner, '--root', repo], {
+          encoding: 'utf8',
+          env: { ...process.env, LEAK_DENYLIST: '', LEAK_DENYLIST_FILE: deny },
+        });
+        expect(local.stdout).toContain('private-denylist #1');
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

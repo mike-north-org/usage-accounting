@@ -19,6 +19,17 @@ jobs:
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:ci
+      - name: Scan the release tree
+        run: node scripts/leak-check.ts --root .
+        env:
+          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
+      - run: mkdir -p artifacts
+      - run: pnpm -r pack --pack-destination "$GITHUB_WORKSPACE/artifacts"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: artifacts/*.tgz
+          if-no-files-found: error
   publish:
     if: github.ref == 'refs/heads/main'
     needs: verify
@@ -28,19 +39,16 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@v4
         with:
-          persist-credentials: false
+          name: packages
+          path: artifacts
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           registry-url: https://registry.npmjs.org
+      # Publish only the archives produced by the verified job.
       - run: |
-          current="$(npm --version)"
-          if [ "$(printf '%s\n' 11.5.1 "$current" | sort -V | head -n1)" != 11.5.1 ]; then
-            npm install -g npm@11
-          fi
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      # pnpm help publish does not document OIDC exchange; npm performs the upload.
-      - run: pnpm -r --filter '!./' exec npm publish
+          for archive in artifacts/*.tgz; do
+            npm publish "$archive" --provenance --access public
+          done
