@@ -11,6 +11,7 @@ jobs:
     if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         node: ['22.14.0', '22', '24']
     steps:
@@ -26,13 +27,58 @@ jobs:
       - if: matrix.node != '24'
         run: pnpm typecheck && pnpm test && pnpm build
       - if: matrix.node == '24'
-        run: pnpm check
-        env:
-          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
-          LEAK_DENYLIST_OPTIONAL: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '1' || '0' }}
-      - if: matrix.node == '24' && github.event_name == 'pull_request'
-        run: node scripts/leak-check.ts --commits "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
-        env:
-          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
-          LEAK_DENYLIST_OPTIONAL: ${{ github.event.pull_request.head.repo.full_name != github.repository && '1' || '0' }}
+        run: pnpm check:ci
       - run: pnpm -r pack --dry-run
+      - if: matrix.node == '22.14.0' || matrix.node == '24'
+        run: pnpm smoke
+  leak-check:
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || github.sha }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Detect trusted scanner
+        id: scanner
+        run: |
+          if [ -f trusted/scripts/leak-check.ts ]; then
+            echo 'trusted=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Scan committed objects
+        if: steps.scanner.outputs.trusted == 'true'
+        env:
+          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
+          LEAK_DENYLIST_OPTIONAL: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]') && '1' || '0' }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            node trusted/scripts/leak-check.ts --root head --range "$HEAD"
+          else
+            node trusted/scripts/leak-check.ts --root head --range "$BASE..$HEAD"
+          fi
+      - name: Bootstrap scanner without secrets
+        if: steps.scanner.outputs.trusted != 'true'
+        env:
+          LEAK_DENYLIST_OPTIONAL: '1'
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          echo '::notice::Leak scanner is bootstrapping from the proposed revision.'
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            node head/scripts/leak-check.ts --root head --range "$HEAD"
+          else
+            node head/scripts/leak-check.ts --root head --range "$BASE..$HEAD"
+          fi

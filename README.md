@@ -15,3 +15,5 @@ Work in progress: nothing is published yet.
 ## Development
 
 Use Node 24, then run `corepack enable`, `pnpm install`, and `pnpm check`.
+
+# The core package is private until the release that first ships it makes it publishable.

@@ -7,5 +7,5 @@ scratch/
 .DS_Store
 *.tsbuildinfo
 
-# Claude Code local configuration (auto-added)
+# Local editor configuration
 .claude/*.local.*

@@ -1,9 +1,27 @@
-# Trusted publishing uses OIDC; required reviewers on the npm environment gate every publish.
+# The npm environment must require reviewers and restrict deployment branches to main.
+# npm trusted publishing must name this repository, release.yml, and the npm environment.
 name: Release
 # Releases are started deliberately by a maintainer.
 on: workflow_dispatch
 jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:ci
   publish:
+    if: github.ref == 'refs/heads/main'
+    needs: verify
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -24,7 +42,5 @@ jobs:
           fi
       - run: corepack enable
       - run: pnpm install --frozen-lockfile
-      - run: pnpm check
-        env:
-          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
-      - run: pnpm changeset publish
+      # pnpm help publish does not document OIDC exchange; npm performs the upload.
+      - run: pnpm -r --filter '!./' exec npm publish

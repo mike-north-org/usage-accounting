@@ -7,6 +7,55 @@ import { describe, expect, it } from 'vitest';
 import { loadDenylist, scan } from '../leak-check.ts';
 
 describe('leak scanner', () => {
+  it('distinguishes package specifiers from single-label mailboxes', () => {
+    for (const text of [
+      'name@1.2.3',
+      '@scope/name@^1',
+      'name@workspace:*',
+      'actions/checkout@v7',
+    ])
+      expect(scan(text, 'fixture', [])).toEqual([]);
+    for (const text of [
+      ['person', 'host'].join('@'),
+      ['person', 'v7'].join('@'),
+    ])
+      expect(scan(text, 'fixture', [])).toContain('fixture:1: email');
+  });
+
+  it('detects quoted home paths with spaces without matching ordinary quoted text', () => {
+    for (const text of [
+      ['"', 'Users/Some Name/file"'].join('/'),
+      ['"', 'Users/Some Name"'].join('/'),
+    ])
+      expect(scan(text, 'fixture', [])).toContain('fixture:1: home-path');
+    for (const text of ['"/Users"', '"/public/Some Name/file"'])
+      expect(scan(text, 'fixture', [])).toEqual([]);
+  });
+  it('enforces exact exceptions and validates address boundaries', () => {
+    const ip = ['10', '2', '3', '4'].join('.');
+    expect(
+      scan(`${ip} leak-check: allow private-ipv4-extra`, 'fixture', []),
+    ).toContain('fixture:1: private-ipv4');
+    expect(
+      scan('10.999.2.3 110.2.3.4 2001:db8:fd12::1', 'fixture', []),
+    ).toEqual([]);
+    expect(scan(['person', 'intranet'].join('@'), 'fixture', [])).toContain(
+      'fixture:1: email',
+    );
+    expect(
+      scan(['noreply', 'private.test'].join('@'), 'fixture', []),
+    ).toContain('fixture:1: email');
+    expect(scan('SHA256:' + 'a'.repeat(43), 'fixture', [])).toContain(
+      'fixture:1: fingerprint',
+    );
+  });
+
+  it('does not honor markers in commit messages', () => {
+    const value = ['person', 'intranet'].join('@');
+    expect(
+      scan(`${value} leak-check: allow email`, 'commit', [], false),
+    ).toContain('commit:1: email');
+  });
   it('detects private network, identity, path and fingerprint values', () => {
     const samples: [string, string][] = [
       ['private-ipv4', ['10', '1', '2', '3'].join('.')],
@@ -43,9 +92,9 @@ describe('leak scanner', () => {
       expect(scan(value, 'fixture', [])).toContain(`fixture:1: ${rule}`);
     for (const domain of ['example.com', 'example.org', 'example.net'])
       expect(scan(['test', domain].join('@'), 'fixture', [])).toEqual([]);
-    expect(scan(['noreply', 'private.test'].join('@'), 'fixture', [])).toEqual(
-      [],
-    );
+    expect(scan(['noreply', 'private.test'].join('@'), 'fixture', [])).toEqual([
+      'fixture:1: email',
+    ]);
     expect(scan('a'.repeat(40), 'fixture', [])).toEqual([]);
   });
 
@@ -97,7 +146,7 @@ describe('leak scanner', () => {
       const escaped = subject.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const result = spawnSync(
         process.execPath,
-        ['scripts/leak-check.ts', '--commits', hash],
+        ['scripts/leak-check.ts', '--range', hash],
         {
           encoding: 'utf8',
           env: {
