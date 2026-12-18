@@ -44,3 +44,15 @@ jobs:
           name: runtime-package
           path: artifacts
       - run: node artifacts/smoke-consumer.mjs artifacts/*.tgz
+  ci:
+    needs: [check, runtime]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all CI jobs
+        env:
+          CHECK: ${{ needs.check.result }}
+          RUNTIME: ${{ needs.runtime.result }}
+        run: |
+          test "$CHECK" = success
+          test "$RUNTIME" = success
