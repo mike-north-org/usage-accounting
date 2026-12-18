@@ -1,0 +1,61 @@
+# Only code on main receives the secret; PR contents are read as data.
+# pull_request_target is safe here because no code from the head checkout runs.
+name: Leak check
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  leak-check:
+    runs-on: ubuntu-latest
+    environment: leak-check
+    steps:
+      - name: Fetch trusted scanner
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          TRUSTED: ${{ github.event.pull_request.base.sha || github.event.after }}
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q trusted
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git -C trusted -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --no-tags --depth=1 "$SERVER/$REPOSITORY.git" "$TRUSTED" 2>/dev/null
+          git -C trusted checkout -q --detach "$TRUSTED" >/dev/null 2>&1
+      - name: Fetch proposed objects
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+          TOKEN: ${{ github.token }}
+        run: |
+          git init --bare -q objects.git
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          if [ -n "$NUMBER" ]; then ref="refs/pull/$NUMBER/head"; else ref="$HEAD"; fi
+          if [[ "$BASE" =~ ^0+$ ]]; then base="$HEAD"; else base="$BASE"; fi
+          git --git-dir=objects.git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --no-tags "$SERVER/$REPOSITORY.git" "$base" "$ref" 2>/dev/null
+          git --git-dir=objects.git cat-file -e "$base^{commit}"
+          git --git-dir=objects.git cat-file -e "$HEAD^{commit}"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Scan committed objects
+        env:
+          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+        run: |
+          if [ ! -f trusted/scripts/leak-check.ts ]; then
+            echo '::error::Trusted scanner is missing.'
+            exit 1
+          fi
+          if [[ "$BASE" =~ ^0+$ ]]; then
+            node trusted/scripts/leak-check.ts --git-dir objects.git --range "$HEAD" --trusted-base "$HEAD"
+          else
+            node trusted/scripts/leak-check.ts --git-dir objects.git --range "$BASE..$HEAD" --trusted-base "$BASE"
+          fi

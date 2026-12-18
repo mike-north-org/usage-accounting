@@ -1,0 +1,4 @@
+# Generated and installed files are not source.
+node_modules
+dist
+pnpm-lock.yaml
