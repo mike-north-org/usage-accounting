@@ -8,6 +8,7 @@ Status: **Draft.** Intent is recorded here; the contract is not settled and must
 - A total order for demands (one canonical demand per activity; a provider sequence when available).
 - Publishing a recomputed split atomically against one demand snapshot, so no cut shows half of a reallocation.
 - Validating pool references, units and scale before draws reach balances.
+- Authority: which payer and vendor rules the composer grants a source or vendor package, and how inference receives them, so a package cannot attribute draws beyond what the composer delegated.
 
 Depends on [core.md](core.md).
 

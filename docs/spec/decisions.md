@@ -4,6 +4,7 @@ Decisions the specs rely on. Newest first. _Accepted_ decisions are confirmed by
 
 | #   | Decision                                                                                                                                                                                         | Status   |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
+| D11 | Each evidence-source package gets its own handle, scoped by the composer to the sources and activity namespaces it speaks for. Postings come only from hints, through the composer's resolver.   | Proposed |
 | D10 | Assignment is the composer's: it is on the books, not on the context evidence sources receive.                                                                                                   | Proposed |
 | D9  | Reports use the cost-object tree at the cut's directory version (`as-of-cut`). An `as-incurred` mode is Draft until a consumer needs it.                                                         | Proposed |
 | D8  | Exact decimals everywhere; amounts are rounded once, at presentation, `half-even` by default. A vendor's own billing rounding is a declared derived meter, not presentation rounding.            | Proposed |

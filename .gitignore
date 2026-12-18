@@ -6,3 +6,6 @@ scratch/
 *.local.*
 .DS_Store
 *.tsbuildinfo
+
+# Claude Code local configuration (auto-added)
+.claude/*.local.*
