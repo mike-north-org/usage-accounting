@@ -1,4 +1,4 @@
-# Validate changes across supported Node versions.
+# Validate the source and the packed package across supported Node versions.
 name: CI
 on: [pull_request, push, workflow_dispatch]
 permissions:
@@ -10,25 +10,37 @@ jobs:
   check:
     if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check:ci
+      - run: mkdir -p artifacts
+      - run: pnpm --filter @usage-accounting/core pack --pack-destination "$GITHUB_WORKSPACE/artifacts"
+      - run: cp scripts/smoke-consumer.mjs artifacts/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runtime-package
+          path: artifacts/
+          if-no-files-found: error
+  runtime:
+    needs: check
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         node: ['22.14.0', '22', '24']
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-      - run: corepack enable
-      - run: pnpm install --frozen-lockfile
-      - if: matrix.node != '24'
-        run: pnpm typecheck && pnpm test && pnpm build
-      - if: matrix.node == '24'
-        run: pnpm check:ci
-      - run: pnpm -r pack --dry-run
-      # Node 24 runs the TypeScript smoke harness natively.
-      - if: matrix.node == '24'
-        run: pnpm smoke
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: runtime-package
+          path: artifacts
+      - run: node artifacts/smoke-consumer.mjs artifacts/*.tgz

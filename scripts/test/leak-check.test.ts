@@ -1,5 +1,5 @@
 /** Exercises the scanner against synthetic content and commit messages. */
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -7,6 +7,12 @@ import { describe, expect, it } from 'vitest';
 import { loadDenylist, scan } from '../leak-check.ts';
 
 describe('leak scanner', () => {
+  it('declares the compiler range used by packed-consumer checks', () => {
+    const manifest = JSON.parse(
+      readFileSync('packages/core/package.json', 'utf8'),
+    ) as { devDependencies?: { typescript?: string } };
+    expect(manifest.devDependencies?.typescript).toBe('~6.0.0');
+  });
   it('rejects duplicate archive members before extraction', () => {
     const dir = mkdtempSync(join(tmpdir(), 'archive-test-'));
     try {

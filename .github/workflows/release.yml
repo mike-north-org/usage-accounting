@@ -83,7 +83,25 @@ jobs:
           LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
         run: |
           (cd artifacts && sha256sum -c SHA256SUMS)
+          mkdir -p unpacked
           for archive in artifacts/*.tgz; do
+            tar -tzf "$archive" > /dev/null
+            python3 scripts/validate-archive.py "$archive"
+            unpack="$(mktemp -d "$PWD/unpacked/package-XXXXXXXX")"
+            tar -xzf "$archive" -C "$unpack"
+            node scripts/leak-check.ts --files "$unpack"
+          done
+      - name: Rebuild archives from scanned files
+        run: |
+          mkdir -p rebuilt
+          for directory in unpacked/*/package; do
+            (cd "$directory" && npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/rebuilt")
+          done
+      - name: Verify and scan rebuilt archives
+        env:
+          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}
+        run: |
+          for archive in rebuilt/*.tgz; do
             tar -tzf "$archive" > /dev/null
             python3 scripts/validate-archive.py "$archive"
             unpack="$(mktemp -d)"
@@ -91,6 +109,13 @@ jobs:
             node scripts/leak-check.ts --files "$unpack"
             rm -rf "$unpack"
           done
+          (cd rebuilt && sha256sum ./*.tgz > SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scanned-packages
+          path: rebuilt/
+          retention-days: 1
+          if-no-files-found: error
   publish:
     if: github.ref == 'refs/heads/main'
     needs: scan
@@ -102,7 +127,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: packages
+          name: scanned-packages
           path: artifacts
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

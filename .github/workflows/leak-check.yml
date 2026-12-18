@@ -15,11 +15,24 @@ jobs:
     environment: leak-check
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request_target' || github.event.before != '0000000000000000000000000000000000000000'
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.after }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: trusted
           fetch-depth: 0
           persist-credentials: false
+      - name: Bootstrap trusted scanner on first push
+        if: github.event_name == 'push' && github.event.before == '0000000000000000000000000000000000000000'
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD: ${{ github.event.after }}
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q trusted
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          git -C trusted -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --no-tags "$SERVER/$REPOSITORY.git" "$HEAD" 2>/dev/null
+          git -C trusted checkout -q --detach "$HEAD"
       - name: Fetch proposed objects
         env:
           SERVER: ${{ github.server_url }}

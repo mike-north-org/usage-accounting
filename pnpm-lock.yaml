@@ -213,7 +213,11 @@ importers:
         specifier: ^5.0.0
         version: 5.1.2(@types/node@24.19.5)(vite@8.4.4(@types/node@24.19.5))
 
-  packages/core: {}
+  packages/core:
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
 
 packages:
 

@@ -3,7 +3,13 @@
   "compilerOptions": {
     "noEmit": true,
     "allowImportingTsExtensions": true,
+    "allowJs": true,
     "types": ["node"]
   },
-  "include": ["scripts/**/*.ts", "packages/**/*.ts", "vitest.config.ts"]
+  "include": [
+    "scripts/**/*.ts",
+    "scripts/**/*.mjs",
+    "packages/**/*.ts",
+    "vitest.config.ts"
+  ]
 }
