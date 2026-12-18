@@ -7,6 +7,41 @@ import { describe, expect, it } from 'vitest';
 import { loadDenylist, scan } from '../leak-check.ts';
 
 describe('leak scanner', () => {
+  it('rejects an explicitly configured missing denylist file', () => {
+    expect(() =>
+      loadDenylist({
+        LEAK_DENYLIST_FILE: join(tmpdir(), 'missing-pattern-file-test'),
+      }),
+    ).toThrow();
+  });
+
+  it.skipIf(Number(process.versions.node.split('.')[0]) < 24)(
+    'scans plain directory contents',
+    () => {
+      const dir = mkdtempSync(join(tmpdir(), 'plain-scan-'));
+      try {
+        writeFileSync(join(dir, 'sample'), ['person', 'host'].join('@'));
+        writeFileSync(join(dir, 'patterns'), '');
+        const result = spawnSync(
+          process.execPath,
+          ['scripts/leak-check.ts', '--files', dir],
+          {
+            encoding: 'utf8',
+            env: {
+              ...process.env,
+              LEAK_DENYLIST: '',
+              LEAK_DENYLIST_FILE: join(dir, 'patterns'),
+              LEAK_DENYLIST_OPTIONAL: '1',
+            },
+          },
+        );
+        expect(result.status).toBe(1);
+        expect(result.stdout).toContain('email');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
   it('allows only a reviewed exact value and path, never a denylist match', () => {
     const value = ['person', 'host'].join('@');
     const rules = [{ path: 'fixture', rule: 'email', value }];
@@ -177,7 +212,7 @@ describe('leak scanner', () => {
           env: {
             ...process.env,
             LEAK_DENYLIST: `^${escaped}$`,
-            LEAK_DENYLIST_FILE: join(tmpdir(), 'nonexistent-leak-patterns'),
+            LEAK_DENYLIST_FILE: undefined,
           },
         },
       );

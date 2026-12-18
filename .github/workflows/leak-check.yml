@@ -12,6 +12,7 @@ permissions:
 jobs:
   leak-check:
     runs-on: ubuntu-latest
+    environment: leak-check
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,12 +20,19 @@ jobs:
           path: trusted
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.event.after }}
-          path: head
-          fetch-depth: 0
-          persist-credentials: false
+      - name: Fetch proposed objects
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
+          TOKEN: ${{ github.token }}
+        run: |
+          git init head
+          auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')"
+          if [ -n "$NUMBER" ]; then ref="refs/pull/$NUMBER/head"; else ref="$HEAD"; fi
+          git -C head -c "http.extraheader=AUTHORIZATION: basic $auth" fetch --no-tags "$SERVER/$REPOSITORY.git" "$ref"
+          git -C head checkout --detach "$HEAD"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
@@ -35,8 +43,8 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha || github.event.after }}
         run: |
           if [ ! -f trusted/scripts/leak-check.ts ]; then
-            echo '::notice::Leak scanner is bootstrapping.'
-            exit 0
+            echo '::error::Trusted scanner is missing.'
+            exit 1
           fi
           if [[ "$BASE" =~ ^0+$ ]]; then
             node trusted/scripts/leak-check.ts --root head --range "$HEAD"

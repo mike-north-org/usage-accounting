@@ -1,6 +1,12 @@
 /** Detects private identifiers in repository content and optional commit messages. */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, lstatSync, readlinkSync } from 'node:fs';
+import {
+  existsSync,
+  readFileSync,
+  lstatSync,
+  readlinkSync,
+  readdirSync,
+} from 'node:fs';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -91,6 +97,11 @@ export function scan(
 
 /** Load private patterns without printing their contents on errors. */
 export function loadDenylist(env: NodeJS.ProcessEnv): RegExp[] {
+  if (
+    env.LEAK_DENYLIST_FILE !== undefined &&
+    !existsSync(env.LEAK_DENYLIST_FILE)
+  )
+    throw new Error('Private denylist file is unavailable');
   const file =
     env.LEAK_DENYLIST_FILE ??
     join(homedir(), '.config', 'usage-accounting', 'leak-denylist');
@@ -138,6 +149,9 @@ function main(): void {
   const root = rootIndex >= 0 ? (process.argv[rootIndex + 1] ?? '.') : '.';
   const index = process.argv.indexOf('--range');
   const range = index >= 0 ? process.argv[index + 1] : undefined;
+  const filesIndex = process.argv.indexOf('--files');
+  const filesRoot = filesIndex >= 0 ? process.argv[filesIndex + 1] : undefined;
+  if (filesIndex >= 0 && !filesRoot) throw new Error('A directory is required');
   if (index >= 0 && !range) throw new Error('A commit range is required');
   let number = 0;
   const inspect = (path: string, data: Buffer): void => {
@@ -171,6 +185,25 @@ function main(): void {
       ),
     );
   };
+  if (filesRoot) {
+    const walk = (directory: string, relative: string): void => {
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const path = relative ? `${relative}/${entry.name}` : entry.name;
+        const full = join(directory, entry.name);
+        if (entry.isDirectory()) walk(full, path);
+        else if (entry.isSymbolicLink())
+          inspect(path, Buffer.from(readlinkSync(full)));
+        else if (entry.isFile()) inspect(path, readFileSync(full));
+        else throw new Error('Unsupported file in scanned directory');
+      }
+    };
+    walk(filesRoot, '');
+    findings.forEach((finding) => {
+      console.log(finding);
+    });
+    if (findings.length) process.exitCode = 1;
+    return;
+  }
   const tree = range ? 'HEAD' : git(root, ['write-tree']).toString().trim();
   const entries = git(root, ['ls-tree', '-rz', '--full-tree', tree])
     .toString('utf8')
