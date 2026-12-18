@@ -1,5 +1,6 @@
 /** Detects private identifiers in repository content and optional commit messages. */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import {
   existsSync,
   readFileSync,
@@ -21,6 +22,7 @@ export function scan(
   label: string,
   denylist: RegExp[],
   exceptions: Exception[] = [],
+  commitEmails: ReadonlySet<string> = new Set(),
 ): string[] {
   const findings: string[] = [];
   const rules: [string, RegExp][] = [
@@ -40,11 +42,21 @@ export function scan(
     ],
   ];
   content.split(/\r?\n/).forEach((line, index) => {
+    // Only a co-author trailer may repeat an identity already in reachable history.
+    const trailerAddress =
+      /^Co-authored-by:\s+[^<>\r\n]*<([^<>\s]+)>\s*$/i.exec(line)?.[1];
     for (const [name, pattern] of rules) {
       const matches = [...line.matchAll(pattern)];
       if (
         matches.some((result) => {
           const match = result[0];
+          if (
+            name === 'email' &&
+            trailerAddress === match &&
+            result.index === line.lastIndexOf('<') + 1 &&
+            commitEmails.has(match.toLowerCase())
+          )
+            return false;
           if (
             exceptions.some(
               (entry) =>
@@ -133,8 +145,37 @@ function git(root: string, args: string[]): Buffer {
   }
 }
 
+/** Collect public commit identities without buffering or logging Git output. */
+async function reachableEmails(
+  root: string,
+  head: string,
+): Promise<Set<string>> {
+  const child = spawn('git', ['log', '--format=%ae%n%ce', head], {
+    cwd: root,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const completed = new Promise<void>((resolve, reject) => {
+    child.on('error', () => {
+      reject(new Error('Unable to read repository identities'));
+    });
+    child.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error('Unable to read repository identities'));
+    });
+  });
+  const emails = new Set<string>();
+  for await (const line of createInterface({
+    input: child.stdout,
+    crlfDelay: Infinity,
+  })) {
+    if (line) emails.add(line.toLowerCase());
+  }
+  await completed;
+  return emails;
+}
+
 /** Inspect the index or committed trees and all changed blobs in a range. */
-function main(): void {
+async function main(): Promise<void> {
   const denylist = loadDenylist(process.env);
   const exceptions = JSON.parse(
     readFileSync(new URL('./leak-check-allow.json', import.meta.url), 'utf8'),
@@ -204,7 +245,16 @@ function main(): void {
     if (findings.length) process.exitCode = 1;
     return;
   }
-  const tree = range ? 'HEAD' : git(root, ['write-tree']).toString().trim();
+  const rangeHead = range
+    ? range.includes('..')
+      ? range.slice(range.lastIndexOf('..') + 2) || 'HEAD'
+      : range
+    : '';
+  const tree = range
+    ? git(root, ['rev-parse', '--verify', `${rangeHead}^{commit}`])
+        .toString()
+        .trim()
+    : git(root, ['write-tree']).toString().trim();
   const entries = git(root, ['ls-tree', '-rz', '--full-tree', tree])
     .toString('utf8')
     .split('\0');
@@ -231,6 +281,7 @@ function main(): void {
     }
   }
   if (range) {
+    const commitEmails = await reachableEmails(root, tree);
     const commits = git(root, ['rev-list', '--reverse', range])
       .toString()
       .trim()
@@ -242,6 +293,8 @@ function main(): void {
           git(root, ['show', '-s', '--format=%B', commit]).toString(),
           `commit ${commit}`,
           denylist,
+          [],
+          commitEmails,
         ),
       );
       const records = git(root, [
@@ -283,4 +336,4 @@ function lstatSafe(path: string): boolean {
   }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  main();
+  await main();

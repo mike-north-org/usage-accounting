@@ -8,6 +8,73 @@ import { describe, expect, it } from 'vitest';
 describe.skipIf(Number(process.versions.node.split('.')[0]) < 24)(
   'history scanning',
   () => {
+    it('exempts trailer addresses in reachable headers only', () => {
+      const repo = mkdtempSync(join(tmpdir(), 'trailer-test-'));
+      const author = ['writer', 'synthetic.test'].join('@');
+      const committer = ['integrator', 'synthetic.test'].join('@');
+      const other = ['other', 'synthetic.test'].join('@');
+      const env = {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_AUTHOR_NAME: 'Writer',
+        GIT_AUTHOR_EMAIL: author,
+        GIT_COMMITTER_NAME: 'Integrator',
+        GIT_COMMITTER_EMAIL: committer,
+      };
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
+      try {
+        git('init', '-q');
+        git('commit', '--allow-empty', '-q', '-m', 'base');
+        const base = git('rev-parse', 'HEAD');
+        git(
+          'commit',
+          '--allow-empty',
+          '-q',
+          '--author',
+          `Another <${committer}>`,
+          '-m',
+          `change\n\nCo-authored-by: Writer <${author.toUpperCase()}>\nCo-authored-by: Integrator <${committer}>`,
+        );
+        const good = git('rev-parse', 'HEAD');
+        const check = (range: string) =>
+          spawnSync(
+            process.execPath,
+            [
+              resolve('scripts/leak-check.ts'),
+              '--root',
+              repo,
+              '--range',
+              range,
+            ],
+            {
+              encoding: 'utf8',
+              env: {
+                ...env,
+                LEAK_DENYLIST: 'unrelated-synthetic-pattern',
+                LEAK_DENYLIST_FILE: undefined,
+              },
+            },
+          );
+        expect(check(`${base}..${good}`).status).toBe(0);
+        git(
+          'commit',
+          '--allow-empty',
+          '-q',
+          '-m',
+          `change\n\nCo-authored-by: Other <${other}>`,
+        );
+        const bad = check(`${good}..HEAD`);
+        expect(bad.status).toBe(1);
+        expect(bad.stdout).toContain('email');
+        expect(bad.stdout).not.toContain(other);
+        git('commit', '--allow-empty', '-q', '-m', `message ${author}`);
+        expect(check('HEAD^..HEAD').stdout).toContain('email');
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    });
     it('finds removed blobs, unsafe paths, symlink targets, messages and merge resolutions', () => {
       const dir = mkdtempSync(join(tmpdir(), 'history-test-'));
       const repo = join(dir, 'repo');
