@@ -71,7 +71,7 @@ it('is independent of topology and replay', async () => {
                 occurredAt: instant('2024-01-01T00:00:00Z'),
                 evidence: [{ source: sourceId(`${ns}:log`), ref: 'entry' }],
                 measurements: [],
-                dimensions: {},
+                dimensions: i % 3 === 0 ? {} : { model: i % 2 ? 'absent' : '' },
                 cost: {
                   kind: 'priced' as const,
                   amounts: [
@@ -105,7 +105,10 @@ it('is independent of topology and replay', async () => {
             );
             await source.record(input);
           }
-          const options = { asOf: instant('2024-01-01T00:00:00Z') };
+          const options = {
+            asOf: instant('2024-01-01T00:00:00Z'),
+            breakdown: ['model', 'tool'],
+          };
           const before = await books.report(await books.cut(), options);
           for (const input of inputs)
             expect((await source.record(input)).status).toBe('existing');
@@ -120,6 +123,33 @@ it('is independent of topology and replay', async () => {
           }
           expect(after.objects[0]?.direct.lines).toBe(values.length);
           expect(after.suspense.lines).toBe(0);
+          for (const object of after.objects) {
+            for (const part of object.breakdown ?? []) {
+              for (const side of ['direct', 'rolledUp'] as const) {
+                expect(
+                  part[side].reduce(
+                    (sum, bucket) => sum + bucket.totals.lines,
+                    0,
+                  ),
+                ).toBe(object[side].lines);
+                for (const money of object[side].money) {
+                  const sum = part[side].reduce(
+                    (total, bucket) =>
+                      total.add(
+                        bucket.totals.money.find(
+                          (item) =>
+                            item.currency === money.currency &&
+                            item.basis === money.basis,
+                        )?.amount ?? Decimal.parse('0'),
+                      ),
+                    Decimal.parse('0'),
+                  );
+                  expect(sum.toString()).toBe(money.amount.toString());
+                }
+              }
+            }
+            expect(object.breakdown).toHaveLength(2);
+          }
           expect(
             after.objects[0]?.direct.money.map((money) => [
               money.currency,
@@ -353,13 +383,36 @@ it('counts each line once along an ancestor chain and excludes suspense', async 
           .record({ id: activityId('source-a:suspense'), hints: [], facts });
         const report = await books.report(await books.cut(), {
           asOf: instant('2024-01-01T00:00:00Z'),
+          breakdown: ['missing'],
         });
         expect(report.objects).toHaveLength(depth);
         for (const object of report.objects) {
           expect(object.rolledUp.lines).toBe(count);
           expect(object.direct.lines).toBe(object.id === target ? count : 0);
+          for (const part of object.breakdown ?? []) {
+            for (const side of ['direct', 'rolledUp'] as const) {
+              expect(
+                part[side].reduce((n, bucket) => n + bucket.totals.lines, 0),
+              ).toBe(object[side].lines);
+              expect(
+                part[side].reduce(
+                  (n, bucket) => n + bucket.totals.unknownFunding,
+                  0,
+                ),
+              ).toBe(object[side].unknownFunding);
+            }
+          }
         }
         expect(report.suspense.lines).toBe(1);
+        expect(report.suspense.breakdown?.[0]?.buckets[0]?.value).toEqual({
+          kind: 'absent',
+        });
+        expect(report.suspense.breakdown?.[0]?.buckets[0]?.totals.lines).toBe(
+          report.suspense.lines,
+        );
+        expect(
+          report.suspense.breakdown?.[0]?.buckets[0]?.totals.money,
+        ).toEqual(report.suspense.money);
       },
     ),
     { seed: 95, numRuns: 30 },

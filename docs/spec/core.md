@@ -395,6 +395,10 @@ _Example._ Project P has $3 of direct overhead; workload W under P has $7. The r
 
 ### 13.3 Totals
 
+Malformed breakdown options, including null, sparse arrays, duplicate keys and non-string or non-NFC keys, throw `InvalidReportOptions`. Omission is allowed.
+
+**Breakdown option: Proposed, pending confirmation.** `report(cut, { asOf, breakdown })` may request independent partitions by dimension key. `breakdown` is an array of unique NFC strings; omission or an empty array leaves the existing report shape unchanged. Each requested key yields buckets for direct and rolled-up totals of every listed object and for suspense. A bucket identifies either a present string value or an absent key with a distinct tag, so no value collides with absence. Buckets contain the same totals as above; suspense age statistics remain on suspense as a whole. Each line contributes to exactly one bucket per key, including when the key is absent. Buckets and keys are sorted deterministically. Adding all buckets for a key reproduces every corresponding total exactly, including unknown counts and all meter, currency, basis, pool and unit partitions. Effective facts and destinations at the cut determine membership.
+
 For each cost object, a report gives **direct** totals (lines whose effective destination is the object) and **rolled-up** totals (direct plus all descendants):
 
 - `lines`: count;

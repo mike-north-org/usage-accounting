@@ -21,6 +21,7 @@ export type AccountingErrorCode =
   | 'OutsideAuthority'
   | 'IncoherentCut'
   | 'InvalidCut'
+  | 'InvalidReportOptions'
   | 'InvalidRateCard'
   | 'RateCardConflict'
   | 'AmbiguousRate'
