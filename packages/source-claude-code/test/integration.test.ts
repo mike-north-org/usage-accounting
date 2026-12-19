@@ -83,6 +83,24 @@ it('reports hand-calculated totals for two distinct messages and a replay', asyn
   });
 });
 
+// sources.md: ignored tool input cannot suppress an otherwise valid usage record.
+it('has identical read outcomes with ignored fractional tool input', async () => {
+  const a = fixture();
+  const b = fixture();
+  const row = line(1);
+  const withContent = row.replace(
+    '"model":"model-a"',
+    '"model":"model-a","content":[{"type":"tool_use","input":{"input_tokens":0.5}}]',
+  );
+  expect(await readLines([row], a.source)).toEqual(
+    await readLines([withContent], b.source),
+  );
+  const asOf = instant('2024-01-01T01:00:00Z');
+  expect(await a.books.report(await a.books.cut(), { asOf })).toEqual(
+    await b.books.report(await b.books.cut(), { asOf }),
+  );
+});
+
 // sources.md 1: public parser output is a complete, replayable record input.
 it('replays an input recorded directly from the public parser', async () => {
   const { source } = fixture();
@@ -96,6 +114,37 @@ it('replays an input recorded directly from the public parser', async () => {
   await source.record(parsed.input);
   expect(await readLines([row], source)).toMatchObject({ superseded: 1 });
 });
+
+// sources.md: unsupported evidence is skipped before writing and does not stop later rows.
+it.each(['{"version":99}', '{"version":1}'])(
+  'skips unsupported or malformed evidence and continues without writing that row',
+  async (ref) => {
+    const { source } = fixture();
+    const row = line(1);
+    const parsed = parseLine(row);
+    if (parsed.kind !== 'record') throw new Error('expected record');
+    await source.record({
+      ...parsed.input,
+      facts: {
+        ...parsed.input.facts,
+        evidence: [{ source: sourceId('claude-code:session-log'), ref }],
+      },
+    });
+    const record = vi.fn(source.record.bind(source));
+    const sink = { ...source, record };
+    const changed = row.replace(
+      '"type":"assistant"',
+      '"type":"assistant","gitBranch":"branch-a"',
+    );
+    const result = await readLines([changed, line(2)], sink);
+    expect(result).toMatchObject({
+      recorded: 1,
+      skipped: { 'unsupported-evidence': 1 },
+    });
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(record.mock.calls[0]?.[0].id).toBe('claude-code:message-2');
+  },
+);
 
 // core.md 5.3: completing a pending claim may return the prior intent as created.
 it('corrects a recovered pending intent with the incoming better observation', async () => {
@@ -218,6 +267,21 @@ it('does not persist content disguised as metadata', async () => {
     skipped: { 'unsafe-identifier': 1 },
   });
   expect(await books.lines(await books.cut())).toEqual([]);
+});
+
+// sources.md: rejecting a long invalid path must not block later valid usage.
+it('skips a long malformed path and records the next row', async () => {
+  const { source } = fixture();
+  const malformed = line(1).replace(
+    '"type":"assistant"',
+    `"type":"assistant","cwd":"/${'a'.repeat(500)}!"`,
+  );
+  const result = await readLines([malformed, line(2)], source);
+  expect(result).toMatchObject({
+    recorded: 1,
+    skipped: { 'unsafe-identifier': 1 },
+  });
+  expect(await source.line(activityId('claude-code:message-2'))).toBeDefined();
 });
 
 // sources.md 2: differing first-observation hints are reported, not reassigned.

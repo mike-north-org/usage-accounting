@@ -3,6 +3,8 @@ import { expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import type { ReadStream } from 'node:fs';
 import type { RecordSink } from '../src/index.js';
 
@@ -95,3 +97,39 @@ it('destroys the file stream when interface setup throws', async () => {
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+// sources.md: an invalid sink and missing file must not trigger an uncaught stream error.
+it.each(['invalid-sink.mjs', 'setup-failure.mjs'])(
+  'exits normally after a handled %s rejection',
+  async (fixture) => {
+    const directory = await mkdtemp(join(tmpdir(), 'usage-reader-'));
+    try {
+      const script = fileURLToPath(
+        new URL(`./fixtures/${fixture}`, import.meta.url),
+      );
+      const child = spawn(process.execPath, [
+        script,
+        join(directory, 'missing'),
+      ]);
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.once('error', reject);
+        child.once('close', resolve);
+      });
+      expect({ code, stdout, stderr }).toEqual({
+        code: 0,
+        stdout: 'handled\n',
+        stderr: '',
+      });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);

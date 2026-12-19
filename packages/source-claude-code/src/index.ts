@@ -47,11 +47,17 @@ function identifier(value: unknown): value is string {
 
 /** A project path is an absolute path made of unambiguous identifier segments. */
 function projectPath(value: unknown): value is string {
+  if (
+    typeof value !== 'string' ||
+    value.length > 1024 ||
+    !value.startsWith('/')
+  )
+    return false;
+  const segments = value.slice(1).split('/');
+  if (segments.at(-1) === '') segments.pop();
   return (
-    typeof value === 'string' &&
-    value.length <= 1024 &&
-    /^\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/?)+$/.test(value) &&
-    !value.split('/').some((part) => part === '.' || part === '..')
+    segments.length > 0 &&
+    segments.every((segment) => /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(segment))
   );
 }
 
@@ -143,16 +149,36 @@ function readEvidence(ref: string): ObservationOrder {
   };
   if (data.version !== 1)
     throw new Error('Unsupported observation evidence version');
+  if (
+    !identifier(data.uuid) ||
+    typeof data.complete !== 'boolean' ||
+    !Number.isSafeInteger(data.output) ||
+    data.output < 0 ||
+    typeof data.total !== 'string' ||
+    !/^(?:0|[1-9][0-9]{0,31})$/.test(data.total) ||
+    typeof data.measurementKey !== 'string' ||
+    typeof data.factKey !== 'string'
+  )
+    throw new Error('Malformed observation evidence');
   return {
     uuid: data.uuid,
     complete: data.complete,
     output: data.output,
     total: BigInt(data.total),
-    ...(data.measurementKey === undefined
-      ? {}
-      : { measurementKey: data.measurementKey }),
-    ...(data.factKey === undefined ? {} : { factKey: data.factKey }),
+    measurementKey: data.measurementKey,
+    factKey: data.factKey,
   };
+}
+
+/** Unknown evidence cannot be reconciled by this version of the reader. */
+function supportsEvidence(ref: string | undefined): boolean {
+  if (ref === undefined) return false;
+  try {
+    readEvidence(ref);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The original posting fingerprint is a scoped alias, independent of facts. */
@@ -182,11 +208,8 @@ export function registerMeters(registry: MeterRegistry): void {
   }
 }
 
-/** Feed lines to core; I/O and accounting failures propagate to the caller. */
-export async function readLines(
-  lines: Iterable<string> | AsyncIterable<string>,
-  source: RecordSink,
-): Promise<ReadSummary> {
+/** Reject incomplete sinks before any I/O or accounting write. */
+function validateSink(source: RecordSink): void {
   // Runtime consumers can pass an incomplete sink despite the TypeScript contract.
   const candidate: unknown = source;
   if (
@@ -200,6 +223,14 @@ export async function readLines(
     typeof candidate.line !== 'function'
   )
     throw new TypeError('A correction-capable source is required');
+}
+
+/** Feed lines to core; I/O and accounting failures propagate to the caller. */
+export async function readLines(
+  lines: Iterable<string> | AsyncIterable<string>,
+  source: RecordSink,
+): Promise<ReadSummary> {
+  validateSink(source);
   const result: ReadSummary = {
     recorded: 0,
     superseded: 0,
@@ -211,6 +242,12 @@ export async function readLines(
     const parsed = parseLine(line);
     if (parsed.kind === 'skip') {
       result.skipped[parsed.reason] = (result.skipped[parsed.reason] ?? 0) + 1;
+      continue;
+    }
+    const existing = await source.line(parsed.input.id);
+    if (existing && !supportsEvidence(existing.facts.evidence[0]?.ref)) {
+      result.skipped['unsupported-evidence'] =
+        (result.skipped['unsupported-evidence'] ?? 0) + 1;
       continue;
     }
     const order = {
@@ -300,7 +337,14 @@ export async function readFile(
   path: string,
   source: RecordSink,
 ): Promise<ReadSummary> {
+  validateSink(source);
   const stream = createReadStream(path);
+  // A late open error must remain handled until the stream has closed.
+  const absorbLateError = () => {};
+  stream.on('error', absorbLateError);
+  stream.once('close', () => {
+    stream.off('error', absorbLateError);
+  });
   let lines: ReturnType<typeof createInterface> | undefined;
   try {
     lines = createInterface({ input: stream, crlfDelay: Infinity });
@@ -314,7 +358,7 @@ export async function readFile(
 /** Interpret one JSONL record without copying conversation content. */
 export function parseLine(line: string): ParseResult {
   let value: unknown;
-  let invalidNumber = false;
+  const invalidNumbers = new WeakMap<object, Set<string>>();
   const measurementFields = new Set([
     'input_tokens',
     'output_tokens',
@@ -328,23 +372,28 @@ export function parseLine(line: string): ParseResult {
   try {
     value = JSON.parse(
       line,
-      (key: string, item: unknown, context?: { source?: string }) => {
+      function (
+        this: object,
+        key: string,
+        item: unknown,
+        context?: { source?: string },
+      ) {
         if (
           measurementFields.has(key) &&
           typeof item === 'number' &&
           (typeof context?.source !== 'string' ||
             !/^(?:0|[1-9][0-9]*)$/.test(context.source))
-        )
-          invalidNumber = true;
+        ) {
+          const keys = invalidNumbers.get(this) ?? new Set<string>();
+          keys.add(key);
+          invalidNumbers.set(this, keys);
+        }
         return item;
       },
     ) as unknown;
   } catch {
     return { kind: 'skip', reason: 'malformed-json' };
   }
-  // The JSON reviver updates this flag while parsing measurement lexemes.
-  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-  if (invalidNumber) return { kind: 'skip', reason: 'malformed-record' };
   if (!value || typeof value !== 'object' || Array.isArray(value))
     return { kind: 'skip', reason: 'malformed-record' };
   const record = value as Record<string, unknown>;
@@ -413,6 +462,8 @@ export function parseLine(line: string): ParseResult {
     'cache_read_input_tokens',
     'cache_creation_input_tokens',
   ] as const;
+  if (fields.some((key) => invalidNumbers.get(counts)?.has(key)))
+    return { kind: 'skip', reason: 'malformed-record' };
   if (
     Object.keys(counts).some(
       (key) =>
@@ -429,6 +480,8 @@ export function parseLine(line: string): ParseResult {
       return { kind: 'skip', reason: 'malformed-record' };
     const tools = serverUse as Record<string, unknown>;
     const toolFields = ['web_search_requests', 'web_fetch_requests'];
+    if (toolFields.some((key) => invalidNumbers.get(tools)?.has(key)))
+      return { kind: 'skip', reason: 'malformed-record' };
     if (Object.keys(tools).some((key) => !toolFields.includes(key)))
       return { kind: 'skip', reason: 'unknown-usage-field' };
     for (const name of toolFields) {
@@ -453,6 +506,8 @@ export function parseLine(line: string): ParseResult {
       return { kind: 'skip', reason: 'malformed-record' };
     const parts = breakdown as Record<string, unknown>;
     const keys = ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens'];
+    if (keys.some((key) => invalidNumbers.get(parts)?.has(key)))
+      return { kind: 'skip', reason: 'malformed-record' };
     if (Object.keys(parts).some((key) => !keys.includes(key)))
       return { kind: 'skip', reason: 'unknown-usage-field' };
     if (

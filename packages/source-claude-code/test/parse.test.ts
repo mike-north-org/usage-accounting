@@ -2,6 +2,30 @@
 import { expect, it } from 'vitest';
 import { parseLine } from '../src/index.js';
 
+// sources.md: ignored content must not change usage parsing.
+it('ignores similarly named fractional numbers in tool content', () => {
+  const base = {
+    type: 'assistant',
+    uuid: 'record-1',
+    sessionId: 'session-1',
+    timestamp: '2024-01-01T00:00:00Z',
+    message: {
+      id: 'message-1',
+      model: 'model-a',
+      usage: {
+        input_tokens: 1,
+        output_tokens: 2,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      },
+      content: [] as unknown[],
+    },
+  };
+  const original = parseLine(JSON.stringify(base));
+  base.message.content.push({ type: 'tool_use', input: { input_tokens: 0.5 } });
+  expect(parseLine(JSON.stringify(base))).toEqual(original);
+});
+
 // sources.md review checklist: identifiers cannot be used as containers for text.
 it.each(['model', 'uuid', 'session', 'branch', 'project'])(
   'skips unsafe %s metadata',

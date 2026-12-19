@@ -19,6 +19,8 @@ observations whose hint values differ from the first, and `skipped` by reason.
 An observation may be both superseded and have conflicting hints.
 Paths, tokens and fetch functions are supplied by the caller; libraries do not
 read environment variables or choose default home paths.
+An existing line with an unknown or malformed evidence version is skipped as
+`unsupported-evidence` before submitting a write; later rows are still read.
 
 Identity and evidence references derive from stable native identifiers, never
 the file position, page number, or clock. Duplicate observations must identify
