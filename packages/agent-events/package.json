@@ -8,6 +8,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./claude-code": {
+      "types": "./dist/claude-code.d.ts",
+      "default": "./dist/claude-code.js"
+    },
+    "./disk": {
+      "types": "./dist/disk.d.ts",
+      "default": "./dist/disk.js"
     }
   },
   "scripts": {

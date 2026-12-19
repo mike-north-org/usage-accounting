@@ -1,7 +1,8 @@
 /** Keep a native record's fields without its content (docs/spec/agent-events.md section 4). */
 import type { JsonObject, JsonValue } from './contract.js';
 
-const contentKeys = new Set([
+/** Keys whose values are treated as content and never kept in raw. */
+export const contentKeys: ReadonlySet<string> = new Set([
   'content',
   'text',
   'thinking',
@@ -21,9 +22,11 @@ const contentKeys = new Set([
 /** Longest string kept verbatim. */
 export const MAX_RAW_STRING = 256;
 
-const MAX_DEPTH = 32;
+/** Deepest nesting kept; deeper values are replaced by an omission marker. */
+export const MAX_RAW_DEPTH = 64;
 
-function isContentKey(key: string, value: unknown): boolean {
+/** Whether a key, with its value, is content that raw must not keep. */
+export function isContentKey(key: string, value: unknown): boolean {
   return (
     contentKeys.has(key) ||
     key.startsWith('task_description') ||
@@ -38,7 +41,7 @@ function strip(value: unknown, depth: number): JsonValue | undefined {
     return value.length > MAX_RAW_STRING
       ? { $omitted: 'long-string', length: value.length }
       : value;
-  if (depth >= MAX_DEPTH) return { $omitted: 'too-deep' };
+  if (depth >= MAX_RAW_DEPTH) return { $omitted: 'too-deep' };
   if (Array.isArray(value)) {
     return value.map((item) => strip(item, depth + 1) ?? null);
   }

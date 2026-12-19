@@ -3,15 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fc from 'fast-check';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  checkEvent,
-  emptyCounts,
-  eventsFromLines,
-  parseClaudeCodeLine,
-  readJsonlFile,
-  type AgentEvent,
-  type JsonValue,
-} from '../src/index.js';
+import { checkEvent, type AgentEvent, type JsonValue } from '../src/index.js';
+import { parseClaudeCodeLine } from '../src/claude-code.js';
+import { emptyCounts, eventsFromLines, readJsonlFile } from '../src/disk.js';
 
 /** A synthetic assistant record in the shape of a Claude Code transcript line. */
 function assistant(overrides: Record<string, unknown> = {}) {
@@ -74,7 +68,6 @@ describe('parseClaudeCodeLine', () => {
     const event = only(JSON.stringify(assistant()));
     expect(event).toMatchObject({
       schema: 'agent-events/0',
-      id: 'claude-code:rec-1',
       source: 'claude-code',
       kind: 'model-response',
       occurredAt: '2026-01-02T03:04:05.678Z',
@@ -99,6 +92,7 @@ describe('parseClaudeCodeLine', () => {
         webFetchRequests: 1,
       },
     });
+    expect(event.id).toMatch(/^claude-code:rec-1\/[0-9a-f]{16}$/);
     expect(checkEvent(event)).toEqual({ ok: true, event });
   });
 
@@ -190,11 +184,11 @@ describe('parseClaudeCodeLine', () => {
       }),
     );
     expect(event).toMatchObject({
-      id: 'claude-code:rec-9',
       kind: 'turn-duration',
       occurredAt: '2026-01-02T03:10:00.000Z',
       turn: { id: 'rec-9', durationMs: 61_250 },
     });
+    expect(event.id).toMatch(/^claude-code:rec-9\//);
     expect(checkEvent(event).ok).toBe(true);
   });
 
@@ -291,7 +285,12 @@ describe('parseClaudeCodeLine', () => {
             ...assistant({
               message: {
                 stop_reason: stop,
-                usage: { input_tokens: input, output_tokens: output },
+                usage: {
+                  input_tokens: input,
+                  output_tokens: output,
+                  cache_read_input_tokens: 0,
+                  cache_creation_input_tokens: 0,
+                },
               },
             }),
           };
@@ -356,13 +355,14 @@ describe('disk helper', () => {
     const ids: string[] = [];
     for await (const event of readJsonlFile(path, parseClaudeCodeLine, counts))
       ids.push(event.id);
-    expect(ids).toEqual(['claude-code:rec-1', 'claude-code:rec-2']);
-    expect(counts).toEqual({
-      lines: 4,
-      events: 2,
-      ignored: { user: 1 },
-      skipped: { 'malformed-json': 1 },
-    });
+    expect(ids).toEqual([
+      expect.stringMatching(/^claude-code:rec-1\//),
+      expect.stringMatching(/^claude-code:rec-2\//),
+    ]);
+    expect(counts.lines).toBe(4);
+    expect(counts.events).toBe(2);
+    expect({ ...counts.ignored }).toEqual({ user: 1 });
+    expect({ ...counts.skipped }).toEqual({ 'malformed-json': 1 });
     expect(JSON.stringify(ids)).not.toContain(dir);
   });
 
@@ -374,5 +374,173 @@ describe('disk helper', () => {
     ))
       events.push(event);
     expect(events).toEqual([only(JSON.stringify(assistant()))]);
+  });
+});
+
+// Review findings on the first version of this package.
+describe('hardening', () => {
+  const base = assistant();
+  const usage = (extra: Record<string, unknown>) =>
+    JSON.stringify(
+      assistant({
+        message: {
+          usage: {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            ...extra,
+          },
+        },
+      }),
+    );
+
+  it.each([
+    [
+      { message: { stop_reason: 'The user said: hello there' } },
+      'invalid-stop-reason',
+    ],
+    [{ message: { id: 'msg with spaces' } }, 'unsafe-identifier'],
+    [{ message: { model: 'a model\nname' } }, 'unsafe-identifier'],
+    [{ uuid: 'x'.repeat(200) }, 'unsafe-identifier'],
+    [{ sessionId: 'free text session' }, 'unsafe-identifier'],
+    [{ requestId: 'free text' }, 'unsafe-identifier'],
+  ])('skips free text in typed fields %#', (overrides, reason) => {
+    expect(parseClaudeCodeLine(JSON.stringify(assistant(overrides)))).toEqual({
+      kind: 'skipped',
+      reason,
+    });
+  });
+
+  it('drops a cwd or branch with control characters instead of typing it', () => {
+    const event = only(
+      JSON.stringify(assistant({ cwd: '/a\nb', gitBranch: 'x'.repeat(2000) })),
+    );
+    expect(event.session).toEqual({ id: 'session-a' });
+  });
+
+  it.each([
+    ['absent', { cache_read_input_tokens: undefined }],
+    ['null', { cache_creation_input_tokens: null }],
+  ])('requires both cache counts (%s)', (_name, extra) => {
+    expect(parseClaudeCodeLine(usage(extra))).toEqual({
+      kind: 'skipped',
+      reason: 'invalid-usage',
+    });
+  });
+
+  it('treats null optional containers as absent', () => {
+    const event = only(
+      usage({
+        cache_creation: null,
+        server_tool_use: null,
+        output_tokens_details: null,
+      }),
+    );
+    expect(event.kind === 'model-response' && event.usage).toEqual({
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+    });
+  });
+
+  it('rejects counts whose text is not an integer literal', () => {
+    for (const literal of ['1.00000000000000001', '1.0', '1e0']) {
+      const line = usage({}).replace(
+        '"input_tokens":1',
+        `"input_tokens":${literal}`,
+      );
+      expect(parseClaudeCodeLine(line)).toEqual({
+        kind: 'skipped',
+        reason: 'invalid-usage',
+      });
+    }
+    const duration = `{"type":"system","subtype":"turn_duration","uuid":"u","timestamp":"2026-01-01T00:00:00Z","sessionId":"s","durationMs":2.00000000000000001}`;
+    expect(parseClaudeCodeLine(duration)).toEqual({
+      kind: 'skipped',
+      reason: 'invalid-duration',
+    });
+  });
+
+  it('never throws on odd type or subtype values', () => {
+    for (const line of [
+      '{"type":"system","subtype":{"toString":1}}',
+      '{"type":{"toString":1}}',
+      '{"type":"constructor"}',
+      '{"type":"__proto__"}',
+      `{"type":"${'a'.repeat(100)}"}`,
+    ])
+      expect(parseClaudeCodeLine(line).kind).toBe('ignored');
+  });
+
+  it('counts any reason, including prototype names', async () => {
+    const counts = emptyCounts();
+    const lines = [
+      '{"type":"constructor"}',
+      '{"type":"constructor"}',
+      '{"type":"hasOwnProperty"}',
+    ];
+    for await (const event of eventsFromLines(
+      lines,
+      parseClaudeCodeLine,
+      counts,
+    ))
+      expect(event).toBeUndefined();
+    expect({ ...counts.ignored }).toEqual({
+      constructor: 2,
+      hasOwnProperty: 1,
+    });
+    const parse = () => ({ kind: 'ignored', reason: '__proto__' }) as const;
+    for await (const event of eventsFromLines(['x', 'y'], parse, counts))
+      expect(event).toBeUndefined();
+    expect(
+      Object.getOwnPropertyDescriptor(counts.ignored, '__proto__')?.value,
+    ).toBe(2);
+  });
+
+  it('gives differing copies of one native record different ids', () => {
+    const partial = only(
+      JSON.stringify(assistant({ message: { stop_reason: null } })),
+    );
+    const complete = only(JSON.stringify(base));
+    expect(partial.id).not.toBe(complete.id);
+    expect(partial.id.split('/')[0]).toBe(complete.id.split('/')[0]);
+  });
+
+  it('keeps deep non-content metadata up to the documented depth', () => {
+    let nested: Record<string, unknown> = { leaf: 'kept' };
+    for (let i = 0; i < 40; i++) nested = { n: nested };
+    const event = only(JSON.stringify(assistant({ deep: nested })));
+    expect(JSON.stringify(event.raw)).toContain('"leaf":"kept"');
+  });
+});
+
+describe('checkEvent hardening', () => {
+  const event = only(JSON.stringify(assistant()));
+  it.each([
+    [{ ...event, raw: { prompt: 'hi' } }],
+    [{ ...event, raw: { nested: [{ content: 'hi' }] } }],
+    [{ ...event, raw: { s: 'x'.repeat(257) } }],
+    [{ ...event, session: { id: 's', cwd: 'a\nb' } }],
+    [
+      {
+        ...event,
+        response: {
+          ...(event as never as { response: object }).response,
+          stopReason: 'free text here',
+        },
+      },
+    ],
+  ])('rejects content where the contract forbids it %#', (value) => {
+    expect(checkEvent(value)).toEqual({ ok: false, reason: 'invalid-event' });
+  });
+
+  it('returns a fresh copy with only contract fields', () => {
+    const extra = { ...event, extra: 1n, raw: { ...event.raw } };
+    const checked = checkEvent(extra);
+    expect(checked.ok && checked.event).toEqual(event);
+    expect(checked.ok && checked.event).not.toBe(extra);
+    expect(() => JSON.stringify(checked)).not.toThrow();
   });
 });

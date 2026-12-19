@@ -1,8 +1,9 @@
 /**
  * Parsed agent events: a provisional, in-repository stand-in for a separate
  * parser library that will own local agent log formats. See
- * docs/spec/agent-events.md. Accounting depends on the contract, not on any
- * native format.
+ * docs/spec/agent-events.md. This entry point is the contract only and loads
+ * no Node modules; parsers live at `./claude-code` and the file helper at
+ * `./disk`.
  */
 export {
   SCHEMA,
@@ -10,6 +11,9 @@ export {
   canonicalInstant,
   checkEvent,
   isCount,
+  isModelName,
+  isNativeId,
+  isStopReason,
 } from './contract.js';
 export type {
   AgentEvent,
@@ -21,9 +25,13 @@ export type {
   SessionRef,
   TokenUsage,
   TurnDurationEvent,
+  UnidentifiedEvent,
 } from './contract.js';
 export type { LineOutcome, LineParser } from './parse.js';
-export { contentFreeRaw, MAX_RAW_STRING } from './raw.js';
-export { parseClaudeCodeLine } from './claude-code.js';
-export { emptyCounts, eventsFromLines, readJsonlFile } from './disk.js';
-export type { LineCounts } from './disk.js';
+export {
+  MAX_RAW_DEPTH,
+  MAX_RAW_STRING,
+  contentFreeRaw,
+  contentKeys,
+  isContentKey,
+} from './raw.js';

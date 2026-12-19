@@ -12,9 +12,14 @@ export interface LineCounts {
   skipped: Record<string, number>;
 }
 
-/** An empty set of counts. */
+/** An empty set of counts. Reason maps have no prototype, so any reason string is an ordinary key. */
 export function emptyCounts(): LineCounts {
-  return { lines: 0, events: 0, ignored: {}, skipped: {} };
+  return {
+    lines: 0,
+    events: 0,
+    ignored: Object.create(null) as Record<string, number>,
+    skipped: Object.create(null) as Record<string, number>,
+  };
 }
 
 /** Parse lines into events, adding to `counts`. */
@@ -32,7 +37,10 @@ export async function* eventsFromLines(
     } else {
       const bucket =
         outcome.kind === 'ignored' ? counts.ignored : counts.skipped;
-      bucket[outcome.reason] = (bucket[outcome.reason] ?? 0) + 1;
+      const previous = Object.hasOwn(bucket, outcome.reason)
+        ? bucket[outcome.reason]
+        : undefined;
+      bucket[outcome.reason] = (previous ?? 0) + 1;
     }
   }
 }

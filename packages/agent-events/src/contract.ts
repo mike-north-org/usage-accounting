@@ -1,5 +1,7 @@
 /** The parsed agent event contract (docs/spec/agent-events.md section 2). Provisional. */
 
+import { MAX_RAW_DEPTH, MAX_RAW_STRING, isContentKey } from './raw.js';
+
 /** Contract version carried by every event. */
 export const SCHEMA = 'agent-events/0';
 
@@ -70,6 +72,13 @@ export interface TurnDurationEvent extends EventBase {
 /** Every event kind this contract version defines. */
 export type AgentEvent = ModelResponseEvent | TurnDurationEvent;
 
+/** An event before its id is assigned. */
+export type UnidentifiedEvent = AgentEvent extends infer E
+  ? E extends AgentEvent
+    ? Omit<E, 'id'>
+    : never
+  : never;
+
 /** Why a value is not a valid event. */
 export type EventCheck =
   | { readonly ok: true; readonly event: AgentEvent }
@@ -99,8 +108,38 @@ export function isCount(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
-function nonEmpty(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0;
+/** A native identifier: a short single-token ASCII value. */
+export function isNativeId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 128 &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)
+  );
+}
+
+/** A model name; tools also write bracketed markers such as a synthetic model. */
+export function isModelName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 128 &&
+    /^[A-Za-z0-9<[][A-Za-z0-9._:/<>[\]-]*$/.test(value)
+  );
+}
+
+/** A stop reason is a short lowercase marker, never free text. */
+export function isStopReason(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(value);
+}
+
+/** Session text fields: bounded, without control characters. */
+function isPlain(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 1024 &&
+    // eslint-disable-next-line no-control-regex
+    !/[\u0000-\u001f\u007f]/.test(value)
+  );
 }
 
 /** Canonical UTC instant with exactly three fractional digits, or undefined. */
@@ -118,61 +157,95 @@ export function canonicalInstant(value: unknown): string | undefined {
     : undefined;
 }
 
-function isJson(value: unknown, depth = 0): boolean {
-  if (depth > 64) return false;
-  if (value === null || typeof value === 'boolean' || typeof value === 'string')
-    return true;
+/** JSON data that raw may hold: no content keys, no long strings, bounded depth. */
+function isRawValue(value: unknown, depth: number): boolean {
+  if (value === null || typeof value === 'boolean') return true;
+  if (typeof value === 'string') return value.length <= MAX_RAW_STRING;
   if (typeof value === 'number') return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every((v) => isJson(v, depth + 1));
+  if (depth > MAX_RAW_DEPTH) return false;
+  if (Array.isArray(value)) return value.every((v) => isRawValue(v, depth + 1));
   const object = asObject(value);
   if (!object || Object.getPrototypeOf(object) !== Object.prototype)
     return false;
-  return Object.values(object).every((v) => isJson(v, depth + 1));
+  return Object.entries(object).every(
+    ([key, v]) => !isContentKey(key, v) && isRawValue(v, depth + 1),
+  );
 }
 
-function validSession(value: unknown): boolean {
+function sessionOf(value: unknown): SessionRef | undefined {
   const session = asObject(value);
-  if (!session || !nonEmpty(session.id)) return false;
+  if (!session || !isNativeId(session.id)) return undefined;
+  const out: { -readonly [K in keyof SessionRef]: SessionRef[K] } = {
+    id: session.id,
+  };
   for (const key of ['parentId', 'cwd', 'branch'] as const) {
-    if (session[key] !== undefined && !nonEmpty(session[key])) return false;
+    const field = session[key];
+    if (field === undefined) continue;
+    if (key === 'parentId' ? !isNativeId(field) : !isPlain(field))
+      return undefined;
+    out[key] = field as string;
   }
-  return true;
+  return out;
 }
+
+const usageKeys = [
+  'input',
+  'output',
+  'cacheRead',
+  'cacheWrite',
+  ...optionalUsage,
+] as const;
 
 /**
  * Check a value received from any producer against the contract. The event
  * must already be canonical: `occurredAt` in canonical form and `id` scoped
- * to `source`.
+ * to `source`. A valid result is a fresh copy holding only contract fields.
  */
 export function checkEvent(value: unknown): EventCheck {
   const event = asObject(value);
   if (!event) return { ok: false, reason: 'invalid-event' };
   if (event.schema !== SCHEMA)
     return { ok: false, reason: 'unsupported-schema' };
+  if (event.kind !== 'model-response' && event.kind !== 'turn-duration')
+    return { ok: false, reason: 'unsupported-kind' };
+  const invalid = { ok: false, reason: 'invalid-event' } as const;
+  const session = sessionOf(event.session);
   if (
-    !nonEmpty(event.source) ||
-    !/^[a-z0-9][a-z0-9-]*$/.test(event.source) ||
-    !nonEmpty(event.id) ||
+    typeof event.source !== 'string' ||
+    !/^[a-z0-9][a-z0-9-]{0,31}$/.test(event.source) ||
+    typeof event.id !== 'string' ||
+    event.id.length > 300 ||
     !event.id.startsWith(`${event.source}:`) ||
-    event.id.length === event.source.length + 1 ||
+    // eslint-disable-next-line no-control-regex
+    !/^[^\s\u0000-\u001f\u007f]+$/.test(
+      event.id.slice(event.source.length + 1),
+    ) ||
     typeof event.occurredAt !== 'string' ||
     canonicalInstant(event.occurredAt) !== event.occurredAt ||
-    !validSession(event.session) ||
+    !session ||
     !asObject(event.raw) ||
-    !isJson(event.raw)
+    !isRawValue(event.raw, 0)
   )
-    return { ok: false, reason: 'invalid-event' };
+    return invalid;
+  const base = {
+    schema: SCHEMA as typeof SCHEMA,
+    id: event.id,
+    source: event.source,
+    occurredAt: event.occurredAt,
+    session,
+    raw: structuredClone(event.raw) as JsonObject,
+  };
   if (event.kind === 'model-response') {
     const response = asObject(event.response);
     const usage = asObject(event.usage);
     if (
       !response ||
       !usage ||
-      !nonEmpty(response.id) ||
-      (response.requestId !== undefined && !nonEmpty(response.requestId)) ||
-      !nonEmpty(response.vendor) ||
-      !nonEmpty(response.model) ||
-      !(response.stopReason === null || nonEmpty(response.stopReason)) ||
+      !isNativeId(response.id) ||
+      (response.requestId !== undefined && !isNativeId(response.requestId)) ||
+      !isNativeId(response.vendor) ||
+      !isModelName(response.model) ||
+      !(response.stopReason === null || isStopReason(response.stopReason)) ||
       response.complete !== (response.stopReason !== null) ||
       (response.sidechain !== undefined &&
         typeof response.sidechain !== 'boolean') ||
@@ -182,18 +255,47 @@ export function checkEvent(value: unknown): EventCheck {
       !isCount(usage.cacheWrite) ||
       optionalUsage.some((k) => usage[k] !== undefined && !isCount(usage[k]))
     )
-      return { ok: false, reason: 'invalid-event' };
-    const write5m = usage.cacheWrite5m as number | undefined;
-    const write1h = usage.cacheWrite1h as number | undefined;
-    if ((write5m ?? 0) + (write1h ?? 0) > usage.cacheWrite)
-      return { ok: false, reason: 'invalid-event' };
-    return { ok: true, event: event as unknown as AgentEvent };
+      return invalid;
+    const counts: Record<string, number> = {};
+    for (const key of usageKeys) {
+      if (usage[key] !== undefined) counts[key] = usage[key] as number;
+    }
+    if (
+      (counts.cacheWrite5m ?? 0) + (counts.cacheWrite1h ?? 0) >
+      usage.cacheWrite
+    )
+      return invalid;
+    return {
+      ok: true,
+      event: {
+        ...base,
+        kind: 'model-response',
+        response: {
+          id: response.id,
+          ...(response.requestId === undefined
+            ? {}
+            : { requestId: response.requestId }),
+          vendor: response.vendor,
+          model: response.model,
+          stopReason: response.stopReason,
+          complete: response.complete,
+          ...(response.sidechain === undefined
+            ? {}
+            : { sidechain: response.sidechain }),
+        },
+        usage: counts as unknown as TokenUsage,
+      },
+    };
   }
-  if (event.kind === 'turn-duration') {
-    const turn = asObject(event.turn);
-    if (!turn || !nonEmpty(turn.id) || !isCount(turn.durationMs))
-      return { ok: false, reason: 'invalid-event' };
-    return { ok: true, event: event as unknown as AgentEvent };
-  }
-  return { ok: false, reason: 'unsupported-kind' };
+  const turn = asObject(event.turn);
+  if (!turn || !isNativeId(turn.id) || !isCount(turn.durationMs))
+    return invalid;
+  return {
+    ok: true,
+    event: {
+      ...base,
+      kind: 'turn-duration',
+      turn: { id: turn.id, durationMs: turn.durationMs },
+    },
+  };
 }

@@ -27,7 +27,7 @@ Every event is a JSON-serializable object with these fields.
 | `session`    | `{ id, parentId?, cwd?, branch? }`: the native session, the parent session for a subagent when known, the working directory and git branch.                                                                                                     |
 | `raw`        | The native record's fields, minus content (section 4). Kept so later consumers can use fields this contract does not type yet.                                                                                                                  |
 
-Events are facts. They are never edited; a producer that learns more emits a new event with its own id. Two events can describe the same native activity (a streamed message written once partially and once complete). The `kind`-specific key (for example `response.id`) groups them; consumers decide which observation wins.
+Events are facts. They are never edited; a producer that learns more emits a new event with its own id. The id must cover everything the event says: two native records that differ, even with the same native id, give events with different ids, so a store that keeps the first event per id never drops the better observation. Two events can describe the same native activity (a streamed message written once partially and once complete). The `kind`-specific key (for example `response.id`) groups them; consumers decide which observation wins.
 
 Consumers order events by `occurredAt`, then `id`, never by arrival. There is no event bus: a consumer takes an iterable of events, in any order and chunking, and must give the same result.
 
@@ -50,10 +50,15 @@ Turns of a subagent run inside the parent's turn. Durations therefore overlap, a
 
 ## 4. Content stays out
 
-Events must never carry conversation text, prompts, tool inputs or outputs, file contents or command lines in typed fields. A producer builds `raw` from the native record with content removed:
+Events must never carry conversation text, prompts, tool inputs or outputs, file contents or command lines in typed fields. Typed text is restricted so free text cannot pass: ids (event-local parts aside) are ASCII tokens of at most 128 characters, model names may add `/`, `<`, `>`, `[` and `]`, stop reasons are lowercase markers of at most 32 characters, and session `cwd` and `branch` are at most 1024 characters with no control characters. `checkEvent` enforces all of this and returns a fresh copy holding only contract fields.
+
+A producer builds `raw` from the native record with content removed:
 
 - these keys are dropped at any depth: `content`, `text`, `thinking`, `signature`, `toolUseResult`, `summary`, `prompt`, `input`, `output`, `arguments`, `command`, `stdout`, `stderr`, `result`, `message` when its value is a string, and any key starting with `task_description`;
-- any remaining string longer than 256 characters is replaced by `{ "$omitted": "long-string", "length": n }`.
+- any remaining string longer than 256 characters is replaced by `{ "$omitted": "long-string", "length": n }`;
+- values nested deeper than 64 levels are replaced by `{ "$omitted": "too-deep" }`.
+
+`checkEvent` rejects an event whose `raw` breaks these rules.
 
 _Note._ This is best effort. Accounting never reads `raw`, so nothing in it reaches the ledger. A durable event store must still treat `raw` as private data.
 
@@ -66,7 +71,9 @@ The consumer `@usage-accounting/source-agent-events` (proposed name) records eve
 - Cost is unknown with reason `not priced by source`; funding is unknown. A duration has no rate card, so its cost stays unknown until reports handle unpriced resources (issue 42).
 - Unsafe identifiers, paths and branch names are skipped as `unsafe-identifier`, with the rules the Claude Code reader uses. Invalid events are skipped as `invalid-event`, other schema versions as `unsupported-schema` and unknown kinds as `unsupported-kind`.
 
-## 6. Disk helper
+## 6. Entry points and disk helper
+
+The package root holds the contract only and loads no Node module. Parsers are separate entry points (`./claude-code`), as is the file helper (`./disk`).
 
 `readJsonlFile(path, parser)` streams a JSONL file through a format parser and yields events plus counts of lines ignored or skipped by reason. The caller supplies paths; the helper never reads the environment or chooses a home directory.
 
@@ -74,7 +81,10 @@ The consumer `@usage-accounting/source-agent-events` (proposed name) records eve
 
 `parseClaudeCodeLine(line)` reads one Claude Code (or Cowork) transcript line.
 
-- Assistant records with `message.usage` give a `model-response` event with id `claude-code:<uuid>`. Required: `uuid`, `timestamp`, session id (`sessionId`, or `session_id`), `message.id`, `message.model` and the four base token counts.
-- System records with subtype `turn_duration` and an integer `durationMs` give a `turn-duration` event with id `claude-code:<uuid>`, turn id the record's `uuid`.
+- The event id is `claude-code:<uuid>/<digest>`, where the digest is the first 16 hex digits of the SHA-256 of the rest of the event.
+- Assistant records with `message.usage` give a `model-response` event. Required: `uuid`, `timestamp`, session id (`sessionId`, or `session_id`), `message.id`, `message.model` and the four base token counts. A `null` `cache_creation`, `server_tool_use` or `output_tokens_details` means the breakdown is absent.
+- System records with subtype `turn_duration` and an integer `durationMs` give a `turn-duration` event whose turn id is the record's `uuid`.
+- A count must be written as a plain integer literal. `1.0`, `1e0` or a literal that rounds to an integer are not counts.
+- Claude Code subagent records share their parent's session id and set `isSidechain`, so the parser reports `response.sidechain` and never sets `session.parentId`.
 - Unknown fields do not make a record unreadable. Known fields are typed; everything else stays in `raw`.
 - Other record types are `ignored` by type. Records that are not JSON objects, or lack a required field, are `skipped` by reason.
