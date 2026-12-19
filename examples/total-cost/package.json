@@ -1,0 +1,12 @@
+{
+  "name": "@usage-accounting/example-total-cost",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@usage-accounting/core": "workspace:*",
+    "@usage-accounting/source-claude-code": "workspace:*",
+    "@usage-accounting/source-github-actions": "workspace:*",
+    "@usage-accounting/vendor-anthropic": "workspace:*"
+  }
+}

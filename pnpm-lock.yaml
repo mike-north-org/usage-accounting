@@ -225,6 +225,21 @@ importers:
         specifier: workspace:*
         version: link:../../packages/vocabulary-model-usage
 
+  examples/total-cost:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@usage-accounting/source-claude-code':
+        specifier: workspace:*
+        version: link:../../packages/source-claude-code
+      '@usage-accounting/source-github-actions':
+        specifier: workspace:*
+        version: link:../../packages/source-github-actions
+      '@usage-accounting/vendor-anthropic':
+        specifier: workspace:*
+        version: link:../../packages/vendor-anthropic
+
   packages/core:
     devDependencies:
       typescript:
