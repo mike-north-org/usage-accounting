@@ -84,6 +84,49 @@ export function divideToScale(
   if (!Number.isSafeInteger(scale) || scale < 0) {
     throw new RangeError('Invalid division');
   }
+  // Reduce first so an exact result does not require the requested precision.
+  let exactNumerator = a.coefficient * 10n ** BigInt(b.scale);
+  let exactDenominator = b.coefficient * 10n ** BigInt(a.scale);
+  if (exactDenominator < 0n) {
+    exactNumerator = -exactNumerator;
+    exactDenominator = -exactDenominator;
+  }
+  let left = exactNumerator < 0n ? -exactNumerator : exactNumerator;
+  let right = exactDenominator;
+  while (right !== 0n) {
+    const remainder = left % right;
+    left = right;
+    right = remainder;
+  }
+  exactNumerator /= left;
+  exactDenominator /= left;
+  let twos = 0;
+  let fives = 0;
+  while (exactDenominator % 2n === 0n) {
+    exactDenominator /= 2n;
+    twos++;
+  }
+  while (exactDenominator % 5n === 0n) {
+    exactDenominator /= 5n;
+    fives++;
+  }
+  const exactScale = Math.max(twos, fives);
+  if (exactDenominator === 1n && exactScale <= scale) {
+    const coefficient =
+      exactNumerator *
+      2n ** BigInt(exactScale - twos) *
+      5n ** BigInt(exactScale - fives);
+    const negative = coefficient < 0n;
+    const digits = (negative ? -coefficient : coefficient)
+      .toString()
+      .padStart(exactScale + 1, '0');
+    const value = exactScale
+      ? `${digits.slice(0, -exactScale)}.${digits.slice(-exactScale)}`
+      : digits;
+    return Decimal.parse(negative ? `-${value}` : value);
+  }
+  // Bound work for inexact results before allocating a power of ten.
+  if (scale > 10000) throw new RangeError('Division precision exceeded');
   let numerator = a.coefficient * 10n ** BigInt(b.scale + scale);
   let denominator = b.coefficient * 10n ** BigInt(a.scale);
   if (denominator < 0n) {

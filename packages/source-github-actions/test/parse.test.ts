@@ -21,6 +21,62 @@ const job = {
 };
 
 describe('workflow job observations', () => {
+  it('rejects non-string repository identifiers without coercion', () => {
+    const result = parseJob(job, {
+      ...context,
+      owner: 123 as unknown as string,
+    });
+    expect(result).toEqual({ kind: 'skip', reason: 'invalid-context' });
+  });
+  it('rejects invalid repository visibility before recording facts', () => {
+    const result = parseJob(job, {
+      ...context,
+      repositoryVisibility: 'unexpected' as 'public',
+    });
+    expect(result).toEqual({ kind: 'skip', reason: 'invalid-context' });
+  });
+  it('captures each job field once before parsing', () => {
+    let reads = 0;
+    const value = {
+      ...job,
+      get status() {
+        reads++;
+        return reads === 1 ? 'completed' : 'in_progress';
+      },
+    };
+    expect(parseJob(value, context).kind).toBe('record');
+    expect(reads).toBe(1);
+  });
+  it('never treats mixed or self-hosted labels as a hosted class', () => {
+    for (const labels of [
+      ['Self-Hosted', 'ubuntu-latest'],
+      ['ubuntu-latest', 'on-prem'],
+    ]) {
+      const result = parseJob({ ...job, labels }, context);
+      if (result.kind !== 'record') throw new Error('expected job');
+      expect(result.input.facts.dimensions['runner-class']).toBe('unknown');
+      expect(result.input.facts.dimensions['runner-vendor']).not.toBe(
+        'github-hosted',
+      );
+    }
+  });
+  it('maps documented runner labels to a billing class', () => {
+    const result = parseJob(job, context);
+    if (result.kind !== 'record') throw new Error('expected record');
+    expect(result.input.facts.dimensions['runner-class']).toBe('actions_linux');
+  });
+  it('maps arm and larger labels and rejects unknown or conflicting classes', () => {
+    for (const [labels, expected] of [
+      [['ubuntu-24.04-arm'], 'actions_linux_arm'],
+      [['macos-latest-large'], 'macos_l'],
+      [['custom-runner'], 'unknown'],
+      [['ubuntu-latest', 'windows-latest'], 'unknown'],
+    ] as const) {
+      const result = parseJob({ ...job, labels }, context);
+      if (result.kind !== 'record') throw new Error('expected record');
+      expect(result.input.facts.dimensions['runner-class']).toBe(expected);
+    }
+  });
   it('keeps identity stable when a repository is renamed', () => {
     const first = parseJob(job, { ...context, repositoryId: 303 });
     const renamed = parseJob(job, {
@@ -91,8 +147,8 @@ describe('workflow job observations', () => {
     expect(result.kind).toBe('record');
     if (result.kind !== 'record') return;
     expect(result.input.facts.dimensions).toMatchObject({
-      'runner-vendor': 'buildjet',
-      'runner-class': 'buildjet-2vcpu-ubuntu-2204',
+      'runner-vendor': 'self-hosted',
+      'runner-class': 'unknown',
       os: 'linux',
     });
   });

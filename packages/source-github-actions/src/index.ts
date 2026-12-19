@@ -35,8 +35,13 @@ export async function readRepository(
 }
 import { dimensions, meters, names } from '@usage-accounting/vocabulary-ci';
 
+/** Digest of the observed label set; a disagreement remains unknown on replay. */
+const labelDigest = 'github-actions:label-digest';
+
 /** Request context supplies the repository and the attempt omitted from job records. */
 export interface JobContext {
+  /** Visibility observed on the workflow run's repository. */
+  repositoryVisibility?: 'public' | 'private' | 'unknown';
   owner: string;
   repository: string;
   repositoryId: number;
@@ -90,6 +95,8 @@ function observationKey(input: RecordInput): string {
       facts.dimensions[dimensions.runnerVendor],
       facts.dimensions[dimensions.runnerClass],
       facts.dimensions[dimensions.os],
+      facts.dimensions[dimensions.repositoryVisibility],
+      facts.dimensions[labelDigest],
     ],
   ]);
 }
@@ -131,7 +138,7 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
       data &&
       typeof data === 'object' &&
       'version' in data &&
-      data.version === 1 &&
+      data.version === 2 &&
       'job' in data &&
       typeof data.job === 'string' &&
       /^[1-9][0-9]*$/.test(data.job) &&
@@ -139,7 +146,7 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
       typeof data.attempt === 'string' &&
       /^[1-9][0-9]*$/.test(data.attempt) &&
       id.endsWith(`/${data.job}/${data.attempt}`) &&
-      JSON.stringify({ version: 1, job: data.job, attempt: data.attempt }) ===
+      JSON.stringify({ version: 2, job: data.job, attempt: data.attempt }) ===
         ref
     ) {
       const key = observationKey({ facts } as RecordInput);
@@ -155,7 +162,7 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
         typeof tuple[1][0][1] !== 'string' ||
         !/^(0|[1-9][0-9]*)$/.test(tuple[1][0][1]) ||
         !Array.isArray(tuple[2]) ||
-        tuple[2].length !== 3 ||
+        tuple[2].length !== 5 ||
         tuple[2].some(
           (value: unknown) => typeof value !== 'string' || !safe(value),
         ) ||
@@ -169,6 +176,38 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
     /* Unknown evidence cannot be reconciled safely. */
   }
   return undefined;
+}
+
+/** Capture one yielded observation without allowing malformed data to abort its batch. */
+function captureObservation(observation: {
+  job: unknown;
+  context: JobContext;
+}): ParseResult {
+  try {
+    const input: unknown = observation;
+    if (!input || typeof input !== 'object') throw new Error();
+    return parseJob(observation.job, observation.context);
+  } catch {
+    return { kind: 'skip', reason: 'malformed-record' };
+  }
+}
+
+/** Capture synchronous batches before the first ledger operation; streams are captured on arrival. */
+async function* capturedObservations(
+  observations:
+    | Iterable<{ job: unknown; context: JobContext }>
+    | AsyncIterable<{ job: unknown; context: JobContext }>,
+): AsyncIterable<ParseResult> {
+  if (Symbol.iterator in observations) {
+    const captured = Array.from(
+      observations as Iterable<{ job: unknown; context: JobContext }>,
+      captureObservation,
+    );
+    yield* captured;
+  } else {
+    for await (const observation of observations)
+      yield captureObservation(observation);
+  }
 }
 
 /** Reconcile observations while preserving the first posting and retrying revision races. */
@@ -185,8 +224,7 @@ export async function readObservations(
     conflictingActivities: [],
     skipped: {},
   };
-  for await (const { job, context } of observations) {
-    const parsed = parseJob(job, context);
+  for await (const parsed of capturedObservations(observations)) {
     if (parsed.kind === 'skip') {
       summary.skipped[parsed.reason] =
         (summary.skipped[parsed.reason] ?? 0) + 1;
@@ -234,12 +272,53 @@ export async function readObservations(
         if (!summary.conflictingActivities.includes(current.id))
           summary.conflictingActivities.push(current.id);
       }
-      if (compareFacts(facts, current.facts) <= 0) {
+      const labelsDisagree =
+        current.facts.dimensions[labelDigest] !== facts.dimensions[labelDigest];
+      const visibilityDisagrees =
+        current.facts.dimensions[dimensions.repositoryVisibility] !==
+        facts.dimensions[dimensions.repositoryVisibility];
+      const priorConflict =
+        current.facts.dimensions[labelDigest] === 'conflict';
+      const shouldMark =
+        (labelsDisagree && !priorConflict) ||
+        (visibilityDisagrees &&
+          current.facts.dimensions[dimensions.repositoryVisibility] !==
+            'unknown');
+      if (!shouldMark && compareFacts(facts, current.facts) <= 0) {
         if (outcome.status === 'created') summary.recorded++;
         else summary.superseded++;
         break;
       }
       const revision = current.revision + 1;
+      const selected =
+        compareFacts(facts, current.facts) > 0 ? facts : current.facts;
+      const corrected = {
+        ...selected,
+        measurements: selected.measurements.filter(
+          (quantity) => quantity.meter === names.wallSeconds,
+        ),
+        dimensions: {
+          [labelDigest]: selected.dimensions[labelDigest] ?? 'conflict',
+          [dimensions.runnerVendor]:
+            selected.dimensions[dimensions.runnerVendor] ?? 'unknown',
+          [dimensions.runnerClass]:
+            selected.dimensions[dimensions.runnerClass] ?? 'unknown',
+          [dimensions.os]: selected.dimensions[dimensions.os] ?? 'unknown',
+          [dimensions.repositoryVisibility]:
+            selected.dimensions[dimensions.repositoryVisibility] ?? 'unknown',
+          ...(labelsDisagree || priorConflict
+            ? { [labelDigest]: 'conflict', [dimensions.runnerClass]: 'unknown' }
+            : {}),
+          ...(visibilityDisagrees
+            ? { [dimensions.repositoryVisibility]: 'unknown' }
+            : {}),
+        },
+        cost: {
+          kind: 'unknown' as const,
+          reason: 'not priced by source',
+        },
+        funding: { kind: 'unknown' as const, reason: 'not observed' },
+      };
       const correctionKey = createHash('sha256')
         .update(JSON.stringify([revision, key]))
         .digest('hex');
@@ -248,7 +327,7 @@ export async function readObservations(
           lineId: current.id,
           revision,
           correctionKey,
-          facts,
+          facts: corrected,
         });
         summary.recorded++;
         break;
@@ -288,8 +367,89 @@ function seconds(value: unknown): number | undefined {
   return time / 1000;
 }
 
-/** Parse only the documented fields needed to identify and measure a job. */
+/** Capture only documented fields before interpreting caller-owned data. */
 export function parseJob(value: unknown, context: JobContext): ParseResult {
+  try {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+      return { kind: 'skip', reason: 'malformed-record' };
+    const source = value as Record<string, unknown>;
+    const job: Record<string, unknown> = Object.create(null) as Record<
+      string,
+      unknown
+    >;
+    for (const key of [
+      'id',
+      'run_id',
+      'status',
+      'conclusion',
+      'started_at',
+      'completed_at',
+      'labels',
+      'head_branch',
+      'head_sha',
+    ]) {
+      if (Object.hasOwn(source, key)) job[key] = source[key];
+    }
+    if (job.labels !== undefined && !Array.isArray(job.labels))
+      return { kind: 'skip', reason: 'invalid-labels' };
+    if (Array.isArray(job.labels)) {
+      const captured: string[] = [];
+      for (let i = 0; i < job.labels.length; i++) {
+        if (!Object.hasOwn(job.labels, i))
+          return { kind: 'skip', reason: 'invalid-labels' };
+        const item: unknown = job.labels[i];
+        if (typeof item !== 'string')
+          return { kind: 'skip', reason: 'invalid-labels' };
+        captured.push(item);
+      }
+      job.labels = captured;
+    }
+    const c = context;
+    const capturedContext: JobContext = {
+      owner: c.owner,
+      repository: c.repository,
+      repositoryId: c.repositoryId,
+      runId: c.runId,
+      attempt: c.attempt,
+    };
+    if (
+      typeof capturedContext.owner !== 'string' ||
+      typeof capturedContext.repository !== 'string'
+    )
+      return { kind: 'skip', reason: 'invalid-context' };
+    const visibility = c.repositoryVisibility;
+    const workflowId = c.workflowId;
+    const pullRequests = c.pullRequests;
+    if (
+      visibility !== undefined &&
+      !['public', 'private', 'unknown'].includes(visibility)
+    )
+      return { kind: 'skip', reason: 'invalid-context' };
+    if (visibility !== undefined)
+      capturedContext.repositoryVisibility = visibility;
+    if (workflowId !== undefined) capturedContext.workflowId = workflowId;
+    if (pullRequests !== undefined) {
+      if (!Array.isArray(pullRequests))
+        return { kind: 'skip', reason: 'invalid-context' };
+      const captured: number[] = [];
+      for (let i = 0; i < pullRequests.length; i++) {
+        if (!Object.hasOwn(pullRequests, i))
+          return { kind: 'skip', reason: 'invalid-context' };
+        const item: unknown = pullRequests[i];
+        if (typeof item !== 'number')
+          return { kind: 'skip', reason: 'invalid-context' };
+        captured.push(item);
+      }
+      capturedContext.pullRequests = captured;
+    }
+    return parseCapturedJob(job, capturedContext);
+  } catch {
+    return { kind: 'skip', reason: 'malformed-record' };
+  }
+}
+
+/** Translate a detached job and context into accounting facts. */
+function parseCapturedJob(value: unknown, context: JobContext): ParseResult {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     return { kind: 'skip', reason: 'malformed-record' };
   const job = value as Record<string, unknown>;
@@ -328,11 +488,60 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
     return { kind: 'skip', reason: 'invalid-identity' };
   const native = `${String(context.repositoryId)}/${String(job.id)}/${String(context.attempt)}`;
   const at = instant(job.started_at as string);
-  const labels = Array.isArray(job.labels)
-    ? job.labels
-        .filter((x): x is string => typeof x === 'string' && safe(x))
-        .sort()
+  if (
+    Array.isArray(job.labels) &&
+    (job.labels as unknown[]).some((label) => typeof label !== 'string')
+  )
+    return { kind: 'skip', reason: 'invalid-labels' };
+  const observedLabels: string[] = Array.isArray(job.labels)
+    ? (job.labels as string[])
     : [];
+  const labelSet = [...new Set(observedLabels)].sort();
+  const labels = labelSet.filter(safe);
+  const digest = createHash('sha256')
+    .update(JSON.stringify(Array.isArray(job.labels) ? labelSet : null))
+    .digest('hex');
+  // https://docs.github.com/en/actions/reference/runners/github-hosted-runners checked 2026-12-19.
+  // https://docs.github.com/en/actions/reference/runners/larger-runners checked 2026-12-19.
+  // Only documented labels identify standard runner billing classes.
+  const standard: Readonly<Record<string, string>> = {
+    'ubuntu-slim': 'actions_linux_slim',
+    'ubuntu-latest': 'actions_linux',
+    'ubuntu-22.04': 'actions_linux',
+    'ubuntu-24.04': 'actions_linux',
+    'ubuntu-26.04': 'actions_linux',
+    'ubuntu-22.04-arm': 'actions_linux_arm',
+    'ubuntu-24.04-arm': 'actions_linux_arm',
+    'ubuntu-26.04-arm': 'actions_linux_arm',
+    'windows-latest': 'actions_windows',
+    'windows-2022': 'actions_windows',
+    'windows-2025': 'actions_windows',
+    'windows-2025-vs2026': 'actions_windows',
+    'windows-11-arm': 'actions_windows_arm',
+    'windows-11-vs2026-arm': 'actions_windows_arm',
+    'macos-latest': 'actions_macos',
+    'macos-15': 'actions_macos',
+    'macos-26': 'actions_macos',
+    'macos-15-intel': 'actions_macos',
+    'macos-26-intel': 'actions_macos',
+    'xcode-27': 'actions_macos',
+    'macos-latest-large': 'macos_l',
+    'macos-15-large': 'macos_l',
+    'macos-26-large': 'macos_l',
+    'macos-latest-xlarge': 'macos_xl',
+    'macos-15-xlarge': 'macos_xl',
+    'macos-26-xlarge': 'macos_xl',
+    'xcode-27-xlarge': 'macos_xl',
+  };
+  const matchedClasses = [
+    ...new Set(
+      labels.flatMap((label) =>
+        Object.hasOwn(standard, label) && standard[label]
+          ? [standard[label]]
+          : [],
+      ),
+    ),
+  ];
   const thirdParty = labels.find((label) =>
     ['buildjet-2vcpu-ubuntu-2204'].includes(label),
   );
@@ -353,11 +562,14 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
       ].includes(label),
     ) ??
     'unknown';
-  const vendor = thirdParty
-    ? 'buildjet'
-    : labels.includes('self-hosted')
-      ? 'self-hosted'
-      : runnerClass !== 'unknown'
+  const vendor = labels.some((label) => label.toLowerCase() === 'self-hosted')
+    ? 'self-hosted'
+    : thirdParty
+      ? 'buildjet'
+      : matchedClasses.length === 1 &&
+          Array.isArray(job.labels) &&
+          labelSet.length === labels.length &&
+          labels.every((label) => Object.hasOwn(standard, label))
         ? 'github-hosted'
         : 'unknown';
   const os =
@@ -429,8 +641,16 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
         { meter: names.wallSeconds, value: Decimal.parse(String(end - start)) },
       ],
       dimensions: {
+        [labelDigest]: digest,
         [dimensions.runnerVendor]: vendor,
-        [dimensions.runnerClass]: runnerClass,
+        [dimensions.repositoryVisibility]:
+          context.repositoryVisibility ?? 'unknown',
+        [dimensions.runnerClass]:
+          vendor === 'self-hosted' || thirdParty
+            ? 'unknown'
+            : vendor === 'github-hosted' && matchedClasses.length === 1
+              ? (matchedClasses[0] ?? 'unknown')
+              : 'unknown',
         [dimensions.os]: os,
       },
       cost: { kind: 'unknown', reason: 'not priced by source' },
@@ -449,7 +669,7 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
           {
             source: sourceId('github-actions:workflow-jobs'),
             ref: JSON.stringify({
-              version: 1,
+              version: 2,
               job: String(job.id),
               attempt: String(context.attempt),
             }),

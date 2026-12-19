@@ -10,6 +10,38 @@ const options = {
   to: '2026-01-02T00:00:00Z',
 };
 
+it('captures request options before awaiting responses', async () => {
+  const input = {
+    ...options,
+    fetch: undefined as unknown as typeof globalThis.fetch,
+  };
+  let calls = 0;
+  input.fetch = () => {
+    calls++;
+    if (calls === 1) {
+      input.owner = 'changed';
+      input.token = 'changed';
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            total_count: 1,
+            workflow_runs: [
+              { id: 101, run_attempt: 1, repository: { id: 303 } },
+            ],
+          }),
+        ),
+      );
+    }
+    return Promise.resolve(
+      new Response(JSON.stringify({ total_count: 1, jobs: [{ id: 202 }] })),
+    );
+  };
+  const result = await listJobs(input);
+  expect(result.kind).toBe('complete');
+  if (result.kind === 'complete')
+    expect(result.jobs[0]?.context.owner).toBe('example-owner');
+});
+
 it('rejects a timezone-less interval without making a request', async () => {
   const fetch = vi.fn<typeof globalThis.fetch>();
   await expect(

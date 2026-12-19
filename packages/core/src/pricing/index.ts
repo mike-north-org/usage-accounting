@@ -661,7 +661,14 @@ export interface Conversion {
   readonly from: MeterId;
   readonly to: MeterId;
   readonly round?: { readonly scale: number; readonly mode: RoundingMode };
+  /** Rounding applied after multiplication, for vendor billing rules. */
+  readonly roundResult?: {
+    readonly scale: number;
+    readonly mode: RoundingMode;
+  };
   readonly factor: Decimal;
+  /** Exact positive denominator, requiring result rounding. */
+  readonly divisor?: Decimal;
   readonly match?: Readonly<Record<string, string>>;
 }
 
@@ -680,7 +687,20 @@ export function derive(
   if (!Array.isArray(conversions))
     throw new AccountingError('InvalidActivity', { rule: 'conversions' });
   for (const conversion of conversions as readonly Conversion[]) {
-    shape(conversion, ['from', 'to', 'factor'], ['round', 'match']);
+    shape(
+      conversion,
+      ['from', 'to', 'factor'],
+      ['round', 'roundResult', 'divisor', 'match'],
+    );
+    if (
+      Object.hasOwn(conversion, 'divisor') &&
+      (!(conversion.divisor instanceof Decimal) ||
+        conversion.divisor.coefficient <= 0n ||
+        !conversion.roundResult)
+    )
+      throw new AccountingError('InvalidActivity', {
+        rule: 'conversion divisor',
+      });
     meterId(conversion.from);
     meterId(conversion.to);
     if (!(conversion.factor instanceof Decimal))
@@ -699,6 +719,16 @@ export function derive(
       if (
         !Number.isSafeInteger(conversion.round.scale) ||
         conversion.round.scale < 0
+      )
+        throw new RangeError('Invalid rounding scale');
+    }
+    if (Object.hasOwn(conversion, 'roundResult')) {
+      shape(conversion.roundResult, ['scale', 'mode']);
+      if (!conversion.roundResult) throw new AccountingError('InvalidActivity');
+      roundingMode(conversion.roundResult.mode);
+      if (
+        !Number.isSafeInteger(conversion.roundResult.scale) ||
+        conversion.roundResult.scale < 0
       )
         throw new RangeError('Invalid rounding scale');
     }
@@ -728,7 +758,17 @@ export function derive(
           conversion.round.mode,
         )
       : source.value;
-    const value = rounded.multiply(conversion.factor);
+    const product = rounded.multiply(conversion.factor);
+    if (product.coefficient < 0n)
+      throw new AccountingError('NegativeQuantity', { meter: conversion.to });
+    const value = conversion.roundResult
+      ? divideToScale(
+          product,
+          conversion.divisor ?? Decimal.parse('1'),
+          conversion.roundResult.scale,
+          conversion.roundResult.mode,
+        )
+      : product;
     if (value.scale > meter.maxScale)
       throw new AccountingError('ScaleExceeded', { meter: conversion.to });
     if (value.coefficient < 0n)
