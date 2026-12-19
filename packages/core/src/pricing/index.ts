@@ -475,8 +475,16 @@ export function capturePricing(
   try {
     card = parseCard(snapshot(card));
   } catch (error) {
-    if (error instanceof AccountingError && error.code === 'InvalidActivity')
-      throw new AccountingError('InvalidRateCard');
+    // Failures while reading a card describe configuration, not activity data.
+    if (
+      error instanceof AccountingError &&
+      error.code !== 'InvalidRateCard' &&
+      error.code !== 'AmbiguousRate'
+    )
+      throw new AccountingError('InvalidRateCard', {
+        causeCode: error.code,
+        causeDetails: error.details,
+      });
     throw error;
   }
   if (!activity || typeof activity !== 'object' || Array.isArray(activity))

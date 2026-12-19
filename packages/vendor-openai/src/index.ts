@@ -248,6 +248,11 @@ export function price(
     )
       ({ activity, card: selected } = capturePricing(activity, toolCard));
   } catch (error) {
+    if (error instanceof AccountingError && error.code === 'AmbiguousRate')
+      throw new AccountingError('InvalidRateCard', {
+        causeCode: error.code,
+        causeDetails: error.details,
+      });
     if (
       error instanceof AccountingError &&
       error.code === 'RateCardNotEffective'

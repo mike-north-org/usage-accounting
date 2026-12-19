@@ -10,6 +10,37 @@ import { meters, names } from '@usage-accounting/vocabulary-model-usage';
 import { card, includedIn, price, toolCard } from '../src/index.js';
 import { meters as vendorMeters } from '../src/index.js';
 
+it('distinguishes malformed card metadata from malformed activity timestamps', () => {
+  const activity = {
+    occurredAt: instant('2026-12-19T12:00:00Z'),
+    dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
+    measurements: [
+      { meter: names.input, value: Decimal.parse('1') },
+      { meter: names.output, value: Decimal.parse('1') },
+    ],
+  };
+  expect(() =>
+    price(activity, { ...card, effectiveFrom: 'bad-date' } as never),
+  ).toThrow(
+    expect.objectContaining({
+      code: 'InvalidRateCard',
+      details: {
+        causeCode: 'InvalidInstant',
+        causeDetails: { value: 'bad-date' },
+      },
+    }),
+  );
+  expect(() => price(activity, { ...card, id: '' } as never)).toThrow(
+    /InvalidRateCard/,
+  );
+  expect(() =>
+    price(activity, { ...card, entries: [...card.entries, ...card.entries] }),
+  ).toThrow(/InvalidRateCard/);
+  expect(() => price({ ...activity, occurredAt: 'bad-date' } as never)).toThrow(
+    expect.objectContaining({ code: 'InvalidInstant' }),
+  );
+});
+
 it('rejects explicit invalid cards while an omitted card prices normally', () => {
   const activity = {
     occurredAt: instant('2026-12-19T12:00:00Z'),
