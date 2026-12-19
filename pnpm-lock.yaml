@@ -232,6 +232,19 @@ importers:
         specifier: ~6.0.0
         version: 6.0.3
 
+  packages/source-github-actions:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../core
+      '@usage-accounting/vocabulary-ci':
+        specifier: workspace:*
+        version: link:../vocabulary-ci
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
   packages/vocabulary-ci:
     dependencies:
       '@usage-accounting/core':

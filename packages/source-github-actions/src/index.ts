@@ -1,0 +1,461 @@
+/** Translate GitHub Actions job observations into unpriced accounting inputs. */
+import {
+  activityId,
+  AccountingError,
+  Decimal,
+  instant,
+  sourceId,
+} from '@usage-accounting/core';
+import type {
+  MeterRegistry,
+  ActivityFacts,
+  RecordInput,
+  SourceContext,
+} from '@usage-accounting/core';
+import { createHash } from 'node:crypto';
+import { listJobs, validRepository } from './http.js';
+import type { ListOptions, ListResult } from './http.js';
+
+export type { ListOptions } from './http.js';
+
+/** Read a repository and submit complete observations to a caller-owned sink. */
+export async function readRepository(
+  options: ListOptions,
+  source: RecordSink,
+): Promise<
+  | { kind: 'complete'; summary: ReadSummary }
+  | Exclude<ListResult, { kind: 'complete' }>
+> {
+  const result = await listJobs(options);
+  if (result.kind !== 'complete') return result;
+  return {
+    kind: 'complete',
+    summary: await readObservations(result.jobs, source),
+  };
+}
+import { dimensions, meters, names } from '@usage-accounting/vocabulary-ci';
+
+/** Request context supplies the repository and the attempt omitted from job records. */
+export interface JobContext {
+  owner: string;
+  repository: string;
+  repositoryId: number;
+  runId: number;
+  attempt: number;
+  pullRequests?: number[];
+  workflowId?: number;
+}
+
+/** A native job is either usable evidence or a visible coverage gap. */
+export type ParseResult =
+  { kind: 'record'; input: RecordInput } | { kind: 'skip'; reason: string };
+
+/** Expose the source's measurement definition to the composer's registry. */
+export function registerMeters(registry: MeterRegistry): void {
+  for (const meter of meters) registry.register(meter);
+}
+
+/** The composer may wrap both writes to price creation and replacement facts. */
+export type RecordSink = Pick<SourceContext, 'record' | 'correct' | 'line'>;
+
+/** Summarize successful observations and visible coverage or attribution gaps. */
+export interface ReadSummary {
+  recorded: number;
+  superseded: number;
+  conflictingHints: number;
+  conflictingActivities: string[];
+  skipped: Record<string, number>;
+}
+
+/** Hash posting inputs without placing attribution values in facts. */
+function hintKey(hints: RecordInput['hints']): string {
+  return JSON.stringify(hints.map(({ kind, value, at }) => [kind, value, at]));
+}
+
+/** Hash posting inputs without placing attribution values in facts. */
+function postingAlias(input: RecordInput): ReturnType<typeof activityId> {
+  const hash = createHash('sha256').update(hintKey(input.hints)).digest('hex');
+  return activityId(`${input.id}/posting/${hash}`);
+}
+
+/** Project only the facts owned by this reader, in a stable field order. */
+function observationKey(input: RecordInput): string {
+  const facts = input.facts;
+  return JSON.stringify([
+    facts.occurredAt,
+    facts.measurements
+      .filter((m) => m.meter === names.wallSeconds)
+      .map((m) => [m.meter, m.value.toString()]),
+    [
+      facts.dimensions[dimensions.runnerVendor],
+      facts.dimensions[dimensions.runnerClass],
+      facts.dimensions[dimensions.os],
+    ],
+  ]);
+}
+
+/** Later event time wins, then larger exact duration, then canonical dimensions. */
+function compareFacts(a: ActivityFacts, b: ActivityFacts): number {
+  if (a.occurredAt !== b.occurredAt)
+    return a.occurredAt > b.occurredAt ? 1 : -1;
+  const leftDuration = a.measurements.find(
+    (m) => m.meter === names.wallSeconds,
+  )?.value;
+  const rightDuration = b.measurements.find(
+    (m) => m.meter === names.wallSeconds,
+  )?.value;
+  if (!leftDuration || !rightDuration) throw new Error('Missing wall time');
+  const duration = leftDuration.compare(rightDuration);
+  if (duration !== 0) return duration;
+  const left = JSON.stringify([
+    a.dimensions[dimensions.runnerVendor],
+    a.dimensions[dimensions.runnerClass],
+    a.dimensions[dimensions.os],
+  ]);
+  const right = JSON.stringify([
+    b.dimensions[dimensions.runnerVendor],
+    b.dimensions[dimensions.runnerClass],
+    b.dimensions[dimensions.os],
+  ]);
+  return left === right ? 0 : left > right ? 1 : -1;
+}
+
+/** Extract only evidence written by this reader version. */
+function readKey(facts: ActivityFacts, id: string): string | undefined {
+  try {
+    const ref = facts.evidence[0]?.ref;
+    const data: unknown = JSON.parse(ref ?? '');
+    if (facts.evidence[0]?.source !== sourceId('github-actions:workflow-jobs'))
+      return undefined;
+    if (
+      data &&
+      typeof data === 'object' &&
+      'version' in data &&
+      data.version === 1 &&
+      'job' in data &&
+      typeof data.job === 'string' &&
+      /^[1-9][0-9]*$/.test(data.job) &&
+      'attempt' in data &&
+      typeof data.attempt === 'string' &&
+      /^[1-9][0-9]*$/.test(data.attempt) &&
+      id.endsWith(`/${data.job}/${data.attempt}`) &&
+      JSON.stringify({ version: 1, job: data.job, attempt: data.attempt }) ===
+        ref
+    ) {
+      const key = observationKey({ facts } as RecordInput);
+      const tuple: unknown = JSON.parse(key);
+      if (
+        !Array.isArray(tuple) ||
+        tuple.length !== 3 ||
+        typeof tuple[0] !== 'string' ||
+        !Array.isArray(tuple[1]) ||
+        tuple[1].length !== 1 ||
+        !Array.isArray(tuple[1][0]) ||
+        tuple[1][0][0] !== names.wallSeconds ||
+        typeof tuple[1][0][1] !== 'string' ||
+        !/^(0|[1-9][0-9]*)$/.test(tuple[1][0][1]) ||
+        !Array.isArray(tuple[2]) ||
+        tuple[2].length !== 3 ||
+        tuple[2].some(
+          (value: unknown) => typeof value !== 'string' || !safe(value),
+        ) ||
+        JSON.stringify(tuple) !== key
+      )
+        return undefined;
+      instant(tuple[0]);
+      return key;
+    }
+  } catch {
+    /* Unknown evidence cannot be reconciled safely. */
+  }
+  return undefined;
+}
+
+/** Reconcile observations while preserving the first posting and retrying revision races. */
+export async function readObservations(
+  observations:
+    | Iterable<{ job: unknown; context: JobContext }>
+    | AsyncIterable<{ job: unknown; context: JobContext }>,
+  source: RecordSink,
+): Promise<ReadSummary> {
+  const summary: ReadSummary = {
+    recorded: 0,
+    superseded: 0,
+    conflictingHints: 0,
+    conflictingActivities: [],
+    skipped: {},
+  };
+  for await (const { job, context } of observations) {
+    const parsed = parseJob(job, context);
+    if (parsed.kind === 'skip') {
+      summary.skipped[parsed.reason] =
+        (summary.skipped[parsed.reason] ?? 0) + 1;
+      continue;
+    }
+    const input = parsed.input;
+    const existing = await source.line(input.id);
+    if (existing && readKey(existing.facts, input.id) === undefined) {
+      summary.skipped['unsupported-evidence'] =
+        (summary.skipped['unsupported-evidence'] ?? 0) + 1;
+      continue;
+    }
+    const key = observationKey(input);
+    const facts = input.facts;
+    let outcome: Awaited<ReturnType<RecordSink['record']>>;
+    try {
+      outcome = await source.record(
+        { id: input.id, hints: input.hints, facts },
+        { acceptIntent: (intent) => readKey(intent, input.id) !== undefined },
+      );
+    } catch (error) {
+      if (
+        !(error instanceof AccountingError) ||
+        error.code !== 'RejectedIntent'
+      )
+        throw error;
+      summary.skipped['unsupported-evidence'] =
+        (summary.skipped['unsupported-evidence'] ?? 0) + 1;
+      continue;
+    }
+    if (outcome.status === 'ambiguous')
+      throw new Error('Ambiguous activity identity');
+    let current = outcome.line;
+    let conflict = false;
+    for (;;) {
+      const previous = readKey(current.facts, input.id);
+      if (previous === undefined) {
+        summary.skipped['unsupported-evidence'] =
+          (summary.skipped['unsupported-evidence'] ?? 0) + 1;
+        break;
+      }
+      if (!conflict && hintKey(current.hints) !== hintKey(input.hints)) {
+        conflict = true;
+        summary.conflictingHints++;
+        if (!summary.conflictingActivities.includes(current.id))
+          summary.conflictingActivities.push(current.id);
+      }
+      if (compareFacts(facts, current.facts) <= 0) {
+        if (outcome.status === 'created') summary.recorded++;
+        else summary.superseded++;
+        break;
+      }
+      const revision = current.revision + 1;
+      const correctionKey = createHash('sha256')
+        .update(JSON.stringify([revision, key]))
+        .digest('hex');
+      try {
+        await source.correct({
+          lineId: current.id,
+          revision,
+          correctionKey,
+          facts,
+        });
+        summary.recorded++;
+        break;
+      } catch (error) {
+        if (
+          !(error instanceof AccountingError) ||
+          error.code !== 'RevisionConflict'
+        )
+          throw error;
+        const refreshed = await source.line(current.id);
+        if (!refreshed) throw error;
+        current = refreshed;
+      }
+    }
+  }
+  return summary;
+}
+
+/** Reject unsafe identifiers rather than copying arbitrary text to the books. */
+function safe(value: string): boolean {
+  return value.length <= 100 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value);
+}
+
+/** Whole-second UTC timestamps prevent silent rounding of observed duration. */
+function seconds(value: unknown): number | undefined {
+  if (
+    typeof value !== 'string' ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value)
+  )
+    return undefined;
+  const time = Date.parse(value);
+  if (
+    !Number.isFinite(time) ||
+    new Date(time).toISOString() !== value.replace('Z', '.000Z')
+  )
+    return undefined;
+  return time / 1000;
+}
+
+/** Parse only the documented fields needed to identify and measure a job. */
+export function parseJob(value: unknown, context: JobContext): ParseResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return { kind: 'skip', reason: 'malformed-record' };
+  const job = value as Record<string, unknown>;
+  if (job.status !== 'completed') return { kind: 'skip', reason: 'incomplete' };
+  if (job.conclusion === 'skipped') return { kind: 'skip', reason: 'skipped' };
+  if (
+    typeof job.conclusion !== 'string' ||
+    ![
+      'success',
+      'failure',
+      'cancelled',
+      'neutral',
+      'timed_out',
+      'action_required',
+      'stale',
+      'startup_failure',
+    ].includes(job.conclusion)
+  )
+    return { kind: 'skip', reason: 'invalid-conclusion' };
+  const start = seconds(job.started_at);
+  const end = seconds(job.completed_at);
+  if (start === undefined || end === undefined || end < start)
+    return { kind: 'skip', reason: 'invalid-timestamp' };
+  if (
+    !validRepository(context.owner, context.repository) ||
+    !Number.isSafeInteger(context.repositoryId) ||
+    context.repositoryId <= 0 ||
+    !Number.isSafeInteger(context.runId) ||
+    context.runId <= 0 ||
+    !Number.isSafeInteger(context.attempt) ||
+    context.attempt <= 0 ||
+    !Number.isSafeInteger(job.id) ||
+    (job.id as number) <= 0 ||
+    job.run_id !== context.runId
+  )
+    return { kind: 'skip', reason: 'invalid-identity' };
+  const native = `${String(context.repositoryId)}/${String(job.id)}/${String(context.attempt)}`;
+  const at = instant(job.started_at as string);
+  const labels = Array.isArray(job.labels)
+    ? job.labels
+        .filter((x): x is string => typeof x === 'string' && safe(x))
+        .sort()
+    : [];
+  const thirdParty = labels.find((label) =>
+    ['buildjet-2vcpu-ubuntu-2204'].includes(label),
+  );
+  const runnerClass =
+    thirdParty ??
+    labels.find((label) =>
+      [
+        'ubuntu-latest',
+        'ubuntu-24.04',
+        'ubuntu-22.04',
+        'windows-latest',
+        'windows-2022',
+        'windows-2025',
+        'macos-latest',
+        'macos-15',
+        'macos-14',
+        'xcode-27',
+      ].includes(label),
+    ) ??
+    'unknown';
+  const vendor = thirdParty
+    ? 'buildjet'
+    : labels.includes('self-hosted')
+      ? 'self-hosted'
+      : runnerClass !== 'unknown'
+        ? 'github-hosted'
+        : 'unknown';
+  const os =
+    /^ubuntu-/i.test(runnerClass) ||
+    /^buildjet-.*-ubuntu-/i.test(runnerClass) ||
+    labels.includes('Linux')
+      ? 'linux'
+      : /^windows-/i.test(runnerClass) || labels.includes('Windows')
+        ? 'windows'
+        : /^macos-/i.test(runnerClass) ||
+            runnerClass === 'xcode-27' ||
+            labels.includes('macOS')
+          ? 'macos'
+          : 'unknown';
+  const metadata: Array<{ kind: string; value: string; at: typeof at }> = [];
+  if (
+    typeof job.head_branch === 'string' &&
+    job.head_branch.length <= 255 &&
+    /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(job.head_branch) &&
+    !job.head_branch.includes('..') &&
+    !job.head_branch.includes('//')
+  )
+    metadata.push({
+      kind: 'github-actions:branch',
+      value: job.head_branch,
+      at,
+    });
+  if (
+    typeof job.head_sha === 'string' &&
+    /^[a-fA-F0-9]{40}$/.test(job.head_sha)
+  )
+    metadata.push({
+      kind: 'github-actions:commit',
+      value: job.head_sha.toLowerCase(),
+      at,
+    });
+  if (Number.isSafeInteger(context.workflowId) && (context.workflowId ?? 0) > 0)
+    metadata.push({
+      kind: 'github-actions:workflow',
+      value: String(context.workflowId),
+      at,
+    });
+  for (const number of [...new Set(context.pullRequests ?? [])].sort(
+    (a, b) => a - b,
+  ))
+    if (Number.isSafeInteger(number) && number > 0)
+      metadata.push({
+        kind: 'github-actions:pull-request',
+        value: String(number),
+        at,
+      });
+  const input: RecordInput = {
+    id: activityId(`github-actions:${native}`),
+    hints: [
+      {
+        kind: 'github-actions:repository',
+        value: String(context.repositoryId),
+        at,
+      },
+      { kind: 'github-actions:run', value: String(context.runId), at },
+      ...metadata,
+    ],
+    facts: {
+      occurredAt: at,
+      evidence: [
+        { source: sourceId('github-actions:workflow-jobs'), ref: native },
+      ],
+      measurements: [
+        { meter: names.wallSeconds, value: Decimal.parse(String(end - start)) },
+      ],
+      dimensions: {
+        [dimensions.runnerVendor]: vendor,
+        [dimensions.runnerClass]: runnerClass,
+        [dimensions.os]: os,
+      },
+      cost: { kind: 'unknown', reason: 'not priced by source' },
+      funding: { kind: 'unknown', reason: 'not observed' },
+      evidenceRank: 1,
+    },
+  };
+  return {
+    kind: 'record',
+    input: {
+      ...input,
+      aliases: [postingAlias(input)],
+      facts: {
+        ...input.facts,
+        evidence: [
+          {
+            source: sourceId('github-actions:workflow-jobs'),
+            ref: JSON.stringify({
+              version: 1,
+              job: String(job.id),
+              attempt: String(context.attempt),
+            }),
+          },
+        ],
+      },
+    },
+  };
+}

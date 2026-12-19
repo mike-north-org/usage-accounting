@@ -1,0 +1,17 @@
+{
+  "total_count": 1,
+  "jobs": [
+    {
+      "id": 202,
+      "run_id": 101,
+      "status": "completed",
+      "conclusion": "success",
+      "started_at": "2026-01-01T00:00:00Z",
+      "completed_at": "2026-01-01T00:00:59Z",
+      "head_branch": "feature/example",
+      "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflow_name": "build",
+      "labels": ["ubuntu-latest"]
+    }
+  ]
+}
