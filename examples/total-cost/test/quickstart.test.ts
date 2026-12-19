@@ -130,14 +130,11 @@ it('discovers nested transcript roots and attributes pull requests', () => {
         ['examples/total-cost/compose.ts', join(dir, 'config.json'), '--json'],
         { cwd: root, encoding: 'utf8' },
       ),
-    ) as { tasks: { breakdown: { key: string; buckets: unknown[] }[] }[] };
-    expect(
-      toolsReport.tasks[0]?.breakdown.find((part) => part.key === 'tool')
-        ?.buckets,
-    ).toContainEqual(
+    ) as { tasks: { toolComponents: unknown[] }[] };
+    expect(toolsReport.tasks[0]?.toolComponents).toContainEqual(
       expect.objectContaining({
-        value: { kind: 'present', value: 'web-search' },
-        money: [expect.objectContaining({ exact: '0.02' })],
+        name: 'web-search',
+        exact: '0.02',
       }),
     );
     writeFileSync(

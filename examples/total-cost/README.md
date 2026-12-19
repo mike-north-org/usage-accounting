@@ -1,5 +1,7 @@
 # Total cost example
 
+Tool breakdown buckets partition ledger lines. The separate `toolComponents` amounts partition known charges; their `componentCount` counts contributions rather than ledger lines. Unknown charges remain in the line breakdown.
+
 From a clean clone with Node and pnpm installed, run this one command from the repository root:
 
 ```sh

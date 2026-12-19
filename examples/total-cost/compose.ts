@@ -127,6 +127,7 @@ const cardWiring = [
   // TODO: OpenAI card.
 ];
 function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
+  let pricingFacts = facts;
   if (name === 'claude-code') {
     const prompt = [
       'model-usage:input-tokens',
@@ -142,7 +143,7 @@ function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
       (total, value) => total.add(value ?? core.Decimal.parse('0')),
       core.Decimal.parse('0'),
     );
-    facts = {
+    pricingFacts = {
       ...facts,
       dimensions: {
         ...facts.dimensions,
@@ -154,7 +155,7 @@ function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
     };
   }
   if (name === 'github-actions')
-    facts = {
+    pricingFacts = {
       ...facts,
       measurements: pricing.derive(
         facts.measurements,
@@ -170,7 +171,7 @@ function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
         item.effectiveFrom <= facts.occurredAt &&
         (!item.effectiveTo || facts.occurredAt < item.effectiveTo),
     );
-  return card ? { ...facts, cost: pricing.price(facts, card) } : facts;
+  return card ? { ...facts, cost: pricing.price(pricingFacts, card) } : facts;
 }
 /** Each source gets only its own authority, with pricing applied before every write. */
 function sink(name: string, sourceName: string) {
@@ -220,6 +221,7 @@ const sourceWiring = [
         runId: number;
         attempt: number;
         pullRequests?: number[];
+        repositoryVisibility?: 'public' | 'private' | 'unknown';
       }[] = [];
       let malformed = 0;
       for (const item of observations as unknown[]) {
@@ -232,6 +234,10 @@ const sourceWiring = [
           !('job' in entry) ||
           !Number.isSafeInteger(entry.runId) ||
           !Number.isSafeInteger(entry.attempt) ||
+          (entry.repositoryVisibility !== undefined &&
+            entry.repositoryVisibility !== 'public' &&
+            entry.repositoryVisibility !== 'private' &&
+            entry.repositoryVisibility !== 'unknown') ||
           (entry.pullRequests !== undefined &&
             (!Array.isArray(entry.pullRequests) ||
               !entry.pullRequests.every(
@@ -247,19 +253,27 @@ const sourceWiring = [
             runId: number;
             attempt: number;
             pullRequests?: number[];
+            repositoryVisibility?: 'public' | 'private' | 'unknown';
           },
         );
       }
       const summary = await jobs.readObservations(
-        valid.map(({ job, runId, attempt, pullRequests }) => ({
-          job,
-          context: {
-            ...config.repository,
-            runId,
-            attempt,
-            ...(pullRequests === undefined ? {} : { pullRequests }),
-          },
-        })),
+        valid.map(
+          ({ job, runId, attempt, pullRequests, repositoryVisibility }) => ({
+            job,
+            context: {
+              owner: config.repository.owner,
+              repository: config.repository.repository,
+              repositoryId: config.repository.repositoryId,
+              runId,
+              attempt,
+              ...(pullRequests === undefined ? {} : { pullRequests }),
+              ...(repositoryVisibility === undefined
+                ? {}
+                : { repositoryVisibility }),
+            },
+          }),
+        ),
         sink('github-actions', 'github-actions:workflow-jobs'),
       );
       return {
@@ -321,7 +335,6 @@ function toolBreakdown(id: string) {
     )
       continue;
     if (line.facts.cost.kind === 'unknown') {
-      add('', core.Decimal.parse('0'), 1);
       continue;
     }
     let remainder =
@@ -360,21 +373,12 @@ function toolBreakdown(id: string) {
   return [...buckets]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([name, bucket]) => ({
-      value: name ? { kind: 'present', value: name } : { kind: 'absent' },
-      lines: bucket.lines,
-      unknownCost: bucket.unknownCost,
-      money:
-        bucket.unknownCost &&
-        bucket.amount.compare(core.Decimal.parse('0')) === 0
-          ? []
-          : [
-              {
-                currency: 'USD',
-                basis: 'list',
-                exact: bucket.amount.toString(),
-                formatted: pricing.formatAmount(bucket.amount, 'USD'),
-              },
-            ],
+      name: name || 'non-tool',
+      componentCount: bucket.lines,
+      currency: 'USD',
+      basis: 'list',
+      exact: bucket.amount.toString(),
+      formatted: pricing.formatAmount(bucket.amount, 'USD'),
     }));
 }
 const result = {
@@ -385,18 +389,15 @@ const result = {
       total: totals(object?.rolledUp),
       planning: totals(objects.get(phaseId(task.id, 'planning'))?.rolledUp),
       execution: totals(objects.get(phaseId(task.id, 'execution'))?.rolledUp),
+      toolComponents: toolBreakdown(task.id),
       breakdown: breakdownKeys.map((key) => ({
         key,
-        buckets:
-          key === 'tool'
-            ? toolBreakdown(task.id)
-            : (
-                object?.breakdown?.find((part) => part.key === key)?.rolledUp ??
-                []
-              ).map((bucket) => ({
-                value: bucket.value,
-                ...totals(bucket.totals),
-              })),
+        buckets: (
+          object?.breakdown?.find((part) => part.key === key)?.rolledUp ?? []
+        ).map((bucket) => ({
+          value: bucket.value,
+          ...totals(bucket.totals),
+        })),
       })),
     };
   }),
