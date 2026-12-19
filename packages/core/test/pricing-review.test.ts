@@ -7,6 +7,8 @@ import {
   rateCardId,
   AccountingError,
   MeterRegistry,
+  sourceId,
+  type ActivityFacts,
 } from '../src/index.js';
 import {
   formatAmount,
@@ -40,6 +42,29 @@ const activity = {
   dimensions: {},
   measurements: [{ meter, value: Decimal.parse('1') }],
 };
+
+it('prices complete activity facts identically to their pricing projection', () => {
+  const facts: ActivityFacts = {
+    ...activity,
+    evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+    cost: { kind: 'unknown', reason: 'pending' },
+    funding: { kind: 'unknown', reason: 'pending' },
+    evidenceRank: 0,
+  };
+  expect(price(facts, card)).toEqual(price(activity, card));
+});
+
+it('formats a historical BGN price with its ISO minor units', () => {
+  const oldTime = instant('2025-12-01T00:00:00Z');
+  const oldCard = { ...card, effectiveFrom: oldTime, currency: 'BGN' };
+  const result = price({ ...activity, occurredAt: oldTime }, oldCard);
+  expect(result.kind).toBe('priced');
+  if (result.kind !== 'priced' || !result.amounts[0])
+    throw new Error('expected price');
+  expect(
+    formatAmount(result.amounts[0].amount, result.amounts[0].currency),
+  ).toBe('1.00');
+});
 
 it('rejects invalid and ambiguous rates even in direct price calls', () => {
   const entry = card.entries[0];

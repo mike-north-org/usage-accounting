@@ -341,8 +341,19 @@ export function price(
   card: RateCard,
 ): Cost {
   card = parseCard(snapshot(card));
-  activity = snapshot(activity);
-  shape(activity, ['measurements', 'dimensions', 'occurredAt']);
+  if (!activity || typeof activity !== 'object' || Array.isArray(activity))
+    throw new AccountingError('InvalidActivity', { rule: 'activity' });
+  const fields = ['measurements', 'dimensions', 'occurredAt'] as const;
+  const captured = fields.map((key) => {
+    const descriptor = Object.getOwnPropertyDescriptor(activity, key);
+    if (!descriptor || !descriptor.enumerable || !('value' in descriptor))
+      throw new AccountingError('InvalidActivity', { rule: 'activity' });
+    return [key, snapshot(descriptor.value as unknown)] as const;
+  });
+  activity = Object.freeze(Object.fromEntries(captured)) as Pick<
+    ActivityFacts,
+    'measurements' | 'dimensions' | 'occurredAt'
+  >;
   checkDimensions(activity.dimensions);
   checkMeasurements(activity.measurements);
   activity = Object.freeze({
