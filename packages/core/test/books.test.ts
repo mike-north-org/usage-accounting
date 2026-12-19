@@ -6,6 +6,7 @@ import {
   costObjectId,
   ledgerId,
   meterId,
+  rateCardId,
   sourceId,
 } from '../src/ids.js';
 import { instant } from '../src/instant.js';
@@ -15,6 +16,75 @@ import { MemoryIdentityIndex } from '../src/testing/identity-index.js';
 import { MemoryLedger } from '../src/testing/ledger.js';
 import { Decimal } from '../src/decimal.js';
 import { correctionRevision } from '../src/records.js';
+import { price } from '../src/pricing/index.js';
+
+it('replays a priced correction when dimension key order changes', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const meter = meterId('example:input');
+  const meters = new MeterRegistry();
+  meters.register({ id: meter, unit: 'tokens', maxScale: 0 });
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory: new FixtureDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters,
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const id = activityId('source-a:replay');
+  const card = {
+    id: rateCardId('example:rates'),
+    version: '1',
+    effectiveFrom: instant('2024-01-01T00:00:00Z'),
+    currency: 'USD',
+    basis: 'list' as const,
+    required: [meter],
+    entries: [
+      {
+        meter,
+        match: { model: 'known' },
+        unitPrice: Decimal.parse('1'),
+        per: Decimal.parse('1'),
+      },
+    ],
+  };
+  const measurements = [{ meter, value: Decimal.parse('1') }];
+  const occurredAt = instant('2024-01-01T00:00:00Z');
+  const dimensions = { model: 'unlisted', vendor: 'example' };
+  const facts = {
+    occurredAt,
+    evidence: [{ source: sourceId('source-a:log'), ref: 'example' }],
+    measurements,
+    dimensions,
+    cost: price({ occurredAt, measurements, dimensions }, card),
+    funding: { kind: 'unknown' as const, reason: 'unknown' },
+    evidenceRank: 1,
+  };
+  await source.record({ id, hints: [], facts });
+  await source.correct({
+    lineId: id,
+    revision: 1,
+    correctionKey: 'same',
+    facts,
+  });
+  const reversed = { vendor: 'example', model: 'unlisted' };
+  await expect(
+    source.correct({
+      lineId: id,
+      revision: 1,
+      correctionKey: 'same',
+      facts: {
+        ...facts,
+        dimensions: reversed,
+        cost: price({ occurredAt, measurements, dimensions: reversed }, card),
+      },
+    }),
+  ).resolves.toBeDefined();
+});
 
 // core.md 13.1: malformed cut data fails with the cut error before reading a port.
 it('rejects a throwing cut getter with InvalidCut', async () => {

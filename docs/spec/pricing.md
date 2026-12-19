@@ -18,6 +18,7 @@ interface RateCard {
   basis: 'list' | 'estimate'; // what pricing with this card produces
   entries: readonly RateEntry[];
   required: readonly MeterId[]; // billed meters that must be measured; see section 3
+  unpricedMeters?: readonly MeterId[]; // observed meters without a known price
   dimensionValues?: Readonly<Record<string, readonly string[]>>; // allowed values when present
   excludedMatches?: readonly Readonly<Record<string, string>>[]; // combinations without a known rate
   subsets?: readonly {
@@ -40,7 +41,7 @@ interface RateEntry {
 - **Identity.** A card's `(id, version)` names immutable pricing rules: any change to any field (entries, `required`, dates, currency, basis) needs a new version. `validateRateCards(cards)` rejects two cards with the same id and version that differ in any field with `RateCardConflict`. A priced amount's `rateCard` reference therefore always identifies the rules that produced it.
 - **Validation** (`validateRateCard`): ids and decimals valid, `per` a positive power of ten (so every price is an exact decimal), `unitPrice ≥ 0`, `effectiveTo > effectiveFrom` when present, no two entries for the same meter with identical `match`, and every `required` meter billed by some entry. Two entries for one meter where neither `match` is a subset of the other and both could match one activity (overlapping keys with compatible values) are rejected as `AmbiguousRate`, because specificity cannot order them.
 - **Selection.** For a measurement of meter M with dimensions D, the applicable entries are those for M whose `match` ⊆ D. The most specific (most keys) wins. No applicable entry → the measurement is unpriced.
-- **Constraints.** A present constrained dimension outside its declared values, a matching excluded combination, or a present subset whose parent is missing or smaller, makes cost unknown and identifies the offending dimension or meters. A present subset with `requires` also requires that meter. For subsets sharing a parent and a disjoint group, their sum must not exceed the parent; when all group members are present, their sum must equal the parent. An absent constrained dimension is allowed. These constraints are part of card identity.
+- **Constraints.** An observed unpriced meter, a present constrained dimension outside its declared values, a matching excluded combination, or a present subset whose parent is missing or smaller, makes cost unknown and identifies the offending dimension or meters. A present subset with `requires` also requires that meter, unless the child equals its parent. For subsets sharing a parent and a disjoint group, their sum must not exceed the parent; when all group members are present, their sum must equal the parent. An absent constrained dimension is allowed. These constraints are part of card identity.
 - **Effective dating.** A card applies to an activity when `effectiveFrom ≤ occurredAt < effectiveTo`. `selectCard(cards, occurredAt)` picks the applicable card with the latest `effectiveFrom`; two applicable cards with the same `effectiveFrom` are an `AmbiguousRate` error.
 
 ## 3. Pricing an activity
