@@ -4,6 +4,7 @@ import { Decimal } from '../src/decimal.js';
 import { activityId, ledgerId, meterId, poolId, sourceId } from '../src/ids.js';
 import { instant } from '../src/instant.js';
 import {
+  correctionRevision,
   decodeRecord,
   encodeRecord,
   type LedgerRecord,
@@ -14,7 +15,7 @@ it('round trips nested exact values through JSON', () => {
   const record: LedgerRecord = {
     kind: 'revision',
     lineId: activityId('source-a:one'),
-    revision: 1,
+    revision: correctionRevision(1),
     correctionKey: 'fix-1',
     facts: {
       occurredAt: instant('2024-01-01T00:00:00Z'),

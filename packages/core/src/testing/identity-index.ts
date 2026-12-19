@@ -64,10 +64,14 @@ export class MemoryIdentityIndex implements IdentityIndexPort {
       } catch {
         throw new AccountingError('InvalidRecord');
       }
+      // A new line's visible original aliases must be exactly its claimed keys.
+      const intendedKeys = new Set([intent.lineId, ...intent.aliases]);
+      const claimedKeys = new Set(keys);
       if (
         intent.lineId !== proposal.lineId ||
         intent.homeLedger !== proposal.home ||
-        !keys.includes(proposal.lineId)
+        intendedKeys.size !== claimedKeys.size ||
+        [...intendedKeys].some((key) => !claimedKeys.has(key))
       )
         throw new AccountingError('InvalidRecord');
     }

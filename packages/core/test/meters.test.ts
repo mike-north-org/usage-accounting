@@ -3,12 +3,36 @@ import { describe, expect, it } from 'vitest';
 import { Decimal } from '../src/decimal.js';
 import { meterId } from '../src/ids.js';
 import { MeterRegistry } from '../src/meters.js';
-import { decodeRecord, encodeRecord } from '../src/records.js';
+import {
+  correctionRevision,
+  decodeRecord,
+  encodeRecord,
+} from '../src/records.js';
 import { activityId, sourceId } from '../src/ids.js';
 import { instant } from '../src/instant.js';
 
 describe('meters', () => {
   const id = meterId('source-a:requests');
+  // core.md 4: declared precision applies even when a meter uses prototype getters.
+  it('retains definitions supplied by prototype getters', () => {
+    const meters = new MeterRegistry();
+    class Definition {
+      get id() {
+        return id;
+      }
+      get unit() {
+        return 'requests';
+      }
+      get maxScale() {
+        return 0;
+      }
+    }
+    meters.register(new Definition());
+    expect(meters.get(id)).toEqual({ id, unit: 'requests', maxScale: 0 });
+    expect(() => {
+      meters.validate({ meter: id, value: Decimal.parse('1.25') });
+    }).toThrow(expect.objectContaining({ code: 'ScaleExceeded' }));
+  });
   // core.md 4: identical registrations are no-ops; different definitions conflict.
   it('preserves a single definition per identifier', () => {
     const meters = new MeterRegistry();
@@ -75,7 +99,7 @@ it('preserves normalized precision through the codec', () => {
         encodeRecord({
           kind: 'revision',
           lineId: activityId('source-a:one'),
-          revision: 1,
+          revision: correctionRevision(1),
           correctionKey: 'fix-1',
           facts,
         }),

@@ -17,7 +17,7 @@ import type { LedgerPort } from './ledger.js';
 import type { CostObjectDirectory } from './directory.js';
 import { instant, type Instant } from './instant.js';
 import type { MeterRegistry } from './meters.js';
-import { encodeRecord } from './records.js';
+import { correctionRevision, encodeRecord } from './records.js';
 import { aggregate } from './reporting.js';
 import type {
   ActivityFacts,
@@ -81,6 +81,25 @@ function stable(value: unknown): string {
       .map(([key, item]) => `${JSON.stringify(key)}:${stable(item)}`)
       .join(',')}}`;
   return JSON.stringify(value);
+}
+
+// Omitted optional values have the same durable meaning as explicit undefined.
+function canonicalFacts(facts: ActivityFacts): ActivityFacts {
+  if (facts.cost.kind !== 'priced') return facts;
+  return {
+    ...facts,
+    cost: {
+      kind: 'priced',
+      amounts: facts.cost.amounts.map((amount) => {
+        if (amount.rateCard !== undefined) return amount;
+        return {
+          amount: amount.amount,
+          currency: amount.currency,
+          basis: amount.basis,
+        };
+      }),
+    },
+  };
 }
 
 // Capture a caller's command before any asynchronous port can observe later mutations.
@@ -286,10 +305,12 @@ export function createBooks(options: {
     ) {
       const proposed = {
         ...existing,
-        revision: input.revision,
         facts: input.facts,
       };
-      if (stable(encodeRecord(existing)) !== stable(encodeRecord(proposed)))
+      if (
+        existing.revision !== input.revision ||
+        stable(encodeRecord(existing)) !== stable(encodeRecord(proposed))
+      )
         throw new AccountingError('CorrectionKeyConflict', {
           correctionKey: input.correctionKey,
         });
@@ -307,7 +328,7 @@ export function createBooks(options: {
     const result = await ledger.appendIfAbsent({
       kind: 'revision',
       lineId: mapping.lineId,
-      revision: input.revision,
+      revision: correctionRevision(input.revision),
       facts: input.facts,
       correctionKey: input.correctionKey,
     });
@@ -319,10 +340,10 @@ export function createBooks(options: {
       ) {
         const proposed = {
           ...result.record,
-          revision: input.revision,
           facts: input.facts,
         };
         if (
+          result.record.revision !== input.revision ||
           stable(encodeRecord(result.record)) !== stable(encodeRecord(proposed))
         )
           throw new AccountingError('CorrectionKeyConflict', {
@@ -363,8 +384,7 @@ export function createBooks(options: {
       const mapping = await options.index.lookup(key);
       if (mapping) mappings.set(mapping.lineId, mapping);
     }
-    if (mappings.size > 1)
-      return { status: 'ambiguous', lineIds: [...mappings.keys()].sort() };
+    // Only the atomic claim can decide the complete set of mapped lines.
     let proposal = mappings.values().next().value;
     if (!proposal) {
       const version = await options.directory.version();
@@ -636,7 +656,15 @@ export function createBooks(options: {
     return {
       meters: meterFacade,
       costObjects: {
-        get: options.directory.get.bind(options.directory),
+        // Sources receive detached data, never the composer's shared snapshot.
+        async get(id: import('./ids.js').CostObjectId, version: number) {
+          const info = await options.directory.get(id, version);
+          return info === undefined
+            ? undefined
+            : (snapshot(
+                Object.fromEntries(Object.entries(info)),
+              ) as unknown as import('./directory.js').CostObjectInfo);
+        },
         version: options.directory.version.bind(options.directory),
       },
       clock: clockFacade,
@@ -667,7 +695,7 @@ export function createBooks(options: {
         input = snapshot({
           ...input,
           facts: {
-            ...input.facts,
+            ...canonicalFacts(input.facts),
             occurredAt: instant(input.facts.occurredAt),
           },
           hints: (input.hints as readonly AttributionHint[]).map((hint) => ({
@@ -689,7 +717,7 @@ export function createBooks(options: {
         input = snapshot({
           ...input,
           facts: {
-            ...input.facts,
+            ...canonicalFacts(input.facts),
             occurredAt: instant(input.facts.occurredAt),
           },
         });

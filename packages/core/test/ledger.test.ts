@@ -3,9 +3,14 @@ import { expect, it } from 'vitest';
 import { activityId, costObjectId, ledgerId } from '../src/ids.js';
 import { MemoryLedger } from '../src/testing/ledger.js';
 import type { LedgerRecord } from '../src/records.js';
+import { correctionRevision } from '../src/records.js';
 import { instant } from '../src/instant.js';
 import { sourceId } from '../src/ids.js';
 import { Decimal } from '../src/decimal.js';
+import { createBooks } from '../src/books.js';
+import { MemoryIdentityIndex } from '../src/testing/identity-index.js';
+import { MemoryCostObjectDirectory } from '../src/testing/directory.js';
+import { MeterRegistry } from '../src/meters.js';
 
 const lineId = activityId('source-a:one');
 const record: LedgerRecord = {
@@ -36,6 +41,68 @@ const record: LedgerRecord = {
 };
 
 // core.md 10.1: concurrent appends of one key yield exactly one position.
+// core.md 6.1 and 10.1: revision zero must be an initial record, never a correction.
+it('rejects a correction shaped as revision zero without reserving the key', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const invalid = {
+    kind: 'revision',
+    lineId,
+    revision: 0,
+    correctionKey: 'fix',
+    facts: record.facts,
+  } as unknown as LedgerRecord;
+  await expect(ledger.appendIfAbsent(invalid)).rejects.toMatchObject({
+    code: 'InvalidRecord',
+  });
+  expect(await ledger.head()).toBe(-1);
+  expect(await ledger.appendIfAbsent(record)).toMatchObject({
+    appended: true,
+    position: 0,
+    record,
+  });
+});
+
+// core.md 5.3 and 10.1: rejected malformed storage cannot poison a later record.
+it('records normally through books after a malformed initial slot is rejected', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const invalidTyped: LedgerRecord = {
+    kind: 'revision',
+    lineId,
+    revision: 0,
+    // @ts-expect-error A correction cannot use revision zero.
+    correctionKey: 'fix',
+    facts: record.facts,
+  };
+  const invalid = {
+    kind: 'revision',
+    lineId,
+    revision: 0,
+    correctionKey: 'fix',
+    facts: record.facts,
+  } as unknown as LedgerRecord;
+  expect(invalidTyped).toEqual(invalid);
+  await expect(ledger.appendIfAbsent(invalid)).rejects.toMatchObject({
+    code: 'InvalidRecord',
+  });
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  expect(
+    await source.record({ id: lineId, hints: [], facts: record.facts }),
+  ).toMatchObject({ status: 'created', line: { id: lineId, revision: 0 } });
+  expect(await books.pendingLines()).toEqual([]);
+  expect(await ledger.head()).toBe(0);
+});
+
 it('atomically deduplicates concurrent appends and preserves order', async () => {
   const ledger = new MemoryLedger(ledgerId('ledger-a'));
   const results = await Promise.all(
@@ -69,7 +136,7 @@ it('keeps compound keys distinct and returns the stored competing payload', asyn
   const correction = {
     kind: 'revision' as const,
     lineId,
-    revision: 1,
+    revision: correctionRevision(1),
     correctionKey: 'same',
     facts: record.facts,
   };

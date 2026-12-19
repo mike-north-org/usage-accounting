@@ -64,6 +64,18 @@ export type Posting =
   | { readonly kind: 'cost-object'; readonly id: CostObjectId }
   | { readonly kind: 'suspense' };
 /** A revision or a destination change; later slices can add record kinds. */
+/** A positive safe integer revision validated at a record boundary. */
+export type CorrectionRevision = number & {
+  readonly __correctionRevision: unique symbol;
+};
+
+/** Validate a correction revision before constructing a ledger record. */
+export function correctionRevision(value: number): CorrectionRevision {
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw new AccountingError('InvalidRecord');
+  return value as CorrectionRevision;
+}
+
 export type LedgerRecord =
   | {
       readonly kind: 'revision';
@@ -82,7 +94,7 @@ export type LedgerRecord =
   | {
       readonly kind: 'revision';
       readonly lineId: ActivityId;
-      readonly revision: number;
+      readonly revision: CorrectionRevision;
       readonly facts: ActivityFacts;
       readonly correctionKey: string;
       readonly directoryVersion?: never;

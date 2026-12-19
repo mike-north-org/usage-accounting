@@ -14,6 +14,120 @@ import { FixtureDirectory } from './fixture-directory.js';
 import { MemoryIdentityIndex } from '../src/testing/identity-index.js';
 import { MemoryLedger } from '../src/testing/ledger.js';
 import { Decimal } from '../src/decimal.js';
+import { correctionRevision } from '../src/records.js';
+
+// core.md 10.3: routing remains fixed after the caller mutates its routes.
+it('routes writes using the original default and explicit entries', async () => {
+  const a = new MemoryLedger(ledgerId('ledger-a'));
+  const b = new MemoryLedger(ledgerId('ledger-b'));
+  const routes = {
+    entries: [['source-a', b.id]] as Array<[string, typeof a.id]>,
+    default: a.id,
+  };
+  const books = createBooks({
+    ledgers: [a, b],
+    index: new MemoryIdentityIndex(),
+    directory: new FixtureDirectory(),
+    routes,
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  routes.default = b.id;
+  routes.entries[0] = ['source-a', a.id];
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a', 'source-b'],
+  });
+  const facts = {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+    measurements: [],
+    dimensions: {},
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse('1'),
+          currency: 'ABC',
+          basis: 'reported' as const,
+        },
+      ],
+    },
+    funding: { kind: 'unknown' as const, reason: 'unknown' },
+    evidenceRank: 0,
+  };
+  const explicit = activityId('source-a:one');
+  const fallback = activityId('source-b:one');
+  await source.record({ id: explicit, hints: [], facts });
+  await source.record({ id: fallback, hints: [], facts });
+  expect(await a.readLine(fallback)).toHaveLength(1);
+  expect(await b.readLine(explicit)).toHaveLength(1);
+  expect(await a.readLine(explicit)).toHaveLength(0);
+  expect(await b.readLine(fallback)).toHaveLength(0);
+});
+
+// core.md 13.3: report age uses the supplied asOf before any asynchronous validation.
+it('keeps the report age reference while validation is paused', async () => {
+  const directory = new FixtureDirectory();
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory,
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const at = instant('2024-01-01T00:00:00Z');
+  await source.record({
+    id: activityId('source-a:one'),
+    hints: [],
+    facts: {
+      occurredAt: at,
+      evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+      measurements: [],
+      dimensions: {},
+      cost: {
+        kind: 'priced',
+        amounts: [
+          { amount: Decimal.parse('1'), currency: 'ABC', basis: 'reported' },
+        ],
+      },
+      funding: { kind: 'unknown', reason: 'unknown' },
+      evidenceRank: 0,
+    },
+  });
+  const cut = await books.cut();
+  let release = () => {};
+  let reached = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const paused = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  const version = directory.version.bind(directory);
+  vi.spyOn(directory, 'version').mockImplementationOnce(async () => {
+    reached();
+    await gate;
+    return version();
+  });
+  const options = { asOf: at };
+  const pending = books.report(cut, options);
+  await paused;
+  options.asOf = instant('2024-01-09T00:00:00Z');
+  release();
+  expect((await pending).suspense.ages).toEqual({
+    underHour: 1,
+    underDay: 0,
+    underWeek: 0,
+    older: 0,
+  });
+});
 
 // core.md 5.3: concurrent recordings append once and replays return the stored line.
 it('records a single line under concurrent calls', async () => {
@@ -633,13 +747,21 @@ it.each(['other-key', 'same-key'])(
       .record({ id, hints: [], facts });
     const append = ledger.appendIfAbsent.bind(ledger);
     vi.spyOn(ledger, 'appendIfAbsent').mockImplementation(async (record) => {
-      if (record.kind === 'revision' && record.revision === 1) {
+      if (
+        record.kind === 'revision' &&
+        record.correctionKey !== undefined &&
+        record.revision === 1
+      ) {
         await append({
           ...record,
           correctionKey: mode === 'same-key' ? 'loser' : 'winner',
           facts: { ...record.facts, dimensions: { changed: 'yes' } },
         });
-        await append({ ...record, revision: 2, correctionKey: 'next' });
+        await append({
+          ...record,
+          revision: correctionRevision(2),
+          correctionKey: 'next',
+        });
         vi.spyOn(ledger, 'readLine').mockRejectedValueOnce(
           new Error('unavailable'),
         );

@@ -25,6 +25,8 @@ export class MeterRegistry {
     const input: unknown = meter;
     if (!input || typeof input !== 'object' || Array.isArray(input))
       throw new AccountingError('MeterConflict', { meter });
+    // Capture the declared definition once so validation and storage agree.
+    meter = { id: meter.id, unit: meter.unit, maxScale: meter.maxScale };
     meterId(meter.id);
     if (
       typeof meter.unit !== 'string' ||
@@ -40,7 +42,7 @@ export class MeterRegistry {
     ) {
       throw new AccountingError('MeterConflict', { meter });
     }
-    if (!existing) this.definitions.set(meter.id, Object.freeze({ ...meter }));
+    if (!existing) this.definitions.set(meter.id, Object.freeze(meter));
   }
 
   /** Return the registered definition, if known. */

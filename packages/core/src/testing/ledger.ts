@@ -3,7 +3,8 @@
 import { Decimal } from '../decimal.js';
 import type { ActivityId, LedgerId } from '../ids.js';
 import type { LedgerPort } from '../ledger.js';
-import type { LedgerRecord } from '../records.js';
+import { decodeRecord, encodeRecord, type LedgerRecord } from '../records.js';
+import { AccountingError } from '../errors.js';
 
 function copy<T>(value: T): T {
   if (value instanceof Decimal) return Decimal.parse(value.toString()) as T;
@@ -25,6 +26,12 @@ export class MemoryLedger implements LedgerPort {
     record: LedgerRecord,
   ): Promise<{ appended: boolean; position: number; record: LedgerRecord }> {
     record = copy(record);
+    // Reject invalid variants before a logical key can be reserved.
+    try {
+      record = decodeRecord(encodeRecord(record));
+    } catch {
+      throw new AccountingError('InvalidRecord');
+    }
     const key =
       record.kind === 'revision'
         ? JSON.stringify([record.kind, record.lineId, record.revision])

@@ -116,23 +116,41 @@ it('rejects inconsistent initial intents without publishing keys', async () => {
 });
 
 // core.md 10.2: concurrent claims over the same key set select one mapping atomically.
+// core.md 5.3 and 10.2: initial aliases and claimed keys describe the same set.
+it('rejects initial alias and key set mismatches without publishing', async () => {
+  const a = activityId('source-a:one');
+  const b = activityId('source-a:alias');
+  const home = ledgerId('ledger-a');
+  for (const [keys, aliases] of [
+    [[a], [b]],
+    [[a, b], []],
+  ] as const) {
+    const index = new MemoryIdentityIndex();
+    const intent = { ...intentFor(a), aliases };
+    await expect(
+      index.claim(keys, { lineId: a, home, intent }, ['source-a']),
+    ).rejects.toMatchObject({ code: 'InvalidRecord' });
+    expect(await index.lookup(a)).toBeUndefined();
+    expect(await index.lookup(b)).toBeUndefined();
+  }
+});
+
 it('serializes concurrent claims and adds aliases to the winning line', async () => {
   const index = new MemoryIdentityIndex();
   const a = activityId('source-a:one');
   const b = activityId('source-a:alias');
   const home = ledgerId('ledger-a');
+  const intent = { ...intentFor(a), aliases: [b] };
   const results = await Promise.all(
     Array.from({ length: 20 }, () =>
-      index.claim([a, b], { lineId: a, home, intent: intentFor(a) }, [
-        'source-a',
-      ]),
+      index.claim([a, b], { lineId: a, home, intent }, ['source-a']),
     ),
   );
   expect(results.filter((result) => result.kind === 'claimed')).toHaveLength(1);
   expect(await index.lookup(b)).toEqual({
     lineId: a,
     home,
-    intent: intentFor(a),
+    intent,
   });
 });
 

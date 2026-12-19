@@ -101,20 +101,23 @@ export function validateFacts(
     for (const price of facts.cost.amounts) {
       if (!shape(price, ['amount', 'currency', 'basis', 'rateCard']))
         invalid('priced amount');
+      if (
+        typeof price.currency !== 'string' ||
+        !['reported', 'estimate', 'list', 'included'].includes(price.basis)
+      )
+        invalid('priced amount');
       if (price.currency.includes(':')) activityId(price.currency);
       const key = JSON.stringify([price.currency, price.basis]);
       if (
         !(price.amount instanceof Decimal) ||
         price.amount.coefficient < 0n ||
         (price.basis === 'included' && price.amount.coefficient !== 0n) ||
-        typeof price.currency !== 'string' ||
         !(
           /^[A-Z]{3}$/.test(price.currency) ||
           /^[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*:[^\s\p{Cc}]+$/u.test(
             price.currency,
           )
         ) ||
-        !['reported', 'estimate', 'list', 'included'].includes(price.basis) ||
         prices.has(key)
       )
         invalid('priced amount');
@@ -138,11 +141,11 @@ export function validateFacts(
     for (const draw of facts.funding.draws) {
       if (!shape(draw, ['pool', 'unit', 'amount'])) invalid('draw');
       poolId(draw.pool);
+      if (typeof draw.unit !== 'string') invalid('draw');
       const key = JSON.stringify([draw.pool, draw.unit]);
       if (
         !(draw.amount instanceof Decimal) ||
         draw.amount.coefficient <= 0n ||
-        typeof draw.unit !== 'string' ||
         draws.has(key)
       )
         invalid('draw');
