@@ -15,6 +15,12 @@ export default defineConfig({
           include: ['packages/vendor-github/test/**/*.test.ts'],
         },
       },
+      {
+        test: {
+          name: 'agent-events',
+          include: ['packages/agent-events/test/**/*.test.ts'],
+        },
+      },
       { test: { name: 'core', include: ['packages/core/test/**/*.test.ts'] } },
       {
         test: {
