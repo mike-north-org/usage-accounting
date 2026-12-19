@@ -172,7 +172,8 @@ The v0.1 reader records one activity per session, using its highest valid
 `total_token_usage` tuple. It does not infer individual responses or turns;
 there is no per-turn granularity. A later higher tuple corrects the session.
 Malformed observations are skipped and cannot lower the recorded total.
-Tuple comparison orders token counters, then selects the earliest timestamp and
+Tuple comparison orders `total_tokens` first, then the other cumulative token
+counters, then selects the earliest timestamp and
 uses stable metadata as a deterministic tie-break. Conflicting posting inputs
 are counted and named for the composer as specified in section 1.
 The vendor dimension is the session's `model_provider` string; a missing or
@@ -194,7 +195,8 @@ When present, cumulative `cache_write_input_tokens` is emitted as the
 When that optional counter is unavailable, it is omitted.
 
 The provisional canonical namespace is `codex`; the local part is
-`<session-id>`. The session ID is a bounded ASCII identifier
+`<session-id>`. The header's native `session_id` takes precedence; legacy
+headers without it use the thread `id`. The resolved session ID is a bounded ASCII identifier
 matching `[A-Za-z0-9][A-Za-z0-9._:-]*`, with colons percent-encoded as `%3A`.
 Neither event ordinal nor turn ID forms part of identity. The evidence source
 is `codex:session-log`. Its versioned reference records the activity ID, the

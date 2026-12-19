@@ -4,6 +4,7 @@ import { registerMeters } from '../src/index.js';
 import { readLines as readNativeLines } from './whole-file.js';
 import {
   AccountingError,
+  Decimal,
   MeterRegistry,
   meterId,
 } from '@usage-accounting/core';
@@ -22,7 +23,12 @@ function supportedEvidence(_ordinal: number) {
   if (_ordinal < 0) throw new Error('invalid synthetic ordinal');
   return {
     evidenceRank: 0,
-    measurements: [],
+    measurements: [
+      'model-usage:input-tokens',
+      'model-usage:cache-read-input-tokens',
+      'model-usage:output-tokens',
+      'model-usage:reasoning-output-tokens',
+    ].map((meter) => ({ meter: meterId(meter), value: Decimal.parse('0') })),
     dimensions: {},
     occurredAt: '2024-01-01T00:01:00.000Z',
     evidence: [

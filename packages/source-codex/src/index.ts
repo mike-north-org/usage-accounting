@@ -245,6 +245,9 @@ function compareRank(
     fingerprint: string;
   },
 ): number {
+  const leftTotal = left.quantities[5] ?? -1n;
+  const rightTotal = right.quantities[5] ?? -1n;
+  if (leftTotal !== rightTotal) return leftTotal > rightTotal ? 1 : -1;
   for (
     let i = 0;
     i < Math.max(left.quantities.length, right.quantities.length);
@@ -263,13 +266,23 @@ function compareRank(
   return 0;
 }
 
+/** Prefer the root session identifier, falling back only when it is absent. */
+function sessionIdentifier(
+  payload: Record<string, unknown> | undefined,
+): string | undefined {
+  const value =
+    payload?.session_id === undefined ? payload?.id : payload.session_id;
+  return identifier(value) ? value : undefined;
+}
+
 /** Validate only the session metadata that can enter accounting facts or hints. */
 function usableHeader(row: Record<string, unknown>): boolean {
   const payload = obj(row.payload);
   const git = obj(payload?.git);
   return (
     row.ordinal === 0 &&
-    identifier(payload?.id) &&
+    payload !== undefined &&
+    sessionIdentifier(payload) !== undefined &&
     identifier(payload.model_provider) &&
     (payload.cwd === undefined || projectPath(payload.cwd)) &&
     (git?.branch === undefined || branchName(git.branch)) &&
@@ -291,8 +304,8 @@ function compareNativeRows(
     }
     if (row.type === 'turn_context') {
       if (
-        !identifier(payload?.turn_id) ||
-        !identifier(payload.model) ||
+        (payload?.turn_id !== undefined && !identifier(payload.turn_id)) ||
+        !identifier(payload?.model) ||
         typeof row.timestamp !== 'string'
       )
         return false;
@@ -496,6 +509,36 @@ function readEvidence(
       )
     )
       return undefined;
+    const tuple = item.tuple as number[];
+    if (
+      tuple.slice(0, 5).some((n) => n < 0) ||
+      (tuple[1] ?? 0) > (tuple[0] ?? 0)
+    )
+      return undefined;
+    const expected = [
+      [names.input, (tuple[0] ?? 0) - (tuple[1] ?? 0)],
+      [names.cacheRead, tuple[1]],
+      [names.output, tuple[2]],
+      [names.reasoning, tuple[3]],
+    ] as const;
+    if (
+      expected.some(
+        ([meter, value]) =>
+          facts.measurements
+            .find((m) => m.meter === meter)
+            ?.value.toString() !== String(value),
+      )
+    )
+      return undefined;
+    const cacheWrite = facts.measurements.find(
+      (m) => m.meter === names.cacheWrite,
+    );
+    if (
+      cacheWrite
+        ? cacheWrite.value.toString() !== String(tuple[4])
+        : tuple[4] !== 0
+    )
+      return undefined;
     return {
       fingerprint: item.fingerprint,
       tuple: item.tuple as number[],
@@ -558,7 +601,7 @@ export function parseLines(lines: Iterable<string>): {
       item.row.type === 'session_meta' &&
       usableHeader(item.row)
     ) {
-      const id = obj(item.row.payload)?.id;
+      const id = sessionIdentifier(obj(item.row.payload));
       if (typeof id === 'string') sessions.add(id);
     }
   }
@@ -573,8 +616,8 @@ export function parseLines(lines: Iterable<string>): {
     if (item.kind !== 'row' || item.row.type !== 'turn_context') continue;
     const payload = obj(item.row.payload);
     if (
-      !identifier(payload?.turn_id) ||
-      !identifier(payload.model) ||
+      (payload?.turn_id !== undefined && !identifier(payload.turn_id)) ||
+      !identifier(payload?.model) ||
       typeof item.row.timestamp !== 'string'
     )
       continue;
@@ -710,7 +753,7 @@ export function parseLines(lines: Iterable<string>): {
         continue;
       }
       session = {
-        id: payload.id,
+        id: payload.session_id === undefined ? payload.id : payload.session_id,
         model_provider: payload.model_provider,
         cwd: payload.cwd,
         git: obj(payload.git)
@@ -735,8 +778,8 @@ export function parseLines(lines: Iterable<string>): {
       }
       if (
         !payload ||
-        typeof payload.turn_id !== 'string' ||
-        !payload.turn_id.trim() ||
+        (payload.turn_id !== undefined &&
+          (typeof payload.turn_id !== 'string' || !payload.turn_id.trim())) ||
         typeof payload.model !== 'string' ||
         !payload.model.trim() ||
         !validTime
@@ -744,7 +787,10 @@ export function parseLines(lines: Iterable<string>): {
         skip('malformed-context');
         continue;
       }
-      if (!identifier(payload.turn_id) || !identifier(payload.model)) {
+      if (
+        (payload.turn_id !== undefined && !identifier(payload.turn_id)) ||
+        !identifier(payload.model)
+      ) {
         skip('unsafe-identifier');
         continue;
       }

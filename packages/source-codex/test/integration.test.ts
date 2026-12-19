@@ -94,6 +94,146 @@ const header = [
   }),
 ];
 
+it('rejects conflicting explicit session ids even with the same thread id', async () => {
+  const f = booksFixture();
+  const h = (session: string) =>
+    JSON.stringify({
+      type: 'session_meta',
+      ordinal: 0,
+      payload: {
+        id: 'thread-a',
+        session_id: session,
+        model_provider: 'vendor-a',
+      },
+    });
+  const result = await readLines(
+    [h('session-a'), h('session-b'), header[1] as string, event(2, 1)],
+    f.source,
+  );
+  expect(result.skipped['conflicting-sessions']).toBe(1);
+  expect(
+    (
+      await f.books.report(await f.books.cut(), {
+        asOf: instant('2024-01-01T01:00:00Z'),
+      })
+    ).suspense.lines,
+  ).toBe(0);
+});
+
+it('omits the model when a no-turn-id context names another model', async () => {
+  const f = booksFixture();
+  const context = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 3,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { model: 'model-b' },
+  });
+  await readLines([...header, context, event(4, 1)], f.source);
+  expect(
+    (await f.source.line(activityId('codex:session-a')))?.facts.dimensions
+      .model,
+  ).toBeUndefined();
+});
+
+it('does not overwrite a stored version-five tuple that disagrees with facts', async () => {
+  const seed = booksFixture();
+  await readLines([...header, event(2, 1)], seed.source);
+  const id = activityId('codex:session-a');
+  const line = await seed.source.line(id);
+  if (!line) throw new Error('missing seed');
+  const ref = JSON.parse(line.facts.evidence[0]?.ref ?? '{}') as Record<
+    string,
+    unknown
+  >;
+  ref.tuple = [-1, 100, 0, 0, -1, 1];
+  const f = booksFixture();
+  await f.source.record({
+    id,
+    hints: line.hints,
+    facts: {
+      ...line.facts,
+      evidence: [
+        { source: sourceId('codex:session-log'), ref: JSON.stringify(ref) },
+      ],
+    },
+  });
+  const before = await f.source.line(id);
+  const result = await readLines([...header, event(3, 1)], f.source);
+  expect(result.skipped['unsupported-evidence']).toBe(1);
+  expect(await f.source.line(id)).toEqual(before);
+});
+
+it('uses native session identity across different threads', async () => {
+  const f = booksFixture();
+  const h = (thread: string) =>
+    JSON.stringify({
+      type: 'session_meta',
+      ordinal: 0,
+      payload: {
+        id: thread,
+        session_id: 'session-root',
+        model_provider: 'vendor-a',
+      },
+    });
+  await readLines([h('thread-a'), header[1] as string, event(2, 1)], f.source);
+  await readLines([h('thread-b'), header[1] as string, event(3, 1)], f.source);
+  const report = await f.books.report(await f.books.cut(), {
+    asOf: instant('2024-01-01T01:00:00Z'),
+  });
+  expect(report.suspense.lines).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-root'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('300');
+});
+
+it('includes model evidence from context without a turn id', async () => {
+  const f = booksFixture();
+  const context = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 1,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { model: 'model-b' },
+  });
+  await readLines([header[0] as string, context, event(2, 1)], f.source);
+  expect(
+    (await f.source.line(activityId('codex:session-a')))?.facts.dimensions
+      .model,
+  ).toBe('model-b');
+});
+
+it('prefers the higher total token count when other counters cross', async () => {
+  const f = booksFixture();
+  const row = (
+    ordinal: number,
+    input: number,
+    output: number,
+    total: number,
+  ) => {
+    const value = JSON.parse(event(ordinal, 1)) as {
+      payload: { info: { total_token_usage: Record<string, number> } };
+    };
+    value.payload.info.total_token_usage = {
+      input_tokens: input,
+      cached_input_tokens: 20,
+      output_tokens: output,
+      reasoning_output_tokens: 0,
+      total_tokens: total,
+    };
+    return JSON.stringify(value);
+  };
+  await readLines(
+    [...header, row(2, 100, 1, 101), row(3, 90, 200, 290)],
+    f.source,
+  );
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a'))
+    )?.facts.measurements.map((m) => m.value.toString()),
+  ).toEqual(['70', '20', '200', '0']);
+});
+
 it('converges concurrent session scans on the highest cumulative tuple', async () => {
   const f = booksFixture();
   await readLines([...header, event(2, 1)], f.source);
