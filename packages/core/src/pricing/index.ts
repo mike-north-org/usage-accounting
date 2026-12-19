@@ -472,7 +472,13 @@ export function capturePricing(
   activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>;
   card: RateCard;
 } {
-  card = parseCard(snapshot(card));
+  try {
+    card = parseCard(snapshot(card));
+  } catch (error) {
+    if (error instanceof AccountingError && error.code === 'InvalidActivity')
+      throw new AccountingError('InvalidRateCard');
+    throw error;
+  }
   if (!activity || typeof activity !== 'object' || Array.isArray(activity))
     throw new AccountingError('InvalidActivity', { rule: 'activity' });
   const fields = ['measurements', 'dimensions', 'occurredAt'] as const;

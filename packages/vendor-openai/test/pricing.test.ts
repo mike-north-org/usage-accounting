@@ -10,6 +10,23 @@ import { meters, names } from '@usage-accounting/vocabulary-model-usage';
 import { card, includedIn, price, toolCard } from '../src/index.js';
 import { meters as vendorMeters } from '../src/index.js';
 
+it('rejects explicit invalid cards while an omitted card prices normally', () => {
+  const activity = {
+    occurredAt: instant('2026-12-19T12:00:00Z'),
+    dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
+    measurements: [
+      { meter: names.input, value: Decimal.parse('1000') },
+      { meter: names.output, value: Decimal.parse('100') },
+    ],
+  };
+  for (const invalid of [null, {}])
+    expect(() => price(activity, invalid as never)).toThrow(/InvalidRateCard/);
+  const result = price(activity);
+  expect(result.kind).toBe('priced');
+  if (result.kind === 'priced')
+    expect(result.amounts[0]?.amount.toString()).toBe('0.003');
+});
+
 it('does not return a partial total when the call card sees tokens', () => {
   const result = corePrice(
     {

@@ -236,7 +236,10 @@ export function price(
 ): Cost {
   const explicit = selected !== undefined;
   try {
-    ({ activity, card: selected } = capturePricing(activity, selected ?? card));
+    ({ activity, card: selected } = capturePricing(
+      activity,
+      selected === undefined ? card : selected,
+    ));
     if (
       !explicit &&
       !Object.hasOwn(activity.dimensions, 'model') &&
