@@ -25,7 +25,7 @@ it('counts invalid records in nested JSONL files and propagates missing roots', 
       superseded: 0,
       conflictingHints: 0,
       conflictingActivities: [],
-      skipped: { 'malformed-json': 1, 'unsupported-type': 1 },
+      skipped: { 'malformed-json': 1, 'malformed-record': 1 },
     });
     await expect(readFile(join(root, 'absent.jsonl'), sink)).rejects.toThrow();
     await expect(readRoot(join(root, 'absent'), sink)).rejects.toThrow();

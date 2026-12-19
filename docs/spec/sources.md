@@ -205,6 +205,12 @@ unknown baseline, counting subsequent usage records as skips.
 For overlapping fragments, a caller can retain a stream reader identified by a
 caller-supplied key. It buffers gaps, rejects conflicting contents for one
 ordinal, and processes the contiguous prefix as it becomes available.
+Call `finish` when no more fragments will arrive; unresolved records and
+deferred baseline skips are then counted. Whole-file readers finalize automatically.
+By default `readRoot` treats each file as a separate rollout. When the caller
+knows that all files under a root are fragments of one rollout, it can supply
+`streamKey` to group them through one stream reader without inferring identity
+from file contents or names.
 The pure `parseLines` API accepts ordered lines and explicit parser state,
 returning a new state with sanitized observations or skip reasons. Ledger
 reconciliation is performed separately by the reader.
@@ -213,6 +219,10 @@ meters is counted as `no-usage`, rather than creating a zero-usage activity.
 When present, cumulative `cache_write_input_tokens` is differenced by turn
 and emitted as the **Proposed, pending confirmation** shared meter
 `model-usage:cache-creation-input-tokens`; cache-write-only usage is not zero.
+When the cache-write baseline or latest cache snapshot is unavailable, that
+quantity is omitted and the coverage warning is counted while independently
+observed token quantities remain recordable. A valid later snapshot of the
+same turn may supersede the incomplete observation.
 
 The provisional canonical namespace is `codex`; the local part is
 `<session-id>/<turn-id>`, with each component a bounded ASCII identifier of at
@@ -226,6 +236,10 @@ are used to detect conflicts. An observation without both native
 identifiers is skipped; the ordinal is used as a completeness rank and never as
 the activity identity. The association between token counts and the latest turn
 context is an interpretation of the observed format, not a documented guarantee.
+Version 2 evidence also records the preceding trusted snapshot's ordinal. For
+the same native observation, a later trusted baseline outranks an earlier one,
+so completing missing predecessor evidence can correct a previously derived turn
+without preferring an inflated quantity.
 
 ## 4. GitHub Actions workflow jobs
 

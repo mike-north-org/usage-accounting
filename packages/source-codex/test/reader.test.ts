@@ -225,6 +225,7 @@ it('corrects an incomplete turn when cumulative usage grows', async () => {
     event(2, 10, 10),
     event(3, 15, 5),
   ];
+  await readLines(lines.slice(0, 3), { record, correct });
   await readLines(lines, { record, correct });
   expect(correct).toHaveBeenCalledOnce();
   expect(
@@ -289,7 +290,7 @@ it('keeps the original baseline when context is repeated within a turn', async (
   );
   expect(
     (
-      correct.mock.calls[0]?.[0] as CorrectInput
+      record.mock.calls[0]?.[0] as RecordInput
     ).facts.measurements[0]?.value.toString(),
   ).toBe('15');
 });
@@ -308,7 +309,7 @@ it('does not attribute a later turn when an earlier usage snapshot is malformed'
     },
     {
       type: 'event_msg',
-      ordinal: 1,
+      ordinal: 2,
       timestamp: '2024-01-01T00:00:00Z',
       payload: {
         type: 'token_count',
@@ -322,7 +323,7 @@ it('does not attribute a later turn when an earlier usage snapshot is malformed'
     },
     {
       type: 'event_msg',
-      ordinal: 2,
+      ordinal: 4,
       timestamp: '2024-01-01T00:00:00Z',
       payload: {
         type: 'token_count',
@@ -468,6 +469,10 @@ it('passes unpriced corrections to the caller for pricing', async () => {
     token(20),
   ];
   await readLines(
+    rows.slice(0, 3).map((row) => JSON.stringify(row)),
+    { record, correct },
+  );
+  await readLines(
     rows.map((row) => JSON.stringify(row)),
     { record, correct },
   );
@@ -604,7 +609,8 @@ it('rejects a session with no verifiable starting ordinal', async () => {
     { record, correct: vi.fn(), line: vi.fn() },
   );
   expect(record).not.toHaveBeenCalled();
-  expect(summary.skipped['unknown-baseline']).toBe(1);
+  expect(summary.skipped['malformed-record']).toBe(2);
+  expect(summary.skipped['missing-session']).toBe(1);
 });
 
 it('preserves native identity boundaries and excludes unrelated payload fields', async () => {
@@ -655,7 +661,7 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
   const input = record.mock.calls[0]?.[0] as RecordInput;
   expect(input.id).toBe('codex:session-a/turn-b');
   expect(JSON.parse(input.facts.evidence[0]?.ref ?? '{}')).toMatchObject({
-    version: 1,
+    version: 2,
     id: 'codex:session-a/turn-b',
   });
   expect(input.hints.map((hint) => hint.kind)).toEqual([
@@ -1362,7 +1368,7 @@ it.each([null, { turn_id: 'turn-a' }])(
       rows.map((row) => JSON.stringify(row)),
       { record },
     );
-    expect(record).toHaveBeenCalledTimes(bad === null ? 2 : 1);
+    expect(record).toHaveBeenCalledTimes(1);
     expect(result.skipped['malformed-context']).toBe(1);
     if (bad !== null) expect(result.skipped['model-changed']).toBe(1);
   },
