@@ -1,6 +1,11 @@
 /** In-memory atomic identity claims for tests. */
 /* eslint-disable @typescript-eslint/require-await -- Claims complete before yielding so key sets are atomic. */
-import { namespaceOf, type ActivityId, type LedgerId } from '../ids.js';
+import {
+  activityId,
+  namespaceOf,
+  type ActivityId,
+  type LedgerId,
+} from '../ids.js';
 import { Decimal } from '../decimal.js';
 import { AccountingError } from '../errors.js';
 import { parseIndexEntry } from '../identity-index.js';
@@ -30,6 +35,26 @@ export class MemoryIdentityIndex implements IdentityIndexPort {
     proposal: IndexEntry,
     scope: readonly string[],
   ): Promise<ClaimResult> {
+    try {
+      if (!Array.isArray(keys) || !Array.isArray(scope)) throw new Error();
+      const capturedKeys: ActivityId[] = [];
+      const capturedScope: string[] = [];
+      for (let i = 0; i < keys.length; i++)
+        capturedKeys.push(activityId(keys[i] as ActivityId));
+      for (let i = 0; i < scope.length; i++) {
+        const prefix: unknown = scope[i];
+        if (
+          typeof prefix !== 'string' ||
+          namespaceOf(activityId(`${prefix}:x`)) !== prefix
+        )
+          throw new Error();
+        capturedScope.push(prefix);
+      }
+      keys = Object.freeze(capturedKeys);
+      scope = Object.freeze(capturedScope);
+    } catch {
+      throw new AccountingError('InvalidRecord');
+    }
     proposal = parseIndexEntry(proposal);
     const existing = new Map<ActivityId, IndexEntry>();
     for (const key of keys) {

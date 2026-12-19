@@ -16,6 +16,82 @@ import { MemoryLedger } from '../src/testing/ledger.js';
 import { Decimal } from '../src/decimal.js';
 import { correctionRevision } from '../src/records.js';
 
+// core.md 13.1: malformed cut data fails with the cut error before reading a port.
+it('rejects a throwing cut getter with InvalidCut', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const head = vi.spyOn(ledger, 'head');
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory: new FixtureDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const cut = {
+    get positions(): Record<string, number> {
+      throw new Error('unavailable');
+    },
+    directoryVersion: 0,
+  };
+  await expect(books.lines(cut)).rejects.toMatchObject({ code: 'InvalidCut' });
+  expect(head).not.toHaveBeenCalled();
+});
+
+// core.md 10.3: a route table is one captured construction value.
+it('uses one getter-backed route table for explicit and default routes', async () => {
+  const a = new MemoryLedger(ledgerId('ledger-a'));
+  const b = new MemoryLedger(ledgerId('ledger-b'));
+  class LedgerList extends Array<MemoryLedger> {
+    override [Symbol.iterator]() {
+      return [a].values();
+    }
+  }
+  let reads = 0;
+  const options = {
+    ledgers: new LedgerList(a, b),
+    index: new MemoryIdentityIndex(),
+    directory: new FixtureDirectory(),
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+    get routes() {
+      return ++reads === 1
+        ? { entries: [['source-a', b.id]] as const, default: a.id }
+        : { entries: [['source-a', a.id]] as const, default: b.id };
+    },
+  };
+  const books = createBooks(options);
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a', 'source-b'],
+  });
+  const facts = {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+    measurements: [],
+    dimensions: {},
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse('1'),
+          currency: 'ABC',
+          basis: 'reported' as const,
+        },
+      ],
+    },
+    funding: { kind: 'unknown' as const, reason: 'unknown' },
+    evidenceRank: 0,
+  };
+  const explicit = activityId('source-a:one');
+  const fallback = activityId('source-b:one');
+  await source.record({ id: explicit, hints: [], facts });
+  await source.record({ id: fallback, hints: [], facts });
+  expect(reads).toBe(1);
+  expect(await b.readLine(explicit)).toHaveLength(1);
+  expect(await a.readLine(fallback)).toHaveLength(1);
+});
+
 // core.md 10.3: routing remains fixed after the caller mutates its routes.
 it('routes writes using the original default and explicit entries', async () => {
   const a = new MemoryLedger(ledgerId('ledger-a'));
@@ -127,6 +203,16 @@ it('keeps the report age reference while validation is paused', async () => {
     underWeek: 0,
     older: 0,
   });
+  let reads = 0;
+  const getterOptions = {
+    get asOf() {
+      return ++reads === 1 ? at : instant('2024-01-09T00:00:00Z');
+    },
+  };
+  expect((await books.report(cut, getterOptions)).suspense.ages.underHour).toBe(
+    1,
+  );
+  expect(reads).toBe(1);
 });
 
 // core.md 5.3: concurrent recordings append once and replays return the stored line.
@@ -1230,7 +1316,16 @@ it('requires an age reference for reports', async () => {
     clock: { now: () => instant('2024-01-01T00:00:00Z') },
   });
   // @ts-expect-error Runtime callers must receive an error when omitting asOf.
-  await expect(books.report(await books.cut())).rejects.toThrow();
+  await expect(books.report(await books.cut())).rejects.toMatchObject({
+    code: 'InvalidInstant',
+  });
+  await expect(
+    books.report(await books.cut(), {
+      get asOf(): ReturnType<typeof instant> {
+        throw new Error('unavailable');
+      },
+    }),
+  ).rejects.toMatchObject({ code: 'InvalidInstant' });
 });
 
 // core.md 5.3: a completed replay must not consult a directory that has changed or failed.

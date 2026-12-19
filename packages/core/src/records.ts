@@ -6,6 +6,7 @@ import { activityId, costObjectId, ledgerId, sourceId } from './ids.js';
 import { instant } from './instant.js';
 import { MeterRegistry } from './meters.js';
 import { validateFacts } from './facts.js';
+import { parseLedgerRecord } from './parse-record.js';
 import type {
   ActivityId,
   CostObjectId,
@@ -169,6 +170,11 @@ function rejectMalformedArray(value: unknown): void {
 
 /** Encode exact amounts as canonical strings for JSON storage. */
 export function encodeRecord(record: LedgerRecord): EncodedRecord {
+  return encodeCapturedRecord(parseLedgerRecord(record));
+}
+
+/** Encode a validated snapshot for the internal record parser. */
+export function encodeCapturedRecord(record: LedgerRecord): EncodedRecord {
   if (record.kind !== 'revision') return { ...record };
   const facts = record.facts;
   // Never coerce a caller's numeric value into apparently exact wire data.
@@ -219,6 +225,9 @@ export function encodeRecord(record: LedgerRecord): EncodedRecord {
 /** Decode a JSON-safe record into its exact decimal representation. */
 export function decodeRecord(input: unknown): LedgerRecord {
   try {
+    input = (
+      globalThis as unknown as { structuredClone(value: unknown): unknown }
+    ).structuredClone(input);
     if (!input || typeof input !== 'object') throw new Error('record');
     rejectExtra(input, [
       'kind',

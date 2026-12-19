@@ -37,6 +37,37 @@ function intentFor(lineId: ReturnType<typeof activityId>): InitialRevision {
 }
 
 // core.md 10.2: scope check and alias attachment are atomic for a stored intent.
+it('captures claim keys once before checking and publishing mappings', async () => {
+  const index = new MemoryIdentityIndex();
+  const own = activityId('source-a:one');
+  const foreign = activityId('source-b:one');
+  const home = ledgerId('ledger-a');
+  await index.claim(
+    [foreign],
+    {
+      lineId: foreign,
+      home,
+      intent: { ...intentFor(foreign), source: sourceId('source-a:log') },
+    },
+    ['source-b'],
+  );
+  let reads = 0;
+  const keys = [own];
+  Object.defineProperty(keys, '0', {
+    enumerable: true,
+    get: () => (++reads <= 2 ? own : foreign),
+  });
+  const result = await index.claim(
+    keys,
+    { lineId: own, home, intent: intentFor(own) },
+    ['source-a'],
+  );
+  expect(result.kind).toBe('claimed');
+  expect(reads).toBe(1);
+  expect((await index.lookup(foreign))?.lineId).toBe(foreign);
+  expect((await index.lookup(own))?.lineId).toBe(own);
+});
+
 // core.md 10.2: a getter-backed initial intent has the same stored meaning as plain data.
 it('rejects a malformed proposal before attaching an alias to an existing line', async () => {
   const index = new MemoryIdentityIndex();

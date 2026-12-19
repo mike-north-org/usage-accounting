@@ -10,6 +10,70 @@ import {
   type LedgerRecord,
 } from '../src/records.js';
 
+// core.md 10.1: the encoder serializes one captured amount and the decoder owns its result.
+it('rejects an invalid cost variant before encoding', () => {
+  const record = {
+    kind: 'revision',
+    lineId: activityId('source-a:one'),
+    revision: correctionRevision(1),
+    correctionKey: 'fix',
+    facts: {
+      occurredAt: instant('2024-01-01T00:00:00Z'),
+      evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+      measurements: [],
+      dimensions: {},
+      cost: {
+        kind: 'invalid',
+        amounts: [
+          { amount: Decimal.parse('1'), currency: 'ABC', basis: 'reported' },
+        ],
+      },
+      funding: { kind: 'unknown', reason: 'unknown' },
+      evidenceRank: 0,
+    },
+  } as unknown as LedgerRecord;
+  expect(() => encodeRecord(record)).toThrow(
+    expect.objectContaining({ code: 'InvalidRecord' }),
+  );
+});
+
+it('captures a changing price getter and detaches decoded evidence', () => {
+  let reads = 0;
+  const amount = {
+    get amount() {
+      return ++reads === 1 ? Decimal.parse('1') : 42;
+    },
+    currency: 'ABC',
+    basis: 'reported',
+  };
+  const record = {
+    kind: 'revision',
+    lineId: activityId('source-a:one'),
+    revision: correctionRevision(1),
+    correctionKey: 'fix',
+    facts: {
+      occurredAt: instant('2024-01-01T00:00:00Z'),
+      evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+      measurements: [],
+      dimensions: { label: 'before' },
+      cost: { kind: 'priced', amounts: [amount] },
+      funding: { kind: 'unknown', reason: 'unknown' },
+      evidenceRank: 0,
+    },
+  } as unknown as LedgerRecord;
+  const encoded = encodeRecord(record);
+  expect(reads).toBe(1);
+  expect(JSON.stringify(encoded)).toContain('"amount":"1"');
+  const wire = structuredClone(encoded);
+  const decoded = decodeRecord(wire);
+  if (wire.kind !== 'revision' || decoded.kind !== 'revision')
+    throw new Error('Expected revision');
+  (wire.facts.evidence[0] as { ref: string }).ref = 'changed';
+  (wire.facts.dimensions as Record<string, string>).label = 'changed';
+  expect(decoded.facts.evidence[0]?.ref).toBe('one');
+  expect(decoded.facts.dimensions.label).toBe('before');
+});
+
 // core.md 10.1: records round trip through JSON with canonical decimal and instant strings.
 it('round trips nested exact values through JSON', () => {
   const record: LedgerRecord = {
@@ -49,8 +113,8 @@ it('round trips nested exact values through JSON', () => {
   expect(decoded).toEqual(record);
 });
 
-// core.md 10.1: decoded records are plain, stable data rather than accessor-backed objects.
-it('rejects accessor-backed record fields', () => {
+// core.md 10.1: decoded records capture accessor-backed fields as plain data.
+it('captures accessor-backed record fields', () => {
   const assignment = {
     kind: 'assignment',
     lineId: 'source-a:one',
@@ -62,9 +126,7 @@ it('rejects accessor-backed record fields', () => {
     enumerable: true,
     get: () => 'source-a:one',
   });
-  expect(() => decodeRecord(assignment)).toThrow(
-    expect.objectContaining({ code: 'InvalidRecord' }),
-  );
+  expect(decodeRecord(assignment)).toEqual({ ...assignment });
 });
 
 // core.md 10.1: nested arrays cannot hide extra fields in encoded records.

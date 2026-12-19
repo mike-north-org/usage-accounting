@@ -22,6 +22,70 @@ import {
 } from '../src/records.js';
 import { Gate, PausableIndex, PausableLedger } from './pausable-ports.js';
 
+// core.md 5.3 and 6.1: indexed evidence is captured once into a plain array before authority checks.
+it('rejects outside evidence hidden by an array subclass for record and correction', async () => {
+  const index = new MemoryIdentityIndex();
+  const lookup = vi.spyOn(index, 'lookup');
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index,
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const own = { source: sourceId('source-a:log'), ref: 'one' };
+  const foreign = { source: sourceId('source-b:log'), ref: 'one' };
+  class Evidence extends Array<typeof own> {
+    override [Symbol.iterator]() {
+      return [own].values();
+    }
+  }
+  const evidence = new Evidence(foreign);
+  const facts = {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence,
+    measurements: [],
+    dimensions: {},
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse('1'),
+          currency: 'ABC',
+          basis: 'reported' as const,
+        },
+      ],
+    },
+    funding: { kind: 'unknown' as const, reason: 'unknown' },
+    evidenceRank: 0,
+  };
+  const id = activityId('source-a:one');
+  await expect(source.record({ id, hints: [], facts })).rejects.toMatchObject({
+    code: 'OutsideAuthority',
+  });
+  await expect(
+    source.correct({ lineId: id, revision: 1, correctionKey: 'fix', facts }),
+  ).rejects.toMatchObject({ code: 'OutsideAuthority' });
+  let reads = 0;
+  const changing = [own];
+  Object.defineProperty(changing, '0', {
+    enumerable: true,
+    get: () => (++reads === 1 ? foreign : own),
+  });
+  await expect(
+    source.record({ id, hints: [], facts: { ...facts, evidence: changing } }),
+  ).rejects.toMatchObject({ code: 'OutsideAuthority' });
+  expect(reads).toBe(1);
+  expect(lookup).not.toHaveBeenCalled();
+  expect(await ledger.head()).toBe(-1);
+});
+
 // core.md 5.1: dimensions are string-valued data and cannot hide lossy fields.
 it('rejects hidden dimension values before accessing the index', async () => {
   const index = new MemoryIdentityIndex();

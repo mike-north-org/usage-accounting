@@ -40,6 +40,52 @@ const record: LedgerRecord = {
   },
 };
 
+// core.md 5.1 and 10.1: discriminated facts cannot lose invalid fields during encoding.
+it.each(['cost tag', 'funding tag', 'mixed cost'] as const)(
+  'rejects %s before ledger append or identity claim',
+  async (mode) => {
+    const ledger = new MemoryLedger(ledgerId('ledger-a'));
+    const index = new MemoryIdentityIndex();
+    const priced = {
+      kind: 'priced',
+      amounts: [
+        { amount: Decimal.parse('1'), currency: 'ABC', basis: 'reported' },
+      ],
+    };
+    const cost =
+      mode === 'cost tag'
+        ? { ...priced, kind: 'unexpected' }
+        : mode === 'mixed cost'
+          ? { ...priced, reason: 'wrong arm' }
+          : priced;
+    const funding =
+      mode === 'funding tag'
+        ? { kind: 'unexpected', draws: [] }
+        : { kind: 'unknown', reason: 'unknown' };
+    const malformed = {
+      ...record,
+      facts: { ...record.facts, cost, funding },
+    } as unknown as LedgerRecord;
+    await expect(ledger.appendIfAbsent(malformed)).rejects.toMatchObject({
+      code: 'InvalidRecord',
+    });
+    await expect(
+      index.claim(
+        [lineId],
+        {
+          lineId,
+          home: ledger.id,
+          intent:
+            malformed as import('../src/identity-index.js').InitialRevision,
+        },
+        ['source-a'],
+      ),
+    ).rejects.toMatchObject({ code: 'InvalidRecord' });
+    expect(await ledger.head()).toBe(-1);
+    expect(await index.lookup(lineId)).toBeUndefined();
+  },
+);
+
 // core.md 10.1: concurrent appends of one key yield exactly one position.
 // core.md 6.1 and 10.1: revision zero must be an initial record, never a correction.
 // core.md 3.1 and 10.1: a numeric amount cannot be coerced into an exact Decimal.

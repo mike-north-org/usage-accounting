@@ -180,14 +180,33 @@ export function createBooks(options: {
   meters: MeterRegistry;
   clock: { now(): Instant };
 }) {
+  // Composer ports remain references; the topology data is captured once.
+  const suppliedLedgers = options.ledgers;
+  const capturedLedgers: LedgerPort[] = [];
+  for (let index = 0; index < suppliedLedgers.length; index++) {
+    const ledger = suppliedLedgers[index];
+    if (!ledger)
+      throw new AccountingError('InvalidActivity', { rule: 'ledgers' });
+    capturedLedgers.push(ledger);
+  }
+  const routes = options.routes;
+  const entries = routes.entries;
+  const routeEntries: Array<readonly [string, LedgerId]> = [];
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    if (!entry)
+      throw new AccountingError('InvalidActivity', { rule: 'routes' });
+    routeEntries.push([entry[0], entry[1]]);
+  }
   options = {
-    ...options,
-    ledgers: [...options.ledgers],
+    index: options.index,
+    directory: options.directory,
+    meters: options.meters,
+    clock: options.clock,
+    ledgers: capturedLedgers,
     routes: {
-      entries: options.routes.entries.map(
-        ([prefix, id]) => [prefix, id] as const,
-      ),
-      default: options.routes.default,
+      entries: routeEntries,
+      default: routes.default,
     },
   };
   const ledgers = new Map(options.ledgers.map((ledger) => [ledger.id, ledger]));
@@ -546,6 +565,13 @@ export function createBooks(options: {
     };
   }
   function captureCut(value: ReportingCut): ReportingCut {
+    try {
+      return captureCutValue(value);
+    } catch {
+      throw new AccountingError('InvalidCut');
+    }
+  }
+  function captureCutValue(value: ReportingCut): ReportingCut {
     const input: unknown = value;
     if (
       !input ||
@@ -631,12 +657,15 @@ export function createBooks(options: {
     return (await lines(at)).find((item) => item.id === id);
   }
   async function report(at: ReportingCut, reportOptions: { asOf: Instant }) {
-    // Runtime callers may omit the argument even though the public type requires it.
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    if (reportOptions?.asOf === undefined)
-      throw new TypeError('Report requires asOf');
+    let asOf: Instant;
+    try {
+      // Runtime callers may omit the argument even though the public type requires it.
+      // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+      asOf = instant(reportOptions?.asOf);
+    } catch {
+      throw new AccountingError('InvalidInstant');
+    }
     at = captureCut(at);
-    const asOf = instant(reportOptions.asOf);
     return aggregate(
       await lines(at),
       options.directory,

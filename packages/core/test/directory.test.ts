@@ -4,6 +4,34 @@ import { costObjectId, sourceId } from '../src/ids.js';
 import { instant } from '../src/instant.js';
 import { MemoryCostObjectDirectory } from '../src/testing/directory.js';
 
+// core.md 11: mapping ranges compare normalized instants and reject invalid bounds atomically.
+it('normalizes mapping endpoints and event times before comparison', async () => {
+  const d = new MemoryCostObjectDirectory();
+  const id = costObjectId('project:a');
+  await d.create(id);
+  const start = '2024-01-01T00:00:00Z' as ReturnType<typeof instant>;
+  const end = '2024-02-01T00:00:00Z' as ReturnType<typeof instant>;
+  await d.mapHint('source-a:session', 'one', id, start, end);
+  const version = await d.version();
+  const hint = { kind: 'source-a:session', value: 'one', at: instant(start) };
+  expect(
+    await d.resolve([hint], instant(start), version, sourceId('source-a:log')),
+  ).toBe(id);
+  expect(
+    await d.resolve([hint], end, version, sourceId('source-a:log')),
+  ).toBeUndefined();
+  await expect(
+    d.mapHint(
+      'source-a:session',
+      'two',
+      id,
+      'invalid' as ReturnType<typeof instant>,
+      end,
+    ),
+  ).rejects.toMatchObject({ code: 'InvalidInstant' });
+  expect(await d.version()).toBe(version);
+});
+
 // core.md 11: directory changes create consecutive readable versions starting at zero.
 it('keeps consecutive historical versions readable', async () => {
   const d = new MemoryCostObjectDirectory();

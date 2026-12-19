@@ -62,9 +62,17 @@ export class MeterRegistry {
 
   /** Reject an unknown, negative, or excessively precise measurement. */
   validate(quantity: Quantity): void {
-    // Runtime callers can provide malformed values despite the static type.
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    if (!quantity || !(quantity.value instanceof Decimal))
+    let captured: Quantity;
+    try {
+      const value: unknown = quantity;
+      if (!value || typeof value !== 'object' || Array.isArray(value))
+        throw new Error();
+      captured = { meter: quantity.meter, value: quantity.value };
+    } catch {
+      throw new AccountingError('InvalidActivity', { rule: 'measurement' });
+    }
+    quantity = captured;
+    if (!(quantity.value instanceof Decimal))
       throw new AccountingError('InvalidActivity', { rule: 'measurement' });
     const meter = this.definitions.get(quantity.meter);
     if (!meter)

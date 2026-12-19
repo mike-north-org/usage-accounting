@@ -207,6 +207,12 @@ These parts of the design are intended but have open contract questions, found i
 
 ## 10. Storage ports and routing
 
+### Trust boundaries
+
+Data inputs are untrusted in shape. At public entry points, books captures each argument as detached plain data, reading each property once and discarding prototypes, accessors and array subclasses, then parses that snapshot before any side effect. Command arguments, source record inputs, decoded JSON and directory information returned to sources are data inputs. Books does not reread the caller's object after capture.
+
+The composer-supplied ledger, identity index and directory ports are trusted to meet their documented contracts. Books need not defend against a port that violates those contracts. The in-memory adapters in `/testing` must implement the same contracts exactly.
+
 ### 10.1 Ledger port
 
 A ledger is an append-only sequence of records. The port:

@@ -13,6 +13,22 @@ import { instant } from '../src/instant.js';
 
 describe('meters', () => {
   const id = meterId('source-a:requests');
+  // core.md 4: a quantity is checked using one captured value.
+  it('validates the first value returned by a quantity getter', () => {
+    const meters = new MeterRegistry();
+    meters.register({ id, unit: 'requests', maxScale: 0 });
+    let reads = 0;
+    const quantity = {
+      meter: id,
+      get value() {
+        return Decimal.parse(++reads === 1 ? '1.25' : '1');
+      },
+    };
+    expect(() => {
+      meters.validate(quantity);
+    }).toThrow(expect.objectContaining({ code: 'ScaleExceeded' }));
+    expect(reads).toBe(1);
+  });
   // core.md 4: malformed getter-backed meter definitions use an accounting error.
   it('rejects a throwing meter getter with an accounting error', () => {
     const meters = new MeterRegistry();

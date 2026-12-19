@@ -2,7 +2,7 @@
 /* eslint-disable @typescript-eslint/require-await -- Operations finish synchronously before their promises yield, preserving atomic mutations. */
 import type { CostObjectDirectory, CostObjectInfo } from '../directory.js';
 import { sourceId, type CostObjectId, type SourceId } from '../ids.js';
-import type { Instant } from '../instant.js';
+import { instant, type Instant } from '../instant.js';
 import type { AttributionHint } from '../records.js';
 
 type Entry = {
@@ -68,6 +68,8 @@ export class MemoryCostObjectDirectory implements CostObjectDirectory {
     from: Instant,
     to: Instant,
   ): Promise<void> {
+    from = instant(from);
+    to = instant(to);
     if (
       !this.objects.has(id) ||
       from >= to ||
@@ -122,6 +124,7 @@ export class MemoryCostObjectDirectory implements CostObjectDirectory {
     atVersion: number,
     source: SourceId,
   ): Promise<CostObjectId | undefined> {
+    occurredAt = instant(occurredAt);
     sourceId(source);
     for (const hint of hints) {
       const match = this.mappings.find(

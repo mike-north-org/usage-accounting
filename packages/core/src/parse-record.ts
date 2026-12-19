@@ -1,7 +1,13 @@
 /** Capture ledger records from typed or untyped adapters before storage. */
 import { Decimal } from './decimal.js';
 import { AccountingError } from './errors.js';
-import { decodeRecord, encodeRecord, type LedgerRecord } from './records.js';
+import {
+  decodeRecord,
+  encodeCapturedRecord,
+  type LedgerRecord,
+} from './records.js';
+import { validateFacts } from './facts.js';
+import { MeterRegistry } from './meters.js';
 
 type Shape = {
   readonly [key: string]:
@@ -82,11 +88,13 @@ function capture(
   if (Array.isArray(schema)) {
     if (!Array.isArray(value)) throw new Error();
     if (Reflect.ownKeys(value).length !== value.length + 1) throw new Error();
-    for (let index = 0; index < value.length; index++)
+    const result: unknown[] = [];
+    for (let index = 0; index < value.length; index++) {
       if (!Object.hasOwn(value, index)) throw new Error();
-    return Object.freeze(
-      value.map((item: unknown) => capture(item, schema[0] as Shape | 'value')),
-    );
+      const item: unknown = value[index];
+      result.push(capture(item, schema[0] as Shape | 'value'));
+    }
+    return Object.freeze(result);
   }
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new Error();
@@ -129,10 +137,31 @@ export function parseCommand<T>(
 }
 
 /** Parse a record into validated, detached storage data without numeric coercion. */
+export function captureLedgerRecord(value: unknown): LedgerRecord {
+  try {
+    return capture(value, shape) as LedgerRecord;
+  } catch {
+    throw new AccountingError('InvalidRecord');
+  }
+}
+
 export function parseLedgerRecord(value: unknown): LedgerRecord {
   try {
-    const input = capture(value, shape) as LedgerRecord;
-    const record = decodeRecord(encodeRecord(input));
+    const input = captureLedgerRecord(value);
+    if (input.kind === 'revision') {
+      const meters = new MeterRegistry();
+      for (const quantity of input.facts.measurements) {
+        if (!(quantity.value instanceof Decimal)) throw new Error();
+        if (!meters.get(quantity.meter))
+          meters.register({
+            id: quantity.meter,
+            unit: '',
+            maxScale: quantity.value.scale,
+          });
+      }
+      validateFacts(input.facts, meters);
+    }
+    const record = decodeRecord(encodeCapturedRecord(input));
     freeze(record);
     return record;
   } catch {
