@@ -135,11 +135,13 @@ A line is **committed** once its revision 0 is in its home ledger. A line that i
 
 For reconciliation, a source may pass a second argument `{ acceptIntent }`, a
 synchronous predicate on the initial intent's facts. Guarded records must have
-no aliases. If a claim already exists and the predicate does not return true,
-the call throws `RejectedIntent` before completing the prior intent. Because
-the guarded claim contains only its already-mapped ID, it adds no alias. The
-predicate does not inspect the current effective revision; a reader must also
-validate the returned line before using it. Wrappers around a source handle
+no aliases. The predicate applies only when an existing claim is pending and
+its initial revision would be appended. If it does not return true, core
+re-reads the line to account for a concurrent commit: a committed line returns
+its effective view, while a still-pending line throws `RejectedIntent` without
+appending. The guarded claim contains only its already-mapped ID and adds no
+alias. The predicate does not inspect the current effective revision; a reader
+must validate the returned line before using it. Wrappers around a source handle
 must forward this argument.
 
 1. **Validate** the facts (sections 4 and 5.1). Invalid input throws and touches no port.
@@ -414,7 +416,7 @@ _Validation._ Property tests: (1) for the same history, reports over cuts that i
 
 Errors are instances of `AccountingError` with a stable string `code` and structured `details`. Codes in this slice: `InvalidId`, `InvalidDecimal`, `DivisionByZero`, `InvalidInstant`, `ScaleExceeded`, `NegativeQuantity`, `UnknownMeter`, `MeterConflict`, `InvalidActivity`, `InvalidRecord`, `UnknownCostObject`, `UnknownActivity`, `RevisionConflict`, `CorrectionKeyConflict`, `StaleEvidence`, `AssignmentConflict`, `OutsideAuthority`, `IncoherentCut`, `InvalidCut`. `ambiguous` from `record` is a result, not an error.
 
-A guarded record whose existing initial intent fails its predicate throws
+A guarded record whose still-pending initial intent fails its predicate throws
 `RejectedIntent` before completing that intent.
 
 ## 15. Delivery order

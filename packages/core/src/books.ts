@@ -284,7 +284,10 @@ export function createBooks(options: {
     const entry = await options.index.lookup(id);
     return entry === undefined ? undefined : parseIndexEntry(entry);
   }
-  async function complete(mapping: import('./identity-index.js').IndexEntry) {
+  async function complete(
+    mapping: import('./identity-index.js').IndexEntry,
+    acceptIntent?: (facts: ActivityFacts) => boolean,
+  ) {
     const ledger = home(mapping.home);
     const entries = await readLine(ledger, mapping.lineId);
     if (
@@ -293,6 +296,19 @@ export function createBooks(options: {
       )
     )
       return { appended: false, entries };
+    // Runtime callers must return the boolean true, not a truthy value.
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-boolean-literal-compare
+    if (acceptIntent && acceptIntent(mapping.intent.facts) !== true) {
+      // A writer may have committed while the pending intent was inspected.
+      const refreshed = await readLine(ledger, mapping.lineId);
+      if (
+        refreshed.some(
+          ({ record }) => record.kind === 'revision' && record.revision === 0,
+        )
+      )
+        return { appended: false, entries: refreshed };
+      throw new AccountingError('RejectedIntent');
+    }
     const result = await ledger.appendIfAbsent(
       parseLedgerRecord(mapping.intent),
     );
@@ -479,15 +495,10 @@ export function createBooks(options: {
     if (claim.kind === 'outside')
       throw new AccountingError('OutsideAuthority', { lineId: claim.lineId });
     const claimed = parseIndexEntry(claim.line);
-    if (
-      claim.kind === 'existing' &&
-      acceptIntent &&
-      // Runtime callers must not accept a truthy non-boolean predicate result.
-      // eslint-disable-next-line @typescript-eslint/no-unnecessary-boolean-literal-compare
-      acceptIntent(claimed.intent.facts) !== true
-    )
-      throw new AccountingError('RejectedIntent');
-    const result = await complete(claimed);
+    const result = await complete(
+      claimed,
+      claim.kind === 'existing' ? acceptIntent : undefined,
+    );
     return {
       status: result.appended ? 'created' : 'existing',
       line: requiredView(result.entries),

@@ -118,6 +118,138 @@ it('replays an input recorded directly from the public parser', async () => {
   expect(await readLines([row], source)).toMatchObject({ superseded: 1 });
 });
 
+// core.md 5.3: committed lines are reconciled from their effective facts.
+it('records a better observation after a committed unsupported intent was repaired', async () => {
+  const { source } = fixture();
+  const original = line(1);
+  const parsed = parseLine(original);
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  await source.record({
+    ...parsed.input,
+    facts: {
+      ...parsed.input.facts,
+      evidence: [
+        { source: sourceId('claude-code:session-log'), ref: '{"version":99}' },
+      ],
+    },
+  });
+  await source.correct({
+    lineId: parsed.input.id,
+    revision: 1,
+    correctionKey: 'repair-1',
+    facts: parsed.input.facts,
+  });
+  const higher = original.replace('"output_tokens":3', '"output_tokens":7');
+  expect(await readLines([higher], source)).toMatchObject({
+    recorded: 1,
+    skipped: {},
+  });
+  const effective = await source.line(parsed.input.id);
+  expect(effective?.revision).toBe(2);
+  expect(
+    effective?.facts.measurements
+      .find((q) => q.meter === 'model-usage:output-tokens')
+      ?.value.toString(),
+  ).toBe('7');
+});
+
+// core.md 5.3: an intent that commits after preflight is read at its effective revision.
+it('reconciles when the repaired line commits after preflight', async () => {
+  const { source, ledger } = fixture();
+  const parsed = parseLine(line(1));
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  const unsupported = {
+    ...parsed.input,
+    facts: {
+      ...parsed.input.facts,
+      evidence: [
+        { source: sourceId('claude-code:session-log'), ref: '{"version":99}' },
+      ],
+    },
+  };
+  const append = ledger.appendIfAbsent.bind(ledger);
+  vi.spyOn(ledger, 'appendIfAbsent')
+    .mockRejectedValueOnce(new Error('append failed'))
+    .mockImplementation(append);
+  await expect(source.record(unsupported)).rejects.toThrow('append failed');
+  let injected = false;
+  const sink = {
+    ...source,
+    record: async (
+      input: Parameters<typeof source.record>[0],
+      options?: Parameters<typeof source.record>[1],
+    ) => {
+      if (!injected) {
+        injected = true;
+        await source.record(unsupported);
+        await source.correct({
+          lineId: parsed.input.id,
+          revision: 1,
+          correctionKey: 'repair-1',
+          facts: parsed.input.facts,
+        });
+      }
+      return source.record(input, options);
+    },
+  };
+  const higher = line(1).replace('"output_tokens":3', '"output_tokens":7');
+  expect(await readLines([higher], sink)).toMatchObject({
+    recorded: 1,
+    skipped: {},
+  });
+  expect(
+    (await source.line(parsed.input.id))?.facts.measurements
+      .find((q) => q.meter === 'model-usage:output-tokens')
+      ?.value.toString(),
+  ).toBe('7');
+});
+
+// core.md 5.3: a commit during a failed pending-intent guard is re-read.
+it('reads repaired effective facts when a pending intent commits during the guard', async () => {
+  const { source, ledger } = fixture();
+  const parsed = parseLine(line(1));
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  const unsupported = {
+    ...parsed.input,
+    facts: {
+      ...parsed.input.facts,
+      evidence: [
+        { source: sourceId('claude-code:session-log'), ref: '{"version":99}' },
+      ],
+    },
+  };
+  const append = ledger.appendIfAbsent.bind(ledger);
+  vi.spyOn(ledger, 'appendIfAbsent')
+    .mockRejectedValueOnce(new Error('append failed'))
+    .mockImplementation(append);
+  await expect(source.record(unsupported)).rejects.toThrow('append failed');
+  const read = ledger.readLine.bind(ledger);
+  let calls = 0;
+  vi.spyOn(ledger, 'readLine').mockImplementation(async (id) => {
+    calls++;
+    if (calls === 3) {
+      await source.record(unsupported);
+      await source.correct({
+        lineId: parsed.input.id,
+        revision: 1,
+        correctionKey: 'repair-1',
+        facts: parsed.input.facts,
+      });
+    }
+    return read(id);
+  });
+  const higher = line(1).replace('"output_tokens":3', '"output_tokens":7');
+  expect(await readLines([higher], source)).toMatchObject({
+    recorded: 1,
+    skipped: {},
+  });
+  expect(
+    (await source.line(parsed.input.id))?.facts.measurements
+      .find((q) => q.meter === 'model-usage:output-tokens')
+      ?.value.toString(),
+  ).toBe('7');
+});
+
 // sources.md: unsupported evidence is skipped before writing and does not stop later rows.
 it.each(['{"version":99}', '{"version":1}'])(
   'skips unsupported or malformed evidence and continues without writing that row',
