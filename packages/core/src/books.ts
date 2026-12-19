@@ -680,7 +680,10 @@ export function createBooks(options: {
   ): Promise<LineView | undefined> {
     return (await lines(at)).find((item) => item.id === id);
   }
-  async function report(at: ReportingCut, reportOptions: { asOf: Instant }) {
+  async function report(
+    at: ReportingCut,
+    reportOptions: { asOf: Instant; breakdown?: readonly string[] },
+  ) {
     let asOf: Instant;
     try {
       // Runtime callers may omit the argument even though the public type requires it.
@@ -689,12 +692,23 @@ export function createBooks(options: {
     } catch {
       throw new AccountingError('InvalidInstant');
     }
+    const breakdown = reportOptions.breakdown ?? [];
+    if (
+      !Array.isArray(breakdown) ||
+      breakdown.some(
+        (key) => typeof key !== 'string' || key.normalize('NFC') !== key,
+      ) ||
+      new Set(breakdown).size !== breakdown.length
+    )
+      throw new TypeError('Invalid breakdown');
+    const keys: string[] = Array.from(breakdown as readonly string[]).sort();
     at = captureCut(at);
     return aggregate(
       await lines(at),
       options.directory,
       at.directoryVersion,
       asOf,
+      keys,
     );
   }
   async function pendingLines(): Promise<

@@ -19,10 +19,27 @@ export interface Totals {
   unknownCost: number;
   unknownFunding: number;
 }
+/** One distinct dimension value, including the absence of a key. */
+export interface BreakdownBucket {
+  value: { kind: 'absent' } | { kind: 'present'; value: string };
+  totals: Totals;
+}
+/** Independent direct and descendant partitions for a dimension. */
+export interface ObjectBreakdown {
+  key: string;
+  direct: BreakdownBucket[];
+  rolledUp: BreakdownBucket[];
+}
 /** Direct and rolled-up totals for objects, plus separate suspense totals. */
 export interface Report {
-  objects: Array<{ id: CostObjectId; direct: Totals; rolledUp: Totals }>;
+  objects: Array<{
+    id: CostObjectId;
+    direct: Totals;
+    rolledUp: Totals;
+    breakdown?: ObjectBreakdown[];
+  }>;
   suspense: Totals & {
+    breakdown?: Array<{ key: string; buckets: BreakdownBucket[] }>;
     oldestOccurredAt?: Instant;
     ages: {
       underHour: number;
@@ -31,6 +48,45 @@ export interface Report {
       older: number;
     };
   };
+}
+/** Partition a line without conflating a missing key with a present value. */
+function addBucket(
+  buckets: BreakdownBucket[],
+  key: string,
+  line: LineView,
+): void {
+  const present = Object.hasOwn(line.facts.dimensions, key);
+  const value = line.facts.dimensions[key] ?? '';
+  let bucket = buckets.find((b) =>
+    present
+      ? b.value.kind === 'present' && b.value.value === value
+      : b.value.kind === 'absent',
+  );
+  if (!bucket) {
+    bucket = {
+      value: present ? { kind: 'present', value } : { kind: 'absent' },
+      totals: empty(),
+    };
+    buckets.push(bucket);
+  }
+  add(bucket.totals, line);
+}
+/** Stable ordering makes reports independent of ledger traversal order. */
+function sortBuckets(buckets: BreakdownBucket[]): void {
+  for (const bucket of buckets) sortTotals(bucket.totals);
+  buckets.sort((a, b) =>
+    a.value.kind === 'absent'
+      ? b.value.kind === 'absent'
+        ? 0
+        : -1
+      : b.value.kind === 'absent'
+        ? 1
+        : a.value.value < b.value.value
+          ? -1
+          : a.value.value > b.value.value
+            ? 1
+            : 0,
+  );
 }
 function empty(): Totals {
   return {
@@ -96,18 +152,20 @@ export async function aggregate(
   directory: CostObjectDirectory,
   version: number,
   asOf: Instant,
+  breakdown: readonly string[] = [],
 ): Promise<Report> {
-  const objects = new Map<
-    CostObjectId,
-    { id: CostObjectId; direct: Totals; rolledUp: Totals }
-  >();
+  const objects = new Map<CostObjectId, Report['objects'][number]>();
   const suspense: Report['suspense'] = {
     ...empty(),
     ages: { underHour: 0, underDay: 0, underWeek: 0, older: 0 },
   };
+  if (breakdown.length)
+    suspense.breakdown = breakdown.map((key) => ({ key, buckets: [] }));
   for (const line of lines) {
     if (line.destination.kind === 'suspense') {
       add(suspense, line);
+      for (const part of suspense.breakdown ?? [])
+        addBucket(part.buckets, part.key, line);
       if (
         !suspense.oldestOccurredAt ||
         line.facts.occurredAt < suspense.oldestOccurredAt
@@ -133,18 +191,33 @@ export async function aggregate(
       let object = objects.get(cursor);
       if (!object) {
         object = { id: cursor, direct: empty(), rolledUp: empty() };
+        if (breakdown.length)
+          object.breakdown = breakdown.map((key) => ({
+            key,
+            direct: [],
+            rolledUp: [],
+          }));
         objects.set(cursor, object);
       }
       if (direct) add(object.direct, line);
       add(object.rolledUp, line);
+      for (const part of object.breakdown ?? []) {
+        if (direct) addBucket(part.direct, part.key, line);
+        addBucket(part.rolledUp, part.key, line);
+      }
       direct = false;
       cursor = await directory.parentAt(cursor, version);
     }
   }
   sortTotals(suspense);
+  for (const part of suspense.breakdown ?? []) sortBuckets(part.buckets);
   for (const object of objects.values()) {
     sortTotals(object.direct);
     sortTotals(object.rolledUp);
+    for (const part of object.breakdown ?? []) {
+      sortBuckets(part.direct);
+      sortBuckets(part.rolledUp);
+    }
   }
   return {
     objects: [...objects.values()].sort((a, b) =>
