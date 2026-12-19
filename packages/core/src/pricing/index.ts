@@ -134,6 +134,19 @@ export interface RateCard {
   readonly basis: 'list' | 'estimate';
   readonly entries: readonly RateEntry[];
   readonly required: readonly MeterId[];
+  /** Meters known to lack a supported price in this period. */
+  readonly unpricedMeters?: readonly MeterId[];
+  /** Allowed values for dimensions when evidence supplies them. */
+  readonly dimensionValues?: Readonly<Record<string, readonly string[]>>;
+  /** Dimension combinations for which no supported price is known. */
+  readonly excludedMatches?: readonly Readonly<Record<string, string>>[];
+  /** Measurement relationships required for a meaningful total. */
+  readonly subsets?: readonly {
+    readonly child: MeterId;
+    readonly parent: MeterId;
+    readonly disjointGroup?: string;
+    readonly requires?: MeterId;
+  }[];
 }
 
 /** Test a dimensional constraint against a fact's dimensions. */
@@ -160,7 +173,13 @@ function parseCard(input: RateCard): RateCard {
       'entries',
       'required',
     ],
-    ['effectiveTo'],
+    [
+      'effectiveTo',
+      'dimensionValues',
+      'subsets',
+      'excludedMatches',
+      'unpricedMeters',
+    ],
   );
   const {
     id,
@@ -171,6 +190,10 @@ function parseCard(input: RateCard): RateCard {
     basis,
     entries,
     required,
+    dimensionValues,
+    subsets,
+    excludedMatches,
+    unpricedMeters,
   } = input;
   if (
     typeof version !== 'string' ||
@@ -216,6 +239,10 @@ function parseCard(input: RateCard): RateCard {
     basis,
     entries: Object.freeze(parsedEntries),
     required: Object.freeze(required.map(meterId)),
+    ...(dimensionValues === undefined ? {} : { dimensionValues }),
+    ...(subsets === undefined ? {} : { subsets }),
+    ...(excludedMatches === undefined ? {} : { excludedMatches }),
+    ...(unpricedMeters === undefined ? {} : { unpricedMeters }),
   });
   checkCard(parsed);
   return parsed;
@@ -228,6 +255,75 @@ export function validateRateCard(card: RateCard): void {
 
 /** Check invariants over a detached canonical card. */
 function checkCard(card: RateCard): void {
+  if (card.unpricedMeters !== undefined) {
+    if (!Array.isArray(card.unpricedMeters))
+      throw new AccountingError('InvalidRateCard');
+    for (const meter of card.unpricedMeters as readonly MeterId[])
+      meterId(meter);
+  }
+  if (card.excludedMatches !== undefined) {
+    if (!Array.isArray(card.excludedMatches))
+      throw new AccountingError('InvalidRateCard');
+    for (const match of card.excludedMatches as readonly Readonly<
+      Record<string, string>
+    >[]) {
+      checkDimensions(match);
+      if (!Object.keys(match).length)
+        throw new AccountingError('InvalidRateCard');
+    }
+  }
+  if (card.dimensionValues !== undefined) {
+    if (
+      !card.dimensionValues ||
+      typeof card.dimensionValues !== 'object' ||
+      Array.isArray(card.dimensionValues)
+    )
+      throw new AccountingError('InvalidRateCard');
+    for (const [key, values] of Object.entries(card.dimensionValues)) {
+      if (
+        key.normalize('NFC') !== key ||
+        !Array.isArray(values) ||
+        !values.length ||
+        values.some(
+          (value) =>
+            typeof value !== 'string' || value.normalize('NFC') !== value,
+        )
+      )
+        throw new AccountingError('InvalidRateCard');
+    }
+  }
+  if (card.subsets !== undefined) {
+    if (!Array.isArray(card.subsets))
+      throw new AccountingError('InvalidRateCard');
+    const memberships = new Set<string>();
+    for (const subset of card.subsets as readonly {
+      child: MeterId;
+      parent: MeterId;
+      disjointGroup?: string;
+      requires?: MeterId;
+    }[]) {
+      shape(subset, ['child', 'parent'], ['disjointGroup', 'requires']);
+      if (subset.requires !== undefined) meterId(subset.requires);
+      if (
+        subset.disjointGroup !== undefined &&
+        (typeof subset.disjointGroup !== 'string' || !subset.disjointGroup)
+      )
+        throw new AccountingError('InvalidRateCard');
+      meterId(subset.child);
+      meterId(subset.parent);
+      if (subset.child === subset.parent)
+        throw new AccountingError('InvalidRateCard');
+      if (subset.disjointGroup !== undefined) {
+        const key = JSON.stringify([
+          subset.parent,
+          subset.disjointGroup,
+          subset.child,
+        ]);
+        if (memberships.has(key)) throw new AccountingError('InvalidRateCard');
+        memberships.add(key);
+      }
+    }
+  }
   rateCardId(card.id);
   instant(card.effectiveFrom);
   if (card.effectiveTo) instant(card.effectiveTo);
@@ -359,12 +455,110 @@ export function price(
   activity = Object.freeze({
     ...activity,
     occurredAt: instant(activity.occurredAt),
+    dimensions: Object.freeze(
+      Object.fromEntries(
+        Object.entries(activity.dimensions).sort(([a], [b]) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        ),
+      ),
+    ),
   });
   if (
     activity.occurredAt < card.effectiveFrom ||
     (card.effectiveTo && activity.occurredAt >= card.effectiveTo)
   )
     throw new AccountingError('RateCardNotEffective');
+  const dimensionText = Object.entries(activity.dimensions)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([key, value]) => `${key}=${value}`)
+    .join(', ');
+  const unpriced = activity.measurements.filter((quantity) =>
+    card.unpricedMeters?.includes(quantity.meter),
+  );
+  if (unpriced.length)
+    return {
+      kind: 'unknown',
+      reason: `No rate for ${unpriced.map((quantity) => quantity.meter).join(', ')} with ${Object.entries(
+        activity.dimensions,
+      )
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([key, value]) => `${key}=${value}`)
+        .join(', ')}`,
+    };
+  for (const [key, values] of Object.entries(card.dimensionValues ?? {}).sort(
+    ([a], [b]) => (a < b ? -1 : a > b ? 1 : 0),
+  )) {
+    if (!Object.hasOwn(activity.dimensions, key)) continue;
+    const value = activity.dimensions[key];
+    if (value !== undefined && !values.includes(value))
+      return {
+        kind: 'unknown',
+        reason: `Unpriced meters: ${activity.measurements.map((q) => q.meter).join(', ')} with ${dimensionText} (unrecognized ${key}=${value})`,
+      };
+  }
+  for (const match of card.excludedMatches ?? []) {
+    if (matches(match, activity.dimensions))
+      return {
+        kind: 'unknown',
+        reason: `No rate for ${activity.measurements.map((q) => q.meter).join(', ')} with ${dimensionText}`,
+      };
+  }
+  for (const { child, parent, requires, disjointGroup } of card.subsets ?? []) {
+    const part = activity.measurements.find((q) => q.meter === child);
+    const total = activity.measurements.find((q) => q.meter === parent);
+    if (
+      part &&
+      requires &&
+      !activity.measurements.some((q) => q.meter === requires) &&
+      (!total ||
+        part.value.compare(total.value) !== 0 ||
+        !disjointGroup ||
+        !card.subsets?.some(
+          (sibling) =>
+            sibling.parent === parent &&
+            sibling.child === requires &&
+            sibling.disjointGroup === disjointGroup,
+        ))
+    )
+      return {
+        kind: 'unknown',
+        reason: `Missing ${requires} for ${child} with ${dimensionText}`,
+      };
+    if (part && (!total || part.value.compare(total.value) > 0))
+      return {
+        kind: 'unknown',
+        reason: `Invalid subset ${child} of ${parent} with ${dimensionText}`,
+      };
+  }
+  for (const subset of card.subsets ?? []) {
+    if (!subset.disjointGroup) continue;
+    const siblings = (card.subsets ?? []).filter(
+      (item) =>
+        item.parent === subset.parent &&
+        item.disjointGroup === subset.disjointGroup,
+    );
+    const total = activity.measurements.find((q) => q.meter === subset.parent);
+    const sum = siblings.reduce(
+      (value, item) =>
+        value.add(
+          activity.measurements.find((q) => q.meter === item.child)?.value ??
+            Decimal.parse('0'),
+        ),
+      Decimal.parse('0'),
+    );
+    const complete = siblings.every((item) =>
+      activity.measurements.some((q) => q.meter === item.child),
+    );
+    if (
+      total &&
+      (sum.compare(total.value) > 0 ||
+        (complete && sum.compare(total.value) !== 0))
+    )
+      return {
+        kind: 'unknown',
+        reason: `Invalid disjoint subsets ${siblings.map((item) => item.child).join(', ')} of ${subset.parent} with ${dimensionText}`,
+      };
+  }
   const billed = activity.measurements.filter((q) =>
     card.entries.some((e) => e.meter === q.meter),
   );
@@ -403,7 +597,11 @@ export function price(
       reason:
         card.entries.length === 0
           ? 'Rate card bills no meters'
-          : `Unpriced meters: ${[...new Set([...missing, ...unmatched, ...(!billed.length ? card.entries.map((e) => e.meter) : [])])].join(', ')}`,
+          : `Unpriced meters: ${[...new Set([...missing, ...unmatched, ...(!billed.length ? card.entries.map((e) => e.meter) : [])])].join(', ')}${
+              Object.keys(activity.dimensions).length
+                ? ` with ${dimensionText}`
+                : ''
+            }`,
     };
   return {
     kind: 'priced',

@@ -44,6 +44,160 @@ const card: RateCard = {
 };
 
 describe('pricing.md section 3', () => {
+  it('does not waive an unrelated missing prerequisite when a subset equals its parent', () => {
+    const child = meterId('vendor-a:part');
+    const companion = meterId('vendor-a:companion');
+    const activity = {
+      occurredAt: instant('2026-02-01T00:00:00Z'),
+      dimensions: { model: 'model-a' },
+      measurements: [
+        { meter: input, value: Decimal.parse('10') },
+        { meter: output, value: Decimal.parse('0') },
+        { meter: child, value: Decimal.parse('10') },
+      ],
+    };
+    const constrained = {
+      ...card,
+      entries: [
+        ...card.entries,
+        {
+          meter: companion,
+          match: {},
+          unitPrice: Decimal.parse('1'),
+          per: Decimal.parse('1'),
+        },
+      ],
+      subsets: [{ child, parent: input, requires: companion }],
+    };
+    expect(price(activity, constrained).kind).toBe('unknown');
+  });
+  it('renders dimension keys in lexical order including numeric-looking keys', () => {
+    const occurredAt = instant('2026-02-01T00:00:00Z');
+    const dimensions = { '2': 'two', '10': 'ten', model: 'unknown' };
+    const measurements = [
+      { meter: input, value: Decimal.parse('1') },
+      { meter: output, value: Decimal.parse('1') },
+    ];
+    const cost = price({ occurredAt, dimensions, measurements }, card);
+    expect(cost.kind).toBe('unknown');
+    if (cost.kind === 'unknown')
+      expect(cost.reason).toContain('10=ten, 2=two, model=unknown');
+  });
+  it('renders identical unknown reasons regardless of dimension order', () => {
+    const measurements = [
+      { meter: input, value: Decimal.parse('1') },
+      { meter: output, value: Decimal.parse('1') },
+    ];
+    const occurredAt = instant('2026-02-01T00:00:00Z');
+    const first = price(
+      {
+        occurredAt,
+        measurements,
+        dimensions: { model: 'unknown', vendor: 'example' },
+      },
+      card,
+    );
+    const second = price(
+      {
+        occurredAt,
+        measurements,
+        dimensions: { vendor: 'example', model: 'unknown' },
+      },
+      card,
+    );
+    expect(first).toEqual(second);
+  });
+  it('enforces disjoint subset totals without requiring an absent breakdown', () => {
+    const first = meterId('vendor-a:first');
+    const second = meterId('vendor-a:second');
+    const constrained = {
+      ...card,
+      subsets: [
+        { parent: input, child: first, disjointGroup: 'parts' },
+        { parent: input, child: second, disjointGroup: 'parts' },
+      ],
+    };
+    const activity = {
+      occurredAt: instant('2026-02-01T00:00:00Z'),
+      dimensions: { model: 'model-a' },
+      measurements: [
+        { meter: input, value: Decimal.parse('10') },
+        { meter: output, value: Decimal.parse('0') },
+      ],
+    };
+    expect(price(activity, constrained).kind).toBe('priced');
+    expect(
+      price(
+        {
+          ...activity,
+          measurements: [
+            ...activity.measurements,
+            { meter: first, value: Decimal.parse('6') },
+            { meter: second, value: Decimal.parse('4') },
+          ],
+        },
+        constrained,
+      ).kind,
+    ).toBe('priced');
+    expect(
+      price(
+        {
+          ...activity,
+          measurements: [
+            ...activity.measurements,
+            { meter: first, value: Decimal.parse('6') },
+            { meter: second, value: Decimal.parse('5') },
+          ],
+        },
+        constrained,
+      ).kind,
+    ).toBe('unknown');
+    expect(
+      price(
+        {
+          ...activity,
+          measurements: [
+            ...activity.measurements,
+            { meter: first, value: Decimal.parse('6') },
+            { meter: second, value: Decimal.parse('3') },
+          ],
+        },
+        constrained,
+      ).kind,
+    ).toBe('unknown');
+  });
+  it('does not treat inherited properties as present constrained dimensions', () => {
+    const cost = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: { model: 'model-a' },
+        measurements: [
+          { meter: input, value: Decimal.parse('1') },
+          { meter: output, value: Decimal.parse('1') },
+        ],
+      },
+      { ...card, dimensionValues: { toString: ['allowed'] } },
+    );
+    expect(cost.kind).toBe('priced');
+  });
+  it('identifies the dimensions of an unpriced measurement', () => {
+    const cost = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: { model: 'example-unknown' },
+        measurements: [
+          { meter: input, value: Decimal.parse('1') },
+          { meter: output, value: Decimal.parse('1') },
+        ],
+      },
+      card,
+    );
+    expect(cost.kind).toBe('unknown');
+    if (cost.kind === 'unknown') {
+      expect(cost.reason).toContain(input);
+      expect(cost.reason).toContain('model=example-unknown');
+    }
+  });
   it('ignores unbilled meters, treats absent optional meters as zero, and chooses the most specific rate', () => {
     const activity = {
       occurredAt: instant('2026-02-01T00:00:00Z'),
@@ -132,6 +286,27 @@ describe('pricing.md section 3', () => {
 });
 
 describe('pricing.md section 2', () => {
+  it('rejects repeated membership in a disjoint group', () => {
+    const rule = { child: output, parent: input, disjointGroup: 'parts' };
+    expect(() => {
+      validateRateCard({ ...card, subsets: [rule, { ...rule }] });
+    }).toThrow();
+  });
+  it('validates constraints and includes them in card identity', () => {
+    const constrained = { ...card, dimensionValues: { tier: ['standard'] } };
+    expect(() => {
+      validateRateCard(constrained);
+    }).not.toThrow();
+    expect(() => {
+      validateRateCard({ ...card, dimensionValues: { tier: [] } });
+    }).toThrow();
+    expect(() => {
+      validateRateCards([
+        constrained,
+        { ...constrained, dimensionValues: { tier: ['other'] } },
+      ]);
+    }).toThrow(/RateCardConflict/);
+  });
   it('rejects changes to the same card identity', () => {
     expect(() => {
       validateRateCards([card, { ...card, currency: 'EUR' }]);
