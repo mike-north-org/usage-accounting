@@ -2,6 +2,94 @@
 import { expect, it } from 'vitest';
 import { parseLine } from '../src/index.js';
 
+// sources.md review checklist: identifiers cannot be used as containers for text.
+it.each(['model', 'uuid', 'session', 'branch', 'project'])(
+  'skips unsafe %s metadata',
+  (field) => {
+    const row = {
+      type: 'assistant',
+      uuid: 'record-1',
+      sessionId: 'session-1',
+      cwd: '/work/example-project',
+      gitBranch: 'branch-a',
+      timestamp: '2024-01-01T00:00:00Z',
+      message: {
+        id: 'message-1',
+        model: 'model-a',
+        usage: {
+          input_tokens: 1,
+          output_tokens: 1,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      },
+    };
+    if (field === 'model') row.message.model = 'private text\nmore text';
+    if (field === 'uuid') row.uuid = 'private text\nmore text';
+    if (field === 'session') row.sessionId = 'private text\nmore text';
+    if (field === 'branch') row.gitBranch = 'private text\nmore text';
+    if (field === 'project') row.cwd = 'private text\nmore text';
+    expect(parseLine(JSON.stringify(row))).toEqual({
+      kind: 'skip',
+      reason: 'unsafe-identifier',
+    });
+  },
+);
+
+// sources.md 2: raw non-integral numbers cannot round into valid measurements.
+it.each(['0.99999999999999999', '-1e-324'])(
+  'rejects non-integral raw token value %s',
+  (number) => {
+    const line = `{"type":"assistant","uuid":"record-1","sessionId":"session-1","timestamp":"2024-01-01T00:00:00Z","message":{"id":"message-1","model":"model-a","usage":{"input_tokens":${number},"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}`;
+    expect(parseLine(line)).toEqual({
+      kind: 'skip',
+      reason: 'malformed-record',
+    });
+  },
+);
+
+// sources.md 2: non-string stop markers cannot outrank valid partial records.
+it('rejects a non-string stop reason', () => {
+  const line = JSON.stringify({
+    type: 'assistant',
+    uuid: 'record-1',
+    sessionId: 'session-1',
+    timestamp: '2024-01-01T00:00:00Z',
+    message: {
+      id: 'message-1',
+      model: 'model-a',
+      stop_reason: false,
+      usage: {
+        input_tokens: 1,
+        output_tokens: 1,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      },
+    },
+  });
+  expect(parseLine(line)).toEqual({ kind: 'skip', reason: 'malformed-record' });
+});
+
+// sources.md 2: a usage observation without session attribution is skipped.
+it('counts a missing session instead of recording unhinted usage', () => {
+  const line = JSON.stringify({
+    type: 'assistant',
+    uuid: 'record-1',
+    timestamp: '2024-01-01T00:00:00Z',
+    message: {
+      id: 'message-1',
+      model: 'model-a',
+      usage: {
+        input_tokens: 1,
+        output_tokens: 1,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      },
+    },
+  });
+  expect(parseLine(line)).toEqual({ kind: 'skip', reason: 'missing-session' });
+});
+
 // sources.md 2: native message identity and usage must survive copies.
 it('uses the native message ID and emits only permitted evidence', () => {
   const line = JSON.stringify({
@@ -27,7 +115,7 @@ it('uses the native message ID and emits only permitted evidence', () => {
   expect(parsed.kind).toBe('record');
   if (parsed.kind !== 'record') throw new Error('expected a record');
   expect(parsed.input.id).toBe('claude-code:message-1');
-  expect(parsed.order).toEqual({
+  expect(parsed.order).toMatchObject({
     complete: false,
     output: 3,
     total: 19n,
@@ -61,6 +149,7 @@ it('returns distinct reasons for malformed JSON and unsupported records', () => 
 it('counts a usage record without a native UUID as skipped', () => {
   const line = JSON.stringify({
     type: 'assistant',
+    sessionId: 'session-1',
     timestamp: '2024-01-01T00:00:00Z',
     message: {
       id: 'message-1',
@@ -178,6 +267,7 @@ it('accepts a consistent cache creation breakdown', () => {
   const line = JSON.stringify({
     type: 'assistant',
     uuid: 'record-1',
+    sessionId: 'session-1',
     timestamp: '2024-01-01T00:00:00Z',
     message: {
       id: 'message-1',
@@ -200,6 +290,15 @@ it('accepts a consistent cache creation breakdown', () => {
   expect(
     result.input.facts.measurements.map((quantity) => quantity.meter),
   ).toContain('model-usage:cache-creation-1h-input-tokens');
+  expect(
+    Object.fromEntries(
+      result.input.facts.measurements.map((q) => [q.meter, q.value.toString()]),
+    ),
+  ).toMatchObject({
+    'model-usage:cache-creation-input-tokens': '4',
+    'model-usage:cache-creation-5m-input-tokens': '1',
+    'model-usage:cache-creation-1h-input-tokens': '3',
+  });
 });
 
 // sources.md 2: observed server-tool request counts remain measurements.
@@ -207,6 +306,7 @@ it('preserves documented server-tool request counts', () => {
   const line = JSON.stringify({
     type: 'assistant',
     uuid: 'record-1',
+    sessionId: 'session-1',
     timestamp: '2024-01-01T00:00:00Z',
     message: {
       id: 'message-1',

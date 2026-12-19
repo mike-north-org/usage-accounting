@@ -1,8 +1,9 @@
 /** End-to-end evidence accounting with the public in-memory adapters. */
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import fc from 'fast-check';
 import {
   createBooks,
+  Decimal,
   activityId,
   costObjectId,
   instant,
@@ -15,13 +16,14 @@ import {
   MemoryIdentityIndex,
   MemoryLedger,
 } from '@usage-accounting/core/testing';
-import { readLines, registerMeters } from '../src/index.js';
+import { parseLine, readLines, registerMeters } from '../src/index.js';
 
 /** Synthetic evidence with deterministic identities and deliberately simple counts. */
 function line(id: number): string {
   return JSON.stringify({
     type: 'assistant',
     uuid: `record-${String(id)}`,
+    sessionId: 'session-1',
     timestamp: '2024-01-01T00:00:00Z',
     message: {
       id: `message-${String(id)}`,
@@ -52,6 +54,7 @@ function fixture() {
   });
   return {
     books,
+    ledger,
     directory,
     source: books.source({
       sources: [sourceId('claude-code:session-log')],
@@ -80,6 +83,108 @@ it('reports hand-calculated totals for two distinct messages and a replay', asyn
   });
 });
 
+// sources.md 1: public parser output is a complete, replayable record input.
+it('replays an input recorded directly from the public parser', async () => {
+  const { source } = fixture();
+  const row = line(1).replace(
+    '"model":"model-a"',
+    '"model":"model-a","stop_reason":"end_turn"',
+  );
+  const parsed = parseLine(row);
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  expect(parsed.input.facts.evidenceRank).toBe(1);
+  await source.record(parsed.input);
+  expect(await readLines([row], source)).toMatchObject({ superseded: 1 });
+});
+
+// core.md 5.3: completing a pending claim may return the prior intent as created.
+it('corrects a recovered pending intent with the incoming better observation', async () => {
+  const { ledger, source } = fixture();
+  const append = ledger.appendIfAbsent.bind(ledger);
+  vi.spyOn(ledger, 'appendIfAbsent')
+    .mockRejectedValueOnce(new Error('append failed'))
+    .mockImplementation(append);
+  const partial = line(1);
+  const complete = partial
+    .replace('"model":"model-a"', '"model":"model-a","stop_reason":"end_turn"')
+    .replace('"output_tokens":3', '"output_tokens":7');
+  await expect(readLines([partial], source)).rejects.toThrow('append failed');
+  expect(await readLines([complete], source)).toMatchObject({ recorded: 1 });
+  const lineView = await source.line(activityId('claude-code:message-1'));
+  expect(
+    lineView?.facts.measurements
+      .find((q) => q.meter === 'model-usage:output-tokens')
+      ?.value.toString(),
+  ).toBe('7');
+});
+
+// core.md 6.1: a delayed correction must not reuse the key of a later revision.
+it('survives a delayed correction after another copy already wins', async () => {
+  const { source } = fixture();
+  const base = line(1).replace('"output_tokens":3', '"output_tokens":1');
+  const middle = base
+    .replace('"output_tokens":1', '"output_tokens":5')
+    .replace('record-1', 'record-2');
+  const high = base
+    .replace('"output_tokens":1', '"output_tokens":9')
+    .replace('record-1', 'record-3');
+  await readLines([base], source);
+  let release: () => void = () => {};
+  let reached: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const ready = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  const paused = {
+    ...source,
+    correct: async (input: Parameters<typeof source.correct>[0]) => {
+      reached();
+      await gate;
+      return source.correct(input);
+    },
+  };
+  const pending = readLines([high], paused);
+  await ready;
+  await readLines([middle], source);
+  await readLines([high], source);
+  release();
+  await expect(pending).resolves.toMatchObject({ superseded: 1 });
+});
+
+// sources.md pricing hand-off: composer prices creation and replacement at event time.
+it('persists composer-priced facts for creation and correction', async () => {
+  const { source } = fixture();
+  const price = {
+    kind: 'priced' as const,
+    amounts: [
+      {
+        amount: Decimal.parse('2'),
+        currency: 'USD',
+        basis: 'estimate' as const,
+      },
+    ],
+  };
+  const sink = {
+    ...source,
+    record: (input: Parameters<typeof source.record>[0]) =>
+      source.record({ ...input, facts: { ...input.facts, cost: price } }),
+    correct: (input: Parameters<typeof source.correct>[0]) =>
+      source.correct({ ...input, facts: { ...input.facts, cost: price } }),
+  };
+  const partial = line(1);
+  const complete = partial.replace(
+    '"model":"model-a"',
+    '"model":"model-a","stop_reason":"end_turn"',
+  );
+  await readLines([partial], sink);
+  await readLines([complete, partial], sink);
+  const effective = await source.line(activityId('claude-code:message-1'));
+  expect(effective?.facts.cost).toEqual(price);
+  expect(effective?.revision).toBe(1);
+});
+
 // sources.md 2: server-tool measurements use request meters and are replay-safe.
 it('reports tool request totals alongside token totals', async () => {
   const { books, source } = fixture();
@@ -102,6 +207,19 @@ it('reports tool request totals alongside token totals', async () => {
   });
 });
 
+// sources.md privacy checklist: unsafe metadata cannot become persisted facts or hints.
+it('does not persist content disguised as metadata', async () => {
+  const { source, books } = fixture();
+  const unsafe = line(1).replace(
+    '"model":"model-a"',
+    '"model":"secret text\\nmore text"',
+  );
+  expect(await readLines([unsafe], source)).toMatchObject({
+    skipped: { 'unsafe-identifier': 1 },
+  });
+  expect(await books.lines(await books.cut())).toEqual([]);
+});
+
 // sources.md 2: differing first-observation hints are reported, not reassigned.
 it('counts differing attribution hints without reassigning', async () => {
   const a = fixture();
@@ -120,12 +238,187 @@ it('counts differing attribution hints without reassigning', async () => {
   const withoutHint = line(1);
   const withHint = withoutHint.replace(
     '"type":"assistant"',
-    '"type":"assistant","sessionId":"session-1"',
+    '"type":"assistant","gitBranch":"branch-a"',
   );
   const first = await readLines([withoutHint, withHint], a.source);
   const second = await readLines([withHint, withoutHint], b.source);
   expect(first).toMatchObject({ conflictingHints: 1 });
   expect(second).toMatchObject({ conflictingHints: 1 });
+  const id = activityId('claude-code:message-1');
+  expect((await a.source.line(id))?.facts).toEqual(
+    (await b.source.line(id))?.facts,
+  );
+  for (const setup of [a, b])
+    await setup.books.assign({
+      lineId: id,
+      assignmentId: 'assign-1',
+      costObject: target,
+    });
+  for (const setup of [a, b]) {
+    const report = await setup.books.report(await setup.books.cut(), {
+      asOf: instant('2024-01-01T01:00:00Z'),
+    });
+    expect(report.suspense.lines).toBe(0);
+    expect(report.objects[0]?.id).toBe(target);
+    expect(report.objects[0]?.direct.lines).toBe(1);
+    expect(
+      report.objects[0]?.direct.quantities
+        .find((q) => q.meter === 'model-usage:input-tokens')
+        ?.value.toString(),
+    ).toBe('10');
+  }
+});
+
+// sources.md 1: resolution instant is a posting input and conflicts name the activity.
+it('reports the activity when the resolution instant changes', async () => {
+  const { source } = fixture();
+  const first = line(1);
+  const later = first.replace('2024-01-01T00:00:00Z', '2024-01-01T01:00:00Z');
+  const result = await readLines([first, later], source);
+  expect(result.conflictingHints).toBe(1);
+  expect(result.conflictingActivities).toEqual(['claude-code:message-1']);
+});
+
+// sources.md 1: event-time conflicts retain their first posting until reassigned.
+it('converges after assignment when equal hints resolve at different times', async () => {
+  const a = fixture();
+  const b = fixture();
+  const one = costObjectId('project:one');
+  const two = costObjectId('project:two');
+  for (const setup of [a, b]) {
+    await setup.directory.create(one);
+    await setup.directory.create(two);
+    await setup.directory.mapHint(
+      'claude-code:session',
+      'session-1',
+      one,
+      instant('2023-01-01T00:00:00Z'),
+      instant('2024-01-01T00:30:00Z'),
+    );
+    await setup.directory.mapHint(
+      'claude-code:session',
+      'session-1',
+      two,
+      instant('2024-01-01T00:30:00Z'),
+      instant('2025-01-01T00:00:00Z'),
+    );
+  }
+  const early = line(1);
+  const late = early.replace('2024-01-01T00:00:00Z', '2024-01-01T01:00:00Z');
+  await readLines([early], a.source);
+  expect(await readLines([late], a.source)).toMatchObject({
+    conflictingHints: 1,
+    conflictingActivities: ['claude-code:message-1'],
+  });
+  await readLines([late], b.source);
+  expect(await readLines([early], b.source)).toMatchObject({
+    conflictingHints: 1,
+    conflictingActivities: ['claude-code:message-1'],
+  });
+  const id = activityId('claude-code:message-1');
+  expect((await a.source.line(id))?.destination).toEqual({
+    kind: 'cost-object',
+    id: one,
+  });
+  expect((await b.source.line(id))?.destination).toEqual({
+    kind: 'cost-object',
+    id: two,
+  });
+  expect((await a.source.line(id))?.facts).toEqual(
+    (await b.source.line(id))?.facts,
+  );
+  for (const setup of [a, b])
+    await setup.books.assign({
+      lineId: id,
+      assignmentId: 'assign-1',
+      costObject: one,
+    });
+  const asOf = instant('2024-01-01T02:00:00Z');
+  const left = await a.books.report(await a.books.cut(), { asOf });
+  expect(left).toEqual(await b.books.report(await b.books.cut(), { asOf }));
+  expect(left.objects[0]?.id).toBe(one);
+  expect(left.objects[0]?.direct.lines).toBe(1);
+  expect(
+    left.objects[0]?.direct.quantities
+      .find((q) => q.meter === 'model-usage:input-tokens')
+      ?.value.toString(),
+  ).toBe('10');
+});
+
+// sources.md 1: conflicting posting inputs retain first attribution until composer assignment.
+it('converges after the composer assigns conflicting copies in either order', async () => {
+  const a = fixture();
+  const b = fixture();
+  const one = costObjectId('project:one');
+  const two = costObjectId('project:two');
+  for (const setup of [a, b]) {
+    await setup.directory.create(one);
+    await setup.directory.create(two);
+    await setup.directory.mapHint(
+      'claude-code:session',
+      'session-1',
+      one,
+      instant('2023-01-01T00:00:00Z'),
+      instant('2025-01-01T00:00:00Z'),
+    );
+    await setup.directory.mapHint(
+      'claude-code:session',
+      'session-2',
+      two,
+      instant('2023-01-01T00:00:00Z'),
+      instant('2025-01-01T00:00:00Z'),
+    );
+  }
+  const first = line(1);
+  const second = first.replace('session-1', 'session-2');
+  await readLines([first], a.source);
+  expect(await readLines([second, first], a.source)).toMatchObject({
+    conflictingHints: 1,
+    conflictingActivities: ['claude-code:message-1'],
+  });
+  await readLines([second], b.source);
+  expect(await readLines([first, second], b.source)).toMatchObject({
+    conflictingHints: 1,
+    conflictingActivities: ['claude-code:message-1'],
+  });
+  const id = activityId('claude-code:message-1');
+  expect((await a.source.line(id))?.destination).toEqual({
+    kind: 'cost-object',
+    id: one,
+  });
+  expect((await b.source.line(id))?.destination).toEqual({
+    kind: 'cost-object',
+    id: two,
+  });
+  expect((await a.source.line(id))?.facts).toEqual(
+    (await b.source.line(id))?.facts,
+  );
+  for (const setup of [a, b])
+    await setup.books.assign({
+      lineId: id,
+      assignmentId: 'assign-1',
+      costObject: one,
+    });
+  const asOf = instant('2024-01-01T01:00:00Z');
+  const left = await a.books.report(await a.books.cut(), { asOf });
+  const right = await b.books.report(await b.books.cut(), { asOf });
+  expect(left).toEqual(right);
+  expect(left.suspense.lines).toBe(0);
+  expect(left.objects.map((entry) => entry.id)).toEqual([one]);
+  expect(left.objects[0]?.direct.lines).toBe(1);
+  expect(
+    Object.fromEntries(
+      (left.objects[0]?.direct.quantities ?? []).map((q) => [
+        q.meter,
+        q.value.toString(),
+      ]),
+    ),
+  ).toEqual({
+    'model-usage:input-tokens': '10',
+    'model-usage:output-tokens': '3',
+    'model-usage:cache-read-input-tokens': '2',
+    'model-usage:cache-creation-input-tokens': '4',
+  });
 });
 
 // sources.md 2: identical copies resolve the same first-observation hints.
@@ -143,19 +436,34 @@ it('keeps attribution stable when identical copies are replayed in overlapping c
       instant('2025-01-01T00:00:00Z'),
     );
   }
-  const observation = line(1).replace(
-    '"type":"assistant"',
-    '"type":"assistant","sessionId":"session-1"',
-  );
+  const observation = line(1);
   const one = await readLines([observation], a.source);
   const replay = await readLines([observation, observation], a.source);
   await readLines([observation, observation, observation], b.source);
   expect(one.conflictingHints).toBe(0);
   expect(replay).toMatchObject({ superseded: 2, conflictingHints: 0 });
   const asOf = instant('2024-01-01T01:00:00Z');
-  expect(await a.books.report(await a.books.cut(), { asOf })).toEqual(
-    await b.books.report(await b.books.cut(), { asOf }),
-  );
+  const left = await a.books.report(await a.books.cut(), { asOf });
+  const right = await b.books.report(await b.books.cut(), { asOf });
+  expect(left).toEqual(right);
+  for (const report of [left, right]) {
+    expect(report.suspense.lines).toBe(0);
+    expect(report.objects.map((entry) => entry.id)).toEqual([target]);
+    expect(report.objects[0]?.direct.lines).toBe(1);
+    expect(
+      Object.fromEntries(
+        (report.objects[0]?.direct.quantities ?? []).map((q) => [
+          q.meter,
+          q.value.toString(),
+        ]),
+      ),
+    ).toEqual({
+      'model-usage:input-tokens': '10',
+      'model-usage:output-tokens': '3',
+      'model-usage:cache-read-input-tokens': '2',
+      'model-usage:cache-creation-input-tokens': '4',
+    });
+  }
 });
 
 // sources.md 1: replay and reversal leave effective reports unchanged.
@@ -193,6 +501,69 @@ it('does not change totals when observations of one message arrive in reverse or
   );
 });
 
+// sources.md 2: equal output, total and UUID must still resolve differing measurements.
+it('breaks completeness ties by the full measurement tuple across chunks', async () => {
+  const first = line(1).replace(
+    '"cache_read_input_tokens":2',
+    '"cache_read_input_tokens":2',
+  );
+  const second = first
+    .replace('"input_tokens":10', '"input_tokens":9')
+    .replace('"cache_read_input_tokens":2', '"cache_read_input_tokens":3');
+  const a = fixture();
+  const b = fixture();
+  await readLines([first], a.source);
+  await readLines([second], a.source);
+  await readLines([second, first], b.source);
+  const asOf = instant('2024-01-01T01:00:00Z');
+  const report = await a.books.report(await a.books.cut(), { asOf });
+  expect(report).toEqual(await b.books.report(await b.books.cut(), { asOf }));
+  expect(
+    Object.fromEntries(
+      report.suspense.quantities.map((q) => [q.meter, q.value.toString()]),
+    ),
+  ).toMatchObject({
+    'model-usage:input-tokens': '9',
+    'model-usage:cache-read-input-tokens': '3',
+  });
+});
+
+// sources.md 2: tool counts participate in the complete measurement tuple.
+it('breaks tied token counts by the tool measurement', async () => {
+  const a = fixture();
+  const b = fixture();
+  const one = line(1).replace(
+    '"input_tokens":10',
+    '"server_tool_use":{"web_search_requests":1,"web_fetch_requests":0},"input_tokens":10',
+  );
+  const two = one.replace('"web_search_requests":1', '"web_search_requests":2');
+  await readLines([one, two], a.source);
+  await readLines([two, one], b.source);
+  const asOf = instant('2024-01-01T01:00:00Z');
+  const left = await a.books.report(await a.books.cut(), { asOf });
+  expect(left).toEqual(await b.books.report(await b.books.cut(), { asOf }));
+  expect(
+    left.suspense.quantities
+      .find((q) => q.meter === 'model-usage:web-search-requests')
+      ?.value.toString(),
+  ).toBe('2');
+});
+
+// sources.md 1: ties in native ordering cannot leave different effective facts.
+it('converges when tied measurements and UUID carry different fact fields', async () => {
+  const a = fixture();
+  const b = fixture();
+  const first = line(1);
+  const second = first.replace('"model":"model-a"', '"model":"model-b"');
+  await readLines([first, second], a.source);
+  await readLines([second, first], b.source);
+  const id = activityId('claude-code:message-1');
+  expect((await a.source.line(id))?.facts).toEqual(
+    (await b.source.line(id))?.facts,
+  );
+  expect((await a.source.line(id))?.facts.dimensions.model).toBe('model-b');
+});
+
 // sources.md 2: the most complete observation wins in any permutation.
 it('converges on the complete observation in either order', async () => {
   await fc.assert(
@@ -224,6 +595,7 @@ it('selects the highest observation across permutations', async () => {
     JSON.stringify({
       type: 'assistant',
       uuid,
+      sessionId: 'session-1',
       timestamp: '2024-01-01T00:00:00Z',
       message: {
         id: 'message-1',

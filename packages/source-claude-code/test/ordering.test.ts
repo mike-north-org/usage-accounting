@@ -24,6 +24,13 @@ it('uses each ordering key only after the preceding keys tie', () => {
   ).toBeGreaterThan(0);
 });
 
+// sources.md 2: output takes precedence over total when they disagree.
+it('prefers higher output even when the other observation has higher total', () => {
+  const a = { complete: true, output: 4, total: 5n, uuid: 'record-a' };
+  const b = { complete: true, output: 3, total: 100n, uuid: 'record-z' };
+  expect(compareObservations(a, b)).toBeGreaterThan(0);
+});
+
 // sources.md 2: the comparison has the antisymmetry needed for order independence.
 it('compares in opposite directions consistently', () => {
   const observation = fc.record({

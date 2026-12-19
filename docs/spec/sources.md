@@ -28,11 +28,13 @@ conversation text, prompts, file contents and command lines never enter the
 ledger. A reader records unknown cost and funding, and does not select a cost
 object. The composer's resolver interprets hints.
 
-Core keeps the first facts and hints recorded for an ID (core.md 5.3). A source
-format with multiple conflicting representations of the same native ID needs a
-deterministic reconciliation contract before a reader can promise identical
-results in every arrival order. A skip must be visible to the caller and must
-not be mistaken for complete coverage.
+After any set of reads, in any order or chunking, effective facts converge to
+the highest-ranked observation. Attribution converges when copies agree on
+every posting input: hint values and resolution instant. Conflicts retain the
+first posting and are counted and named in the reader result so the composer
+can reassign them. Revision history is not part of this contract; convergence
+applies to effective facts and reports at a cut covering all reads. A skip is
+visible to the caller and must not be mistaken for complete coverage.
 
 ### Pricing hand-off
 
@@ -42,7 +44,9 @@ depend on vendor or pricing packages. The composer prices each record input
 before calling `source.record`, applying the card version in effect. This keeps
 pricing in one party and permits rate-card changes without changing readers.
 The same hand-off applies before `source.correct`; the composer supplies a
-record-and-correct sink that prices replacement facts as well.
+record-and-correct sink that prices replacement facts as well. Card selection
+uses the observation's `occurredAt`, not the read or correction time; pricing
+the same command again must give the same facts and card version.
 
 ### Review checklist
 
@@ -93,12 +97,21 @@ then output-token count, then total-token count, then native record UUID, each
 with the larger value preferred. The first observation is recorded. A later
 higher-ranked observation corrects the facts; a lower or equal observation is
 counted as superseded. Corrections preserve the first posting. Session hints
-are expected to be shared by copies; project and branch hints are taken from
+are required: absent session IDs are skipped as `missing-session`. Project and branch hints are taken from
 the first observation only. Disagreeing hints are counted as conflicting hints;
 the reader cannot reattribute a line.
-The evidence reference stores the ordering tuple and a fingerprint of the
-first hint values, so subsequent reads can compare observations without
-placing project or branch values in facts. The integer evidence rank is 0 for
+After equal completion, output and total counts, the complete validated
+measurement tuple is compared in meter-ID order, then the native UUID. Total
+tokens are input plus output plus aggregate cache-read and cache-write tokens;
+cache-lifetime subsets are not added again. This breaks ties between differing
+measurements before considering UUID. If those keys still tie but event time or
+model differ, compare the canonical event-time-and-dimensions tuple last; this
+ensures the effective facts also converge for conflicting copies of one UUID.
+The measurement tuple is encoded as JSON pairs of meter ID and canonical decimal
+string sorted by meter ID; the resulting strings compare lexically.
+The evidence reference stores the winning ordering tuple. A scoped alias stores
+a fingerprint of the first posting inputs, so subsequent reads can compare
+observations without placing project or branch values in facts. The integer evidence rank is 0 for
 partial and 1 for completed observations. Equal ranks are allowed by core;
 the full tuple breaks ties before a correction is issued. On a concurrent
 revision conflict the reader re-reads the line and repeats the comparison.
@@ -127,6 +140,11 @@ Unrecognized top-level assistant record fields are currently counted as
 `unknown-record-field`. This conservative behavior can skip records containing
 additional local metadata and must be accounted for when assessing coverage.
 Unrecognized message fields are counted as `unknown-message-field`.
+Emitted identifiers are bounded ASCII identifier strings; project paths and
+branch names also pass restricted path and ref syntax. Unsafe metadata is
+skipped as `unsafe-identifier`. Measurements require canonical nonnegative
+integer JSON literals; fractional or exponent notation is skipped rather than
+being rounded by the runtime. Unknown or malformed stop markers are skipped.
 
 ## 3. Codex local sessions
 

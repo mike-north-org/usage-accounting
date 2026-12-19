@@ -31,7 +31,44 @@ export interface ObservationOrder {
   readonly complete: boolean;
   readonly output: number;
   readonly total: bigint;
+  readonly measurementKey?: string;
+  readonly factKey?: string;
   readonly uuid: string;
+}
+
+/** Restrict provider identifiers to short, single-token ASCII values. */
+function identifier(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 128 &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)
+  );
+}
+
+/** A project path is an absolute path made of unambiguous identifier segments. */
+function projectPath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 1024 &&
+    /^\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/?)+$/.test(value) &&
+    !value.split('/').some((part) => part === '.' || part === '..')
+  );
+}
+
+/** Branch hints admit only bounded ref-like identifiers, without Git's reserved sequences. */
+function branchName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 255 &&
+    /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value) &&
+    !value.includes('..') &&
+    !value.includes('//') &&
+    !value.endsWith('/') &&
+    !value.endsWith('.') &&
+    !value
+      .split('/')
+      .some((part) => part.startsWith('.') || part.endsWith('.lock'))
+  );
 }
 
 /** Compare observations without depending on the order in which they were read. */
@@ -42,7 +79,13 @@ export function compareObservations(
   if (a.complete !== b.complete) return a.complete ? 1 : -1;
   if (a.output !== b.output) return a.output > b.output ? 1 : -1;
   if (a.total !== b.total) return a.total > b.total ? 1 : -1;
-  return a.uuid === b.uuid ? 0 : a.uuid > b.uuid ? 1 : -1;
+  const am = a.measurementKey ?? '';
+  const bm = b.measurementKey ?? '';
+  if (am !== bm) return am > bm ? 1 : -1;
+  if (a.uuid !== b.uuid) return a.uuid > b.uuid ? 1 : -1;
+  const af = a.factKey ?? '';
+  const bf = b.factKey ?? '';
+  return af === bf ? 0 : af > bf ? 1 : -1;
 }
 
 /** Counts observations sent to core and records that could not be interpreted. */
@@ -50,56 +93,93 @@ export interface ReadSummary {
   recorded: number;
   superseded: number;
   conflictingHints: number;
+  conflictingActivities: string[];
   skipped: Record<string, number>;
 }
 
 /** The sink may wrap core so the composer can price both records and corrections. */
-export type RecordSink = Pick<SourceContext, 'record'> &
-  Partial<Pick<SourceContext, 'correct' | 'line'>>;
+export type RecordSink = Pick<SourceContext, 'record' | 'correct' | 'line'>;
 
 /** The first hints are fingerprinted to compare copies without storing their values in facts. */
 function hintFingerprint(hints: RecordInput['hints']): string {
-  const values = hints.map(({ kind, value }) => [kind, value]);
+  const values = hints.map(({ kind, value, at }) => [kind, value, at]);
   return createHash('sha256').update(JSON.stringify(values)).digest('hex');
 }
 
-/** Evidence carries the winner's ordering tuple and the original hint fingerprint. */
-function evidenceRef(order: ObservationOrder, firstHints: string): string {
+/** Canonical meter-ordered facts break ties without depending on read order. */
+function measurementKey(
+  measurements: RecordInput['facts']['measurements'],
+): string {
+  return JSON.stringify(
+    measurements
+      .map(({ meter, value }) => [meter, value.toString()])
+      .sort(([a], [b]) => (a === b ? 0 : String(a) < String(b) ? -1 : 1)),
+  );
+}
+
+/** Evidence carries only the winning observation's ordering tuple. */
+function evidenceRef(order: ObservationOrder): string {
   return JSON.stringify({
+    version: 1,
     uuid: order.uuid,
     complete: order.complete,
     output: order.output,
     total: order.total.toString(),
-    firstHints,
+    measurementKey: order.measurementKey,
+    factKey: order.factKey,
   });
 }
 
 /** Recover reader-owned comparison data from an effective core line. */
-function readEvidence(ref: string): {
-  order: ObservationOrder;
-  firstHints: string;
-} {
+function readEvidence(ref: string): ObservationOrder {
   const data = JSON.parse(ref) as {
+    version: number;
     uuid: string;
     complete: boolean;
     output: number;
     total: string;
-    firstHints: string;
+    measurementKey?: string;
+    factKey?: string;
   };
+  if (data.version !== 1)
+    throw new Error('Unsupported observation evidence version');
   return {
-    order: {
-      uuid: data.uuid,
-      complete: data.complete,
-      output: data.output,
-      total: BigInt(data.total),
-    },
-    firstHints: data.firstHints,
+    uuid: data.uuid,
+    complete: data.complete,
+    output: data.output,
+    total: BigInt(data.total),
+    ...(data.measurementKey === undefined
+      ? {}
+      : { measurementKey: data.measurementKey }),
+    ...(data.factKey === undefined ? {} : { factKey: data.factKey }),
   };
+}
+
+/** The original posting fingerprint is a scoped alias, independent of facts. */
+function postingAlias(
+  id: string,
+  hints: RecordInput['hints'],
+): ReturnType<typeof activityId> {
+  return activityId(
+    `claude-code:posting/${id.slice('claude-code:'.length)}/${hintFingerprint(hints)}`,
+  );
 }
 
 /** Declare the measurements needed by this source to the composer's registry. */
 export function registerMeters(registry: MeterRegistry): void {
-  for (const meter of meters) registry.register(meter);
+  const emitted = new Set<MeterId>([
+    names.input,
+    names.output,
+    names.cacheRead,
+    names.cacheWrite,
+    names.cacheWrite5m,
+    names.cacheWrite1h,
+    names.webSearch,
+    names.webFetch,
+  ]);
+  for (const meter of meters) {
+    if (emitted.has(meter.id)) registry.register(meter);
+  }
 }
 
 /** Feed lines to core; I/O and accounting failures propagate to the caller. */
@@ -107,10 +187,24 @@ export async function readLines(
   lines: Iterable<string> | AsyncIterable<string>,
   source: RecordSink,
 ): Promise<ReadSummary> {
+  // Runtime consumers can pass an incomplete sink despite the TypeScript contract.
+  const candidate: unknown = source;
+  if (
+    !candidate ||
+    typeof candidate !== 'object' ||
+    !('record' in candidate) ||
+    typeof candidate.record !== 'function' ||
+    !('correct' in candidate) ||
+    typeof candidate.correct !== 'function' ||
+    !('line' in candidate) ||
+    typeof candidate.line !== 'function'
+  )
+    throw new TypeError('A correction-capable source is required');
   const result: ReadSummary = {
     recorded: 0,
     superseded: 0,
     conflictingHints: 0,
+    conflictingActivities: [],
     skipped: {},
   };
   for await (const line of lines) {
@@ -119,52 +213,68 @@ export async function readLines(
       result.skipped[parsed.reason] = (result.skipped[parsed.reason] ?? 0) + 1;
       continue;
     }
-    const fingerprint = hintFingerprint(parsed.input.hints);
+    const order = {
+      ...parsed.order,
+      measurementKey: measurementKey(parsed.input.facts.measurements),
+      factKey: JSON.stringify([
+        parsed.input.facts.occurredAt,
+        parsed.input.facts.dimensions,
+      ]),
+    };
+    const fingerprint = postingAlias(parsed.input.id, parsed.input.hints);
     const facts = {
       ...parsed.input.facts,
       evidenceRank: parsed.order.complete ? 1 : 0,
       evidence: [
         {
           source: sourceId('claude-code:session-log'),
-          ref: evidenceRef(parsed.order, fingerprint),
+          ref: evidenceRef(order),
         },
       ],
     };
     const outcome = await source.record({ ...parsed.input, facts });
     if (outcome.status === 'ambiguous')
       throw new Error('Ambiguous activity identity');
-    if (outcome.status === 'created') {
-      result.recorded++;
-      continue;
-    }
     let current = outcome.line;
+    let conflictCounted = false;
     for (;;) {
       const ref = current.facts.evidence[0]?.ref;
       if (!ref) throw new Error('Missing observation evidence');
       const previous = readEvidence(ref);
-      if (previous.firstHints !== fingerprint) result.conflictingHints++;
-      if (compareObservations(parsed.order, previous.order) <= 0) {
-        result.superseded++;
+      if (!current.aliases.includes(fingerprint) && !conflictCounted) {
+        result.conflictingHints++;
+        if (!result.conflictingActivities.includes(current.id))
+          result.conflictingActivities.push(current.id);
+        conflictCounted = true;
+      }
+      if (compareObservations(order, previous) <= 0) {
+        if (outcome.status === 'created') result.recorded++;
+        else result.superseded++;
         break;
       }
-      if (!source.correct || !source.line)
-        throw new Error('Correction-capable source required');
       const correctedFacts = {
         ...facts,
         evidence: [
           {
             source: sourceId('claude-code:session-log'),
-            ref: evidenceRef(parsed.order, previous.firstHints),
+            ref: evidenceRef(order),
           },
         ],
       };
+      const revision = current.revision + 1;
       const correctionKey = createHash('sha256')
-        .update(evidenceRef(parsed.order, ''))
+        .update(
+          JSON.stringify(
+            { revision, facts: correctedFacts },
+            (_key, value: unknown) =>
+              typeof value === 'bigint' ? value.toString() : value,
+          ),
+        )
         .digest('hex');
       try {
         await source.correct({
           lineId: current.id,
-          revision: current.revision + 1,
+          revision,
           correctionKey,
           facts: correctedFacts,
         });
@@ -179,7 +289,6 @@ export async function readLines(
         const refreshed = await source.line(current.id);
         if (!refreshed) throw error;
         current = refreshed;
-        if (previous.firstHints !== fingerprint) result.conflictingHints--;
       }
     }
   }
@@ -191,25 +300,51 @@ export async function readFile(
   path: string,
   source: RecordSink,
 ): Promise<ReadSummary> {
-  const lines = createInterface({
-    input: createReadStream(path),
-    crlfDelay: Infinity,
-  });
+  const stream = createReadStream(path);
+  let lines: ReturnType<typeof createInterface> | undefined;
   try {
+    lines = createInterface({ input: stream, crlfDelay: Infinity });
     return await readLines(lines, source);
   } finally {
-    lines.close();
+    lines?.close();
+    stream.destroy();
   }
 }
 
 /** Interpret one JSONL record without copying conversation content. */
 export function parseLine(line: string): ParseResult {
   let value: unknown;
+  let invalidNumber = false;
+  const measurementFields = new Set([
+    'input_tokens',
+    'output_tokens',
+    'cache_read_input_tokens',
+    'cache_creation_input_tokens',
+    'ephemeral_5m_input_tokens',
+    'ephemeral_1h_input_tokens',
+    'web_search_requests',
+    'web_fetch_requests',
+  ]);
   try {
-    value = JSON.parse(line) as unknown;
+    value = JSON.parse(
+      line,
+      (key: string, item: unknown, context?: { source?: string }) => {
+        if (
+          measurementFields.has(key) &&
+          typeof item === 'number' &&
+          (typeof context?.source !== 'string' ||
+            !/^(?:0|[1-9][0-9]*)$/.test(context.source))
+        )
+          invalidNumber = true;
+        return item;
+      },
+    ) as unknown;
   } catch {
     return { kind: 'skip', reason: 'malformed-json' };
   }
+  // The JSON reviver updates this flag while parsing measurement lexemes.
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+  if (invalidNumber) return { kind: 'skip', reason: 'malformed-record' };
   if (!value || typeof value !== 'object' || Array.isArray(value))
     return { kind: 'skip', reason: 'malformed-record' };
   const record = value as Record<string, unknown>;
@@ -236,6 +371,22 @@ export function parseLine(line: string): ParseResult {
   if (!message || typeof message !== 'object' || Array.isArray(message))
     return { kind: 'skip', reason: 'malformed-record' };
   const msg = message as Record<string, unknown>;
+  const stopReasons = [
+    'end_turn',
+    'max_tokens',
+    'stop_sequence',
+    'tool_use',
+    'pause_turn',
+    'refusal',
+    'model_context_window_exceeded',
+  ];
+  if (
+    msg.stop_reason !== undefined &&
+    msg.stop_reason !== null &&
+    (typeof msg.stop_reason !== 'string' ||
+      !stopReasons.includes(msg.stop_reason))
+  )
+    return { kind: 'skip', reason: 'malformed-record' };
   // Content is recognized but never copied to accounting records.
   const messageFields = [
     'id',
@@ -332,8 +483,19 @@ export function parseLine(line: string): ParseResult {
     )
   )
     return { kind: 'skip', reason: 'malformed-record' };
+  if (typeof record.sessionId !== 'string' || record.sessionId.length === 0)
+    return { kind: 'skip', reason: 'missing-session' };
   if (typeof record.uuid !== 'string' || record.uuid.length === 0)
     return { kind: 'skip', reason: 'missing-native-uuid' };
+  if (
+    !identifier(msg.id) ||
+    !identifier(msg.model) ||
+    !identifier(record.uuid) ||
+    !identifier(record.sessionId) ||
+    (record.cwd !== undefined && !projectPath(record.cwd)) ||
+    (record.gitBranch !== undefined && !branchName(record.gitBranch))
+  )
+    return { kind: 'skip', reason: 'unsafe-identifier' };
   try {
     const id = activityId(`claude-code:${msg.id}`);
     const at = instant(record.timestamp);
@@ -348,7 +510,7 @@ export function parseLine(line: string): ParseResult {
           ]
         : [],
     );
-    return {
+    const parsed: Extract<ParseResult, { kind: 'record' }> = {
       kind: 'record',
       order: {
         complete: msg.stop_reason !== undefined && msg.stop_reason !== null,
@@ -389,7 +551,33 @@ export function parseLine(line: string): ParseResult {
           dimensions: { [dimensions.model]: msg.model.normalize('NFC') },
           cost: { kind: 'unknown', reason: 'not priced by source' },
           funding: { kind: 'unknown', reason: 'not observed' },
-          evidenceRank: 0,
+          evidenceRank:
+            msg.stop_reason !== undefined && msg.stop_reason !== null ? 1 : 0,
+        },
+      },
+    };
+    const order = {
+      ...parsed.order,
+      measurementKey: measurementKey(parsed.input.facts.measurements),
+      factKey: JSON.stringify([
+        parsed.input.facts.occurredAt,
+        parsed.input.facts.dimensions,
+      ]),
+    };
+    return {
+      ...parsed,
+      order,
+      input: {
+        ...parsed.input,
+        aliases: [postingAlias(id, hints)],
+        facts: {
+          ...parsed.input.facts,
+          evidence: [
+            {
+              source: sourceId('claude-code:session-log'),
+              ref: evidenceRef(order),
+            },
+          ],
         },
       },
     };

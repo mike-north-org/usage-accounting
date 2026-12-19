@@ -6,14 +6,44 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SourceContext } from '@usage-accounting/core';
+import type { RecordSink } from '../src/index.js';
+
+// sources.md pricing hand-off: reconciliation requires record, correct and line.
+it('requires a correction-capable sink in the public type', () => {
+  const incomplete = { record: () => Promise.reject(new Error('unused')) };
+  // @ts-expect-error A record-only sink cannot reconcile later observations.
+  const sink: RecordSink = incomplete;
+  expect(sink).toBe(incomplete);
+});
+
+// sources.md 1: a malformed sink is rejected before any accounting write.
+it('rejects a record-only sink before recording', async () => {
+  const record = vi.fn();
+  await expect(
+    readLines([], { record } as unknown as RecordSink),
+  ).rejects.toThrow('correction-capable');
+  expect(record).not.toHaveBeenCalled();
+});
 
 // sources.md 1: each line is recorded or counted with a reason.
 it('counts skipped lines and submits each observation', async () => {
-  const record = vi.fn().mockResolvedValue({ status: 'created' });
-  const source = { record } as unknown as SourceContext;
+  const record = vi
+    .fn()
+    .mockImplementation((input: import('@usage-accounting/core').RecordInput) =>
+      Promise.resolve({
+        status: 'created',
+        line: { facts: input.facts, aliases: input.aliases },
+      }),
+    );
+  const source = {
+    record,
+    correct: () => Promise.reject(new Error('unused')),
+    line: () => Promise.resolve(undefined),
+  } as unknown as SourceContext;
   const valid = JSON.stringify({
     type: 'assistant',
     uuid: 'record-1',
+    sessionId: 'session-1',
     timestamp: '2024-01-01T00:00:00Z',
     message: {
       id: 'message-1',
@@ -30,6 +60,7 @@ it('counts skipped lines and submits each observation', async () => {
     recorded: 2,
     superseded: 0,
     conflictingHints: 0,
+    conflictingActivities: [],
     skipped: { 'malformed-json': 1 },
   });
   expect(record).toHaveBeenCalledTimes(2);
@@ -40,10 +71,13 @@ it('propagates failures from the source handle', async () => {
   const failure = new Error('ledger unavailable');
   const source = {
     record: vi.fn().mockRejectedValue(failure),
+    correct: () => Promise.reject(new Error('unused')),
+    line: () => Promise.resolve(undefined),
   } as unknown as SourceContext;
   const valid = JSON.stringify({
     type: 'assistant',
     uuid: 'record-1',
+    sessionId: 'session-1',
     timestamp: '2024-01-01T00:00:00Z',
     message: {
       id: 'message-1',
@@ -70,6 +104,8 @@ it('allows a composer record sink to price an observation', async () => {
   };
   const received: unknown[] = [];
   const sink = {
+    correct: () => Promise.reject(new Error('unused')),
+    line: () => Promise.resolve(undefined),
     record: (input: import('@usage-accounting/core').RecordInput) => {
       received.push(input.facts.cost);
       return record({
@@ -93,6 +129,7 @@ it('allows a composer record sink to price an observation', async () => {
   const line = JSON.stringify({
     type: 'assistant',
     uuid: 'record-1',
+    sessionId: 'session-1',
     timestamp: '2024-01-01T00:00:00Z',
     message: {
       id: 'message-1',
@@ -118,11 +155,16 @@ it('reads JSONL and reports missing files as errors', async () => {
   try {
     const path = join(directory, 'session.jsonl');
     await writeFile(path, '{\n{"type":"future"}\n');
-    const source = { record: vi.fn() } as unknown as SourceContext;
+    const source = {
+      record: vi.fn(),
+      correct: () => Promise.reject(new Error('unused')),
+      line: () => Promise.resolve(undefined),
+    } as unknown as SourceContext;
     expect(await readFile(path, source)).toEqual({
       recorded: 0,
       superseded: 0,
       conflictingHints: 0,
+      conflictingActivities: [],
       skipped: { 'malformed-json': 1, 'unsupported-type': 1 },
     });
     await expect(
@@ -150,4 +192,17 @@ it('registers the documented meter definitions idempotently', () => {
     unit: 'tokens',
     maxScale: 0,
   });
+});
+
+// sources.md 2: unrelated reasoning meters cannot prevent Claude registration.
+it('does not register model meters the reader cannot emit', () => {
+  const registry = new MeterRegistry();
+  registry.register({
+    id: meterId('model-usage:reasoning-output-tokens'),
+    unit: 'other',
+    maxScale: 0,
+  });
+  expect(() => {
+    registerMeters(registry);
+  }).not.toThrow();
 });
