@@ -3,6 +3,7 @@ import { expect, it } from 'vitest';
 import { Decimal, instant, MeterRegistry } from '@usage-accounting/core';
 import {
   price as corePrice,
+  selectCard,
   validateRateCards,
 } from '@usage-accounting/core/pricing';
 import { meters, names } from '@usage-accounting/vocabulary-model-usage';
@@ -98,6 +99,18 @@ it('prices a standalone web-search request', () => {
     dimensions: { vendor: 'openai', tool: 'web-search' },
     measurements: [{ meter: names.webSearch, value: Decimal.parse('1') }],
   });
+  expect(result.kind).toBe('priced');
+  if (result.kind === 'priced')
+    expect(result.amounts[0]?.amount.toString()).toBe('0.01');
+});
+
+it('prices a standalone call with a detached selected card', () => {
+  const activity = {
+    occurredAt: instant('2026-12-19T12:00:00Z'),
+    dimensions: { vendor: 'openai', tool: 'web-search' },
+    measurements: [{ meter: names.webSearch, value: Decimal.parse('1') }],
+  };
+  const result = price(activity, selectCard([card], activity.occurredAt));
   expect(result.kind).toBe('priced');
   if (result.kind === 'priced')
     expect(result.amounts[0]?.amount.toString()).toBe('0.01');
@@ -568,7 +581,7 @@ it('does not guess a web-search rate without its classification', () => {
     expect(result.reason).toContain(names.webSearch);
 });
 
-it('returns unknown for another absent coding-specific entry', () => {
+it('prices the published coding-specific entry', () => {
   const result = price({
     occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-5.3-codex' },
@@ -578,9 +591,9 @@ it('returns unknown for another absent coding-specific entry', () => {
       { meter: names.output, value: Decimal.parse('300') },
     ],
   });
-  expect(result.kind).toBe('unknown');
-  if (result.kind === 'unknown')
-    expect(result.reason).toContain('gpt-5.3-codex');
+  expect(result.kind).toBe('priced');
+  if (result.kind === 'priced')
+    expect(result.amounts[0]?.amount.toString()).toBe('0.0063');
 });
 
 it('prices the published long-context rates for the general coding entry', () => {

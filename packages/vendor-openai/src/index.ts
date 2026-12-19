@@ -61,6 +61,7 @@ export const card: RateCard = {
         'gpt-5.2',
         'gpt-5.2-pro',
         'gpt-5.1',
+        'gpt-5.3-codex',
       ] as const
     ).flatMap((model) =>
       [names.input, names.output, names.cacheRead].map((meter) => ({
@@ -136,12 +137,14 @@ export const card: RateCard = {
         },
       ]),
     ),
+    // https://developers.openai.com/api/docs/pricing.md#specialized-models, checked 2026-12-19.
     ...(
       [
         ['gpt-5.4-mini', '0.75', '0.075', '4.50'],
         ['gpt-5.4-nano', '0.20', '0.02', '1.25'],
         ['gpt-5.2', '1.75', '0.175', '14'],
         ['gpt-5.1', '1.25', '0.125', '10'],
+        ['gpt-5.3-codex', '1.75', '0.175', '14'],
       ] as const
     ).flatMap(([model, input, cached, output]) =>
       (
@@ -229,7 +232,6 @@ export function price(
   activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
   selected: RateCard = card,
 ): Cost {
-  const isDefault = selected === card;
   try {
     ({ activity, card: selected } = capturePricing(activity, selected));
   } catch (error) {
@@ -244,11 +246,10 @@ export function price(
     throw error;
   }
   if (
-    isDefault &&
     activity.measurements.length === 1 &&
     activity.measurements[0]?.meter === names.webSearch
   )
-    selected = toolCard;
+    selected = { ...selected, required: [names.webSearch] };
   const reasoning = activity.measurements.find(
     (q) => q.meter === names.reasoning,
   );
