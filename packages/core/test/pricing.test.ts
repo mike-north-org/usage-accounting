@@ -44,6 +44,97 @@ const card: RateCard = {
 };
 
 describe('pricing.md section 3', () => {
+  it('enforces disjoint subset totals without requiring an absent breakdown', () => {
+    const first = meterId('vendor-a:first');
+    const second = meterId('vendor-a:second');
+    const constrained = {
+      ...card,
+      subsets: [
+        { parent: input, child: first, disjointGroup: 'parts' },
+        { parent: input, child: second, disjointGroup: 'parts' },
+      ],
+    };
+    const activity = {
+      occurredAt: instant('2026-02-01T00:00:00Z'),
+      dimensions: { model: 'model-a' },
+      measurements: [
+        { meter: input, value: Decimal.parse('10') },
+        { meter: output, value: Decimal.parse('0') },
+      ],
+    };
+    expect(price(activity, constrained).kind).toBe('priced');
+    expect(
+      price(
+        {
+          ...activity,
+          measurements: [
+            ...activity.measurements,
+            { meter: first, value: Decimal.parse('6') },
+            { meter: second, value: Decimal.parse('4') },
+          ],
+        },
+        constrained,
+      ).kind,
+    ).toBe('priced');
+    expect(
+      price(
+        {
+          ...activity,
+          measurements: [
+            ...activity.measurements,
+            { meter: first, value: Decimal.parse('6') },
+            { meter: second, value: Decimal.parse('5') },
+          ],
+        },
+        constrained,
+      ).kind,
+    ).toBe('unknown');
+    expect(
+      price(
+        {
+          ...activity,
+          measurements: [
+            ...activity.measurements,
+            { meter: first, value: Decimal.parse('6') },
+            { meter: second, value: Decimal.parse('3') },
+          ],
+        },
+        constrained,
+      ).kind,
+    ).toBe('unknown');
+  });
+  it('does not treat inherited properties as present constrained dimensions', () => {
+    const cost = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: { model: 'model-a' },
+        measurements: [
+          { meter: input, value: Decimal.parse('1') },
+          { meter: output, value: Decimal.parse('1') },
+        ],
+      },
+      { ...card, dimensionValues: { toString: ['allowed'] } },
+    );
+    expect(cost.kind).toBe('priced');
+  });
+  it('identifies the dimensions of an unpriced measurement', () => {
+    const cost = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: { model: 'example-unknown' },
+        measurements: [
+          { meter: input, value: Decimal.parse('1') },
+          { meter: output, value: Decimal.parse('1') },
+        ],
+      },
+      card,
+    );
+    expect(cost.kind).toBe('unknown');
+    if (cost.kind === 'unknown') {
+      expect(cost.reason).toContain(input);
+      expect(cost.reason).toContain('model=example-unknown');
+    }
+  });
   it('ignores unbilled meters, treats absent optional meters as zero, and chooses the most specific rate', () => {
     const activity = {
       occurredAt: instant('2026-02-01T00:00:00Z'),
@@ -132,6 +223,21 @@ describe('pricing.md section 3', () => {
 });
 
 describe('pricing.md section 2', () => {
+  it('validates constraints and includes them in card identity', () => {
+    const constrained = { ...card, dimensionValues: { tier: ['standard'] } };
+    expect(() => {
+      validateRateCard(constrained);
+    }).not.toThrow();
+    expect(() => {
+      validateRateCard({ ...card, dimensionValues: { tier: [] } });
+    }).toThrow();
+    expect(() => {
+      validateRateCards([
+        constrained,
+        { ...constrained, dimensionValues: { tier: ['other'] } },
+      ]);
+    }).toThrow(/RateCardConflict/);
+  });
   it('rejects changes to the same card identity', () => {
     expect(() => {
       validateRateCards([card, { ...card, currency: 'EUR' }]);
