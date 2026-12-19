@@ -21,10 +21,22 @@ const job = {
 };
 
 describe('workflow job observations', () => {
-  it('leaves an unconfirmed hosted billing class unknown', () => {
+  it('maps documented runner labels to a billing class', () => {
     const result = parseJob(job, context);
     if (result.kind !== 'record') throw new Error('expected record');
-    expect(result.input.facts.dimensions['runner-class']).toBe('unknown');
+    expect(result.input.facts.dimensions['runner-class']).toBe('actions_linux');
+  });
+  it('maps arm and larger labels and rejects unknown or conflicting classes', () => {
+    for (const [labels, expected] of [
+      [['ubuntu-24.04-arm'], 'actions_linux_arm'],
+      [['macos-latest-large'], 'macos_l'],
+      [['custom-runner'], 'unknown'],
+      [['ubuntu-latest', 'windows-latest'], 'unknown'],
+    ] as const) {
+      const result = parseJob({ ...job, labels }, context);
+      if (result.kind !== 'record') throw new Error('expected record');
+      expect(result.input.facts.dimensions['runner-class']).toBe(expected);
+    }
   });
   it('keeps identity stable when a repository is renamed', () => {
     const first = parseJob(job, { ...context, repositoryId: 303 });
@@ -97,7 +109,7 @@ describe('workflow job observations', () => {
     if (result.kind !== 'record') return;
     expect(result.input.facts.dimensions).toMatchObject({
       'runner-vendor': 'buildjet',
-      'runner-class': 'buildjet-2vcpu-ubuntu-2204',
+      'runner-class': 'unknown',
       os: 'linux',
     });
   });

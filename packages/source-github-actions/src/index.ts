@@ -37,8 +37,6 @@ import { dimensions, meters, names } from '@usage-accounting/vocabulary-ci';
 
 /** Request context supplies the repository and the attempt omitted from job records. */
 export interface JobContext {
-  /** Billing SKU independently confirmed for this specific job. */
-  verifiedRunnerClass?: string;
   owner: string;
   repository: string;
   repositoryId: number;
@@ -335,6 +333,47 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
         .filter((x): x is string => typeof x === 'string' && safe(x))
         .sort()
     : [];
+  // https://docs.github.com/en/actions/reference/runners/github-hosted-runners checked 2026-12-19.
+  // https://docs.github.com/en/actions/reference/runners/larger-runners checked 2026-12-19.
+  // Only documented labels identify standard runner billing classes.
+  const standard: Readonly<Record<string, string>> = {
+    'ubuntu-slim': 'actions_linux_slim',
+    'ubuntu-latest': 'actions_linux',
+    'ubuntu-22.04': 'actions_linux',
+    'ubuntu-24.04': 'actions_linux',
+    'ubuntu-26.04': 'actions_linux',
+    'ubuntu-22.04-arm': 'actions_linux_arm',
+    'ubuntu-24.04-arm': 'actions_linux_arm',
+    'ubuntu-26.04-arm': 'actions_linux_arm',
+    'windows-latest': 'actions_windows',
+    'windows-2022': 'actions_windows',
+    'windows-2025': 'actions_windows',
+    'windows-2025-vs2026': 'actions_windows',
+    'windows-11-arm': 'actions_windows_arm',
+    'windows-11-vs2026-arm': 'actions_windows_arm',
+    'macos-latest': 'actions_macos',
+    'macos-15': 'actions_macos',
+    'macos-26': 'actions_macos',
+    'macos-15-intel': 'actions_macos',
+    'macos-26-intel': 'actions_macos',
+    'xcode-27': 'actions_macos',
+    'macos-latest-large': 'macos_l',
+    'macos-15-large': 'macos_l',
+    'macos-26-large': 'macos_l',
+    'macos-latest-xlarge': 'macos_xl',
+    'macos-15-xlarge': 'macos_xl',
+    'macos-26-xlarge': 'macos_xl',
+    'xcode-27-xlarge': 'macos_xl',
+  };
+  const matchedClasses = [
+    ...new Set(
+      labels.flatMap((label) =>
+        Object.hasOwn(standard, label) && standard[label]
+          ? [standard[label]]
+          : [],
+      ),
+    ),
+  ];
   const thirdParty = labels.find((label) =>
     ['buildjet-2vcpu-ubuntu-2204'].includes(label),
   );
@@ -359,7 +398,7 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
     ? 'buildjet'
     : labels.includes('self-hosted')
       ? 'self-hosted'
-      : runnerClass !== 'unknown'
+      : matchedClasses.length === 1
         ? 'github-hosted'
         : 'unknown';
   const os =
@@ -433,13 +472,11 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
       dimensions: {
         [dimensions.runnerVendor]: vendor,
         [dimensions.runnerClass]:
-          vendor === 'github-hosted' &&
-          typeof context.verifiedRunnerClass === 'string' &&
-          safe(context.verifiedRunnerClass)
-            ? context.verifiedRunnerClass
-            : vendor === 'github-hosted'
-              ? 'unknown'
-              : runnerClass,
+          vendor === 'self-hosted' || thirdParty
+            ? 'unknown'
+            : matchedClasses.length === 1
+              ? (matchedClasses[0] ?? 'unknown')
+              : 'unknown',
         [dimensions.os]: os,
       },
       cost: { kind: 'unknown', reason: 'not priced by source' },

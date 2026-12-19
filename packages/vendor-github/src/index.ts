@@ -19,10 +19,7 @@ export const conversion: Conversion = {
   match: { [dimensions.runnerVendor]: 'github-hosted' },
 };
 
-// https://docs.github.com/en/billing/reference/actions-runner-pricing checked 2026-12-18.
-// https://github.blog/jp/2025-12-18-simpler-pricing-and-a-better-experience-for-github-actions/ checked 2026-12-19: revised hosted rates start 2026-01-01.
-// https://github.com/github/docs/blob/260144b4be9758813c339c5d5e3f74733c9a6b19/content/billing/reference/actions-runner-pricing.md checked 2026-12-19: historical larger table.
-// Keys are billing SKUs; a workflow label alone is not proof of a SKU.
+// https://docs.github.com/en/billing/reference/actions-runner-pricing checked 2026-12-19.
 const rates = [
   ['actions_linux_slim', '0.002'],
   ['actions_linux', '0.006'],
@@ -64,8 +61,8 @@ const rates = [
 /** Standard runner list prices, before funding and allowances. */
 export const card: RateCard = {
   id: rateCardId('github:standard-runners'),
-  version: '2026-01-29',
-  effectiveFrom: instant('2026-01-29T00:00:00Z'),
+  version: '2026-12-19',
+  effectiveFrom: instant('2026-12-19T00:00:00Z'),
   currency: 'USD',
   basis: 'list',
   required: [billableMinutes],
@@ -79,21 +76,3 @@ export const card: RateCard = {
     per: Decimal.parse('1'),
   })),
 };
-
-// https://blog.github.com/changelog/2026-01-29-arm64-standard-runners-are-now-available-in-private-repositories/ checked 2026-12-19.
-/** Prior rate rules exclude standard arm runners before their launch. */
-export const cards: readonly RateCard[] = [
-  {
-    ...card,
-    version: '2026-01-01',
-    effectiveFrom: instant('2026-01-01T00:00:00Z'),
-    effectiveTo: card.effectiveFrom,
-    entries: card.entries.filter(
-      (entry) =>
-        !['actions_linux_arm', 'actions_windows_arm'].includes(
-          entry.match[dimensions.runnerClass] ?? '',
-        ),
-    ),
-  },
-  card,
-];
