@@ -172,6 +172,56 @@ identifier must be counted as `missing-native-id`; an ordinal or file offset is
 not a substitute. The observed token-count shape above has not yet established
 such an event ID, so those records are skipped until a stable native ID is known.
 
+An inspection of a local log produced by Codex CLI `0.158.0-alpha.2.1`
+found `turn_id` in `turn_context`, `task_started`, and `task_complete`, but
+not in the `token_count` payload. That observation alone does not establish
+how token-count events relate to turns, especially across incomplete or
+overlapping logs, nor whether `last_token_usage` is a complete turn total.
+No transcript content from that log is included here.
+In that log, turns had multiple token-count observations (13 to 63 in the
+inspected sample). Therefore the most recent `last_token_usage` cannot be
+assumed to represent an entire turn, and recording every observation as a
+separate turn would overcount. A reader needs an explicit baseline and a
+reconciliation rule for cumulative observations.
+
+The provisional implementation associates observations with the latest turn
+context and subtracts the last cumulative snapshot from before that turn.
+It uses the session and turn IDs for identity, and the observation ordinal as
+the rank for corrections. For equal ordinals with conflicting facts, the reader
+compares the four token counts numerically in input, cached input, output,
+reasoning order, then compares model and time metadata to select a deterministic
+effective fact set. This is a tie-break for conflicting evidence, not a guarantee
+that the chosen copy is more accurate.
+The reader requires a session header and an intact baseline; an invalid usage
+snapshot makes a later turn's baseline unknown unless another
+valid snapshot of the same turn restores it. Conflicting posting inputs are
+counted and named for the composer, as specified in section 1; effective facts
+converge by the ordering above.
+The turn-context timestamp is used for the activity and hints, so later usage
+observations do not change the time used for attribution.
+The vendor dimension is the session's `model_provider` string; a missing or
+blank provider is skipped. This is the configured provider identifier and may
+identify a gateway rather than the underlying model vendor.
+`task_complete` and `turn_aborted` end the current context; a token count
+without a subsequent turn context is skipped.
+`task_started` for a different turn also clears any previous turn context.
+If the model changes within one turn, subsequent usage observations for that
+turn are skipped as `model-changed`; its cumulative counts cannot be assigned
+to one model without an additional breakdown.
+In the inspected file, ordinals began at zero and increased by one for every
+record. The reader requires a header ordinal of zero and treats a gap as an
+unknown baseline, counting subsequent usage records as skips.
+An observation whose per-turn delta is zero across all four supported token
+meters is counted as `no-usage`, rather than creating a zero-usage activity.
+
+The provisional canonical namespace is `codex`; the local part is
+`<session-id>/<turn-id>` with each component UTF-8 percent-encoded, including
+literal percent signs and slashes. The evidence source is `codex:session-log`
+and its reference is the same encoded pair. An observation without both native
+identifiers is skipped; the ordinal is used as a completeness rank and never as
+the activity identity. The association between token counts and the latest turn
+context is an interpretation of the observed format, not a documented guarantee.
+
 ## 4. GitHub Actions workflow jobs
 
 The [workflow jobs REST API](https://docs.github.com/en/rest/actions/workflow-jobs)
