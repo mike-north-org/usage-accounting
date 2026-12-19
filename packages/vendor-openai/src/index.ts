@@ -210,10 +210,12 @@ export const card: RateCard = {
   ],
 };
 
-/** Standalone call charges have no token-measurement requirements. */
+/** Standalone call charges have no token-measurement requirements.
+ * https://developers.openai.com/api/docs/pricing.md#built-in-tools, checked 2026-12-19. */
 export const toolCard: RateCard = {
   ...card,
   id: rateCardId('openai:tool-list'),
+  version: '2026-12-19',
   required: [names.webSearch],
   entries: card.entries.filter((entry) => entry.meter === names.webSearch),
   unpriced: [
@@ -230,10 +232,18 @@ export const toolCard: RateCard = {
 /** Refuse a partial total when a measured quantity has no rule in this card. */
 export function price(
   activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
-  selected: RateCard = card,
+  selected?: RateCard,
 ): Cost {
+  const explicit = selected !== undefined;
   try {
-    ({ activity, card: selected } = capturePricing(activity, selected));
+    ({ activity, card: selected } = capturePricing(activity, selected ?? card));
+    if (
+      !explicit &&
+      !Object.hasOwn(activity.dimensions, 'model') &&
+      activity.measurements.length === 1 &&
+      activity.measurements[0]?.meter === names.webSearch
+    )
+      ({ activity, card: selected } = capturePricing(activity, toolCard));
   } catch (error) {
     if (
       error instanceof AccountingError &&
@@ -245,11 +255,6 @@ export function price(
       };
     throw error;
   }
-  if (
-    activity.measurements.length === 1 &&
-    activity.measurements[0]?.meter === names.webSearch
-  )
-    selected = { ...selected, required: [names.webSearch] };
   const reasoning = activity.measurements.find(
     (q) => q.meter === names.reasoning,
   );

@@ -100,8 +100,23 @@ it('prices a standalone web-search request', () => {
     measurements: [{ meter: names.webSearch, value: Decimal.parse('1') }],
   });
   expect(result.kind).toBe('priced');
-  if (result.kind === 'priced')
+  if (result.kind === 'priced') {
     expect(result.amounts[0]?.amount.toString()).toBe('0.01');
+    expect(result.amounts[0]?.rateCard).toEqual({
+      id: toolCard.id,
+      version: toolCard.version,
+    });
+    expect(
+      corePrice(
+        {
+          occurredAt: instant('2026-12-19T12:00:00Z'),
+          dimensions: { vendor: 'openai', tool: 'web-search' },
+          measurements: [{ meter: names.webSearch, value: Decimal.parse('1') }],
+        },
+        toolCard,
+      ),
+    ).toEqual(result);
+  }
 });
 
 it('prices a standalone call with a detached selected card', () => {
@@ -110,10 +125,26 @@ it('prices a standalone call with a detached selected card', () => {
     dimensions: { vendor: 'openai', tool: 'web-search' },
     measurements: [{ meter: names.webSearch, value: Decimal.parse('1') }],
   };
-  const result = price(activity, selectCard([card], activity.occurredAt));
+  const result = price(activity, selectCard([toolCard], activity.occurredAt));
   expect(result.kind).toBe('priced');
   if (result.kind === 'priced')
     expect(result.amounts[0]?.amount.toString()).toBe('0.01');
+});
+
+it('preserves token requirements on an explicitly selected card', () => {
+  const result = price(
+    {
+      occurredAt: instant('2026-12-19T12:00:00Z'),
+      dimensions: {
+        vendor: 'openai',
+        model: 'gpt-6.2-sol',
+        tool: 'web-search',
+      },
+      measurements: [{ meter: names.webSearch, value: Decimal.parse('1') }],
+    },
+    card,
+  );
+  expect(result.kind).toBe('unknown');
 });
 
 it.each([names.cacheWrite, names.cacheWrite5m, names.cacheWrite1h])(
