@@ -4,6 +4,18 @@ export default defineConfig({
   test: {
     projects: [
       { test: { name: 'core', include: ['packages/core/test/**/*.test.ts'] } },
+      {
+        test: {
+          name: 'vocabularies',
+          include: ['packages/vocabulary-*/test/**/*.test.ts'],
+        },
+      },
+      {
+        test: {
+          name: 'source-claude-code',
+          include: ['packages/source-claude-code/test/**/*.test.ts'],
+        },
+      },
       { test: { name: 'scripts', include: ['scripts/test/**/*.test.ts'] } },
     ],
   },

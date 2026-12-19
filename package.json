@@ -5,7 +5,7 @@
   "packageManager": "pnpm@12.28.0",
   "scripts": {
     "build": "pnpm -r build",
-    "typecheck": "pnpm -r typecheck && tsc -p tsconfig.json --noEmit",
+    "typecheck": "pnpm --filter @usage-accounting/core build && pnpm --filter @usage-accounting/vocabulary-model-usage build && pnpm -r typecheck && tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

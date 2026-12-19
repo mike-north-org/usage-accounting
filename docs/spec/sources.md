@@ -1,0 +1,178 @@
+# Evidence source readers
+
+Status: Proposed. Shared vocabulary names are pending confirmation.
+
+Depends on [domain.md](domain.md) and [core.md](core.md).
+
+## 1. Common contract
+
+A reader observes one native source. Its pure parser maps a native record to
+`{ id, aliases?, hints, facts }`, suitable for `source.record`, or to a skip
+with a reason. A separate I/O layer reads files or documented API pages and
+passes parsed observations to a scoped source handle. It returns counts of
+records processed and skipped, broken down by reason. Malformed input and
+unknown record types are skips; unknown fields must not be copied into facts.
+I/O and ledger failures remain errors, rather than being reported as skips.
+The Claude reader reports `recorded` for creations and corrections,
+`superseded` for equal or lower-ranked observations, `conflictingHints` for
+observations whose hint values differ from the first, and `skipped` by reason.
+An observation may be both superseded and have conflicting hints.
+Paths, tokens and fetch functions are supplied by the caller; libraries do not
+read environment variables or choose default home paths.
+
+Identity and evidence references derive from stable native identifiers, never
+the file position, page number, or clock. Duplicate observations must identify
+the same activity across files and replays. Readers emit only identifiers,
+timestamps, measurements, model or runner dimensions and attribution hints;
+conversation text, prompts, file contents and command lines never enter the
+ledger. A reader records unknown cost and funding, and does not select a cost
+object. The composer's resolver interprets hints.
+
+Core keeps the first facts and hints recorded for an ID (core.md 5.3). A source
+format with multiple conflicting representations of the same native ID needs a
+deterministic reconciliation contract before a reader can promise identical
+results in every arrival order. A skip must be visible to the caller and must
+not be mistaken for complete coverage.
+
+### Pricing hand-off
+
+Readers emit measurements and dimensions with cost unknown, reason
+`not priced by source`, and unknown funding. They neither call a pricer nor
+depend on vendor or pricing packages. The composer prices each record input
+before calling `source.record`, applying the card version in effect. This keeps
+pricing in one party and permits rate-card changes without changing readers.
+The same hand-off applies before `source.correct`; the composer supplies a
+record-and-correct sink that prices replacement facts as well.
+
+### Review checklist
+
+- Facts never contain conversation text, prompts, file content or command lines.
+
+### Shared vocabulary
+
+The names in this section are **Proposed, pending confirmation**. The
+`@usage-accounting/vocabulary-model-usage` module declares the integral token
+meters `model-usage:input-tokens`, `model-usage:output-tokens`,
+`model-usage:cache-read-input-tokens`,
+`model-usage:cache-creation-input-tokens`,
+`model-usage:cache-creation-5m-input-tokens`,
+`model-usage:cache-creation-1h-input-tokens` and
+`model-usage:reasoning-output-tokens`. The two lifetime meters are subsets of
+the cache-creation total, not additive to it. Tool request meters
+`model-usage:web-search-requests` and `model-usage:web-fetch-requests` use
+unit `requests` and scale 0. Model dimensions are `vendor`, `model`, and
+`pricing-tier`; `tool` identifies a tool when applicable. Sources and rate
+cards import these names from the vocabulary, not from one another.
+
+The `@usage-accounting/vocabulary-ci` module declares `ci:wall-seconds`, with
+unit `seconds` and scale 0, and dimensions `runner-vendor`, `runner-class`, and
+`repository`. A vocabulary defines names and types only, with no I/O or
+pricing behavior.
+
+## 2. Claude Code local sessions
+
+The local JSONL session format is undocumented and may change. Relevant observed
+fields include the record `type`, `uuid`, `timestamp`, `sessionId`, `cwd`,
+`gitBranch`, and the assistant `message`'s `id`, `model`, and `usage` token
+counts. Content fields are not ledger data. Unknown record types, unrecognized
+fields, and malformed or insufficient usage records are counted as skips. A changed format can reduce
+coverage, which callers must detect from skip counts.
+
+The provisional source namespace is `claude-code`, with source ID
+`claude-code:session-log`. Model-usage vocabulary names are **Proposed, pending
+confirmation**: `model-usage:input-tokens`, `model-usage:output-tokens`,
+`model-usage:cache-read-input-tokens`, and
+`model-usage:cache-creation-input-tokens` are integral token meters.
+The `model` dimension identifies the model. Hints use
+`claude-code:session`, `claude-code:project`, and `claude-code:branch`,
+with the observation time as their event time. Evidence references contain a
+native identifier, never a file path, line number, or transcript content.
+
+Observations of a message are ordered by whether a stop reason is present,
+then output-token count, then total-token count, then native record UUID, each
+with the larger value preferred. The first observation is recorded. A later
+higher-ranked observation corrects the facts; a lower or equal observation is
+counted as superseded. Corrections preserve the first posting. Session hints
+are expected to be shared by copies; project and branch hints are taken from
+the first observation only. Disagreeing hints are counted as conflicting hints;
+the reader cannot reattribute a line.
+The evidence reference stores the ordering tuple and a fingerprint of the
+first hint values, so subsequent reads can compare observations without
+placing project or branch values in facts. The integer evidence rank is 0 for
+partial and 1 for completed observations. Equal ranks are allowed by core;
+the full tuple breaks ties before a correction is issued. On a concurrent
+revision conflict the reader re-reads the line and repeats the comparison.
+The canonical ID is `claude-code:<message.id>`, using the
+native message ID as the local part when it satisfies core's identifier rules;
+an absent or invalid ID is a skip. The evidence reference includes the native
+record UUID and comparison metadata. No file name or position participates in either. An observation
+without a native record UUID is skipped as `missing-native-uuid`, because its
+completeness order cannot be determined.
+
+The preliminary parser also records a consistent `cache_creation` lifetime
+breakdown in `model-usage:cache-creation-5m-input-tokens` and
+`model-usage:cache-creation-1h-input-tokens`. These are subsets of the aggregate
+cache-write meter, not additional consumption. The [API cache documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+describes these lifetime fields and their relationship to the aggregate; local
+log compatibility is not documented. Other unfamiliar usage fields are skipped
+as `unknown-usage-field`. The [message API reference](https://platform.claude.com/docs/en/api/messages/create)
+shows server-tool request counts in API usage; the reader records the recognized
+web search and fetch counts with meters `model-usage:web-search-requests` and
+`model-usage:web-fetch-requests`, unit `requests`, scale 0. The local format's
+relationship to those API fields is not documented. Other observed fields,
+such as `output_tokens_details`, still need representation before the parser
+can claim useful coverage of those records.
+
+Unrecognized top-level assistant record fields are currently counted as
+`unknown-record-field`. This conservative behavior can skip records containing
+additional local metadata and must be accounted for when assessing coverage.
+Unrecognized message fields are counted as `unknown-message-field`.
+
+## 3. Codex local sessions
+
+The local session log format is undocumented and may change. Observed JSONL
+records include `timestamp`, `type`, `ordinal` and `payload`; a token-count
+payload has `type`, `info` and `rate_limits`. The observed `info` contains
+`last_token_usage`, `total_token_usage`, `last_usage_includes_reasoning` and
+`model_context_window`. Usage objects contain `input_tokens`,
+`cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`,
+`reasoning_output_tokens` and `total_tokens`. The reader must establish native
+event identity, model and session context before recording. A position or
+ordinal alone is not a globally scoped native identity. Cumulative totals are
+not independent per-event measurements and must not simply be summed. Unsupported
+or insufficient records are counted as skips. No endpoint is inferred from the
+local format.
+
+The canonical namespace is `codex`. When a usage event has both a
+native session ID and a stable provider event ID, the local part is
+`<session-id>/<event-id>` with each component UTF-8 percent-encoded, including
+literal percent signs and slashes. The evidence source is `codex:session-log`
+and its reference is the same encoded pair. A usage event lacking either native
+identifier must be counted as `missing-native-id`; an ordinal or file offset is
+not a substitute. The observed token-count shape above has not yet established
+such an event ID, so those records are skipped until a stable native ID is known.
+
+## 4. GitHub Actions workflow jobs
+
+The [workflow jobs REST API](https://docs.github.com/en/rest/actions/workflow-jobs)
+documents listing jobs for a run and for a run attempt. A reader uses only
+documented endpoints and follows pagination. The job response fields `id`,
+`run_id`, `status`, `started_at`, `completed_at`, `head_sha`, `head_branch`,
+`runner_id`, and `labels` supply identity, timing and attribution evidence.
+The attempt number, when needed, is request context for the documented
+attempt endpoint rather than an assumed job response field. Repository context
+comes from the request. Incomplete jobs and malformed timestamps are counted
+as skips, not interpreted as zero duration. Runner labels are evidence, not a
+price or a declaration of billability.
+
+The provisional namespace is `github-actions`, and the source ID is
+`github-actions:workflow-jobs`. A completed job uses its API job ID as the
+local part of its activity ID and evidence reference. The shared CI name
+`ci:wall-seconds` (unit `seconds`, scale 0) is **Proposed, pending
+confirmation**. It is the exact difference of the two whole-second timestamps, so
+no measurement is ever rounded; minutes and billable minutes are a vendor's
+derived meters (pricing.md section 4), not the source's. Hints `github-actions:repository`,
+`github-actions:run`, `github-actions:commit`, and `github-actions:branch`
+carry the corresponding request or response identifiers; runner labels are
+dimensions only when they are suitable identifiers. Runner names and job names
+are not ledger fields.

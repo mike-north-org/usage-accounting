@@ -219,6 +219,39 @@ importers:
         specifier: ~6.0.0
         version: 6.0.3
 
+  packages/source-claude-code:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../core
+      '@usage-accounting/vocabulary-model-usage':
+        specifier: workspace:*
+        version: link:../vocabulary-model-usage
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
+  packages/vocabulary-ci:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
+  packages/vocabulary-model-usage:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
 packages:
 
   '@babel/runtime@7.29.20':
