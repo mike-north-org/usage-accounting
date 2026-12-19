@@ -320,6 +320,29 @@ describe('pricing.md section 2', () => {
       ]);
     }).toThrow(/RateCardConflict/);
   });
+  it('rejects an empty dimensional match that conflicts with a rate', () => {
+    expect(() => {
+      validateRateCard({
+        ...card,
+        unpriced: [{ meter: input, reason: 'unavailable', match: {} }],
+      });
+    }).toThrow();
+  });
+
+  it('does not treat inherited properties as supplied dimensions', () => {
+    const result = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: { model: 'model-a' },
+        measurements: [
+          { meter: input, value: Decimal.parse('1') },
+          { meter: output, value: Decimal.parse('1') },
+        ],
+      },
+      { ...card, dimensionValues: { constructor: ['example'] } },
+    );
+    expect(result.kind).toBe('priced');
+  });
   it('applies a conditional unpriced rule only when its dimensions match', () => {
     const limited = {
       ...card,

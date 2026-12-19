@@ -6,13 +6,121 @@ import {
   validateRateCards,
 } from '@usage-accounting/core/pricing';
 import { meters, names } from '@usage-accounting/vocabulary-model-usage';
-import { card, includedIn, price } from '../src/index.js';
+import { card, includedIn, price, toolCard } from '../src/index.js';
 import { meters as vendorMeters } from '../src/index.js';
+
+it('does not return a partial total when the call card sees tokens', () => {
+  const result = corePrice(
+    {
+      occurredAt: instant('2026-12-19T12:00:00Z'),
+      dimensions: {
+        vendor: 'openai',
+        tool: 'web-search',
+        model: 'gpt-6.2-sol',
+      },
+      measurements: [
+        { meter: names.webSearch, value: Decimal.parse('1') },
+        { meter: names.input, value: Decimal.parse('1') },
+      ],
+    },
+    toolCard,
+  );
+  expect(result.kind).toBe('unknown');
+});
+
+it('returns unknown before the current price check date', () => {
+  const result = price({
+    occurredAt: instant('2026-12-18T12:00:00Z'),
+    dimensions: {
+      vendor: 'openai',
+      model: 'gpt-6.2-sol',
+      'pricing-tier': 'example-tier',
+    },
+    measurements: [
+      { meter: names.input, value: Decimal.parse('1') },
+      { meter: names.output, value: Decimal.parse('1') },
+    ],
+  });
+  expect(result.kind).toBe('unknown');
+});
+
+it('returns unknown for an entry absent from the current pricing page', () => {
+  const result = price({
+    occurredAt: instant('2026-12-19T12:00:00Z'),
+    dimensions: { vendor: 'openai', model: 'gpt-5.2-codex' },
+    measurements: [
+      { meter: names.input, value: Decimal.parse('1') },
+      { meter: names.output, value: Decimal.parse('1') },
+    ],
+  });
+  expect(result.kind).toBe('unknown');
+});
+
+it('rejects malformed measurements through the accounting contract', () => {
+  expect(() =>
+    price({
+      occurredAt: instant('2026-12-19T12:00:00Z'),
+      dimensions: {},
+      measurements: {},
+    } as never),
+  ).toThrow(/InvalidActivity/);
+});
+
+it('honors a selected card that explicitly supports a new tier', () => {
+  const selected = {
+    ...card,
+    version: 'test-future',
+    dimensionValues: { 'pricing-tier': ['future-tier'] },
+  };
+  const result = price(
+    {
+      occurredAt: instant('2026-12-19T12:00:00Z'),
+      dimensions: {
+        vendor: 'openai',
+        model: 'gpt-6.2-sol',
+        'pricing-tier': 'future-tier',
+      },
+      measurements: [
+        { meter: names.input, value: Decimal.parse('100') },
+        { meter: names.output, value: Decimal.parse('50') },
+      ],
+    },
+    selected,
+  );
+  expect(result.kind).toBe('priced');
+  if (result.kind === 'priced')
+    expect(result.amounts[0]?.amount.toString()).toBe('0.0007');
+});
+
+it('prices a standalone web-search request', () => {
+  const result = price({
+    occurredAt: instant('2026-12-19T12:00:00Z'),
+    dimensions: { vendor: 'openai', tool: 'web-search' },
+    measurements: [{ meter: names.webSearch, value: Decimal.parse('1') }],
+  });
+  expect(result.kind).toBe('priced');
+  if (result.kind === 'priced')
+    expect(result.amounts[0]?.amount.toString()).toBe('0.01');
+});
+
+it.each([names.cacheWrite, names.cacheWrite5m, names.cacheWrite1h])(
+  'classifies %s as unsupported without an included disposition',
+  (meter) => {
+    expect(Object.hasOwn(includedIn, meter)).toBe(false);
+    expect(
+      card.unpriced?.some((rule) => rule.meter === meter && !rule.match),
+    ).toBe(true);
+    expect(card.entries.some((entry) => entry.meter === meter)).toBe(false);
+    expect(card.unpriced?.find((rule) => rule.meter === meter)?.reason).toBe(
+      'Cache-write pricing is not supported by this card.',
+    );
+  },
+);
 
 it('does not guess an unrecognized tier when applying the card directly', () => {
   const result = corePrice(
     {
-      occurredAt: instant('2026-12-18T12:00:00Z'),
+      occurredAt: instant('2026-12-19T12:00:00Z'),
       dimensions: {
         vendor: 'openai',
         model: 'gpt-6.2-sol',
@@ -31,14 +139,14 @@ it('does not guess an unrecognized tier when applying the card directly', () => 
 });
 
 it.each([
-  ['gpt-5.1-codex', '0.0045'],
-  ['gpt-5-codex', '0.0045'],
-  ['gpt-5.1-codex-max', '0.0045'],
-  ['gpt-5.1-codex-mini', '0.0009'],
-  ['codex-mini-latest', '0.00405'],
-])('prices published token rates for %s', (model, expected) => {
+  'gpt-5.1-codex',
+  'gpt-5-codex',
+  'gpt-5.1-codex-max',
+  'gpt-5.1-codex-mini',
+  'codex-mini-latest',
+])('returns unknown for an absent current entry %s', (model) => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000') },
@@ -46,14 +154,13 @@ it.each([
       { meter: names.output, value: Decimal.parse('300') },
     ],
   });
-  expect(result.kind).toBe('priced');
-  if (result.kind === 'priced')
-    expect(result.amounts[0]?.amount.toString()).toBe(expected);
+  expect(result.kind).toBe('unknown');
+  if (result.kind === 'unknown') expect(result.reason).toContain(model);
 });
 
-it('prices the published token rates for gpt-5.2-codex', () => {
+it('returns unknown for an absent coding-specific entry', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-5.2-codex' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000') },
@@ -61,14 +168,14 @@ it('prices the published token rates for gpt-5.2-codex', () => {
       { meter: names.output, value: Decimal.parse('300') },
     ],
   });
-  expect(result.kind).toBe('priced');
-  if (result.kind === 'priced')
-    expect(result.amounts[0]?.amount.toString()).toBe('0.0063');
+  expect(result.kind).toBe('unknown');
+  if (result.kind === 'unknown')
+    expect(result.reason).toContain('gpt-5.2-codex');
 });
 
 it('prices the published token rates for gpt-5.4-nano', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-5.4-nano' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000') },
@@ -83,7 +190,7 @@ it('prices the published token rates for gpt-5.4-nano', () => {
 
 it('names the missing meter and entry for unknown pricing', () => {
   const activity = {
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'example-model' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1') },
@@ -101,7 +208,7 @@ it('names the missing meter and entry for unknown pricing', () => {
 
 it('prices published input, cached input and output rates for gpt-5.1', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-5.1' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000') },
@@ -119,7 +226,7 @@ it.each(['gpt-5.4-mini', 'gpt-5.2', 'gpt-5.2-pro', 'gpt-5.3-codex'])(
   (model) => {
     const result = corePrice(
       {
-        occurredAt: instant('2026-12-18T12:00:00Z'),
+        occurredAt: instant('2026-12-19T12:00:00Z'),
         dimensions: { vendor: 'openai', model, 'pricing-tier': 'long' },
         measurements: [
           { meter: names.input, value: Decimal.parse('1') },
@@ -134,7 +241,7 @@ it.each(['gpt-5.4-mini', 'gpt-5.2', 'gpt-5.2-pro', 'gpt-5.3-codex'])(
 
 it('prices the published input and output rates for gpt-5.2-pro', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-5.2-pro' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000') },
@@ -150,7 +257,7 @@ it.each(['gpt-5.4-pro', 'gpt-5.5-pro'])(
   'prices published long-context input and output for %s',
   (model) => {
     const result = price({
-      occurredAt: instant('2026-12-18T12:00:00Z'),
+      occurredAt: instant('2026-12-19T12:00:00Z'),
       dimensions: { vendor: 'openai', model, 'pricing-tier': 'long' },
       measurements: [
         { meter: names.input, value: Decimal.parse('1000') },
@@ -167,7 +274,7 @@ it.each(['gpt-5.4-mini', 'gpt-5.2', 'gpt-5.2-pro'])(
   'does not guess a long-context rate for %s',
   (model) => {
     const result = price({
-      occurredAt: instant('2026-12-18T12:00:00Z'),
+      occurredAt: instant('2026-12-19T12:00:00Z'),
       dimensions: { vendor: 'openai', model, 'pricing-tier': 'long' },
       measurements: [
         { meter: names.input, value: Decimal.parse('1') },
@@ -183,7 +290,7 @@ it.each([
   ['gpt-5.2', '15.925'],
 ])('prices the published token rates for %s', (model, expected) => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000000') },
@@ -198,7 +305,7 @@ it.each([
 
 it('prices the published short rates for gpt-5.5', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-5.5' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000') },
@@ -221,7 +328,7 @@ it.each([
   ['gpt-5.6-luna', '1.42'],
 ])('prices the published short rates for %s', (model, expected) => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000000') },
@@ -244,14 +351,17 @@ it('registers the published meter definitions', () => {
 
 it('accounts for every shared meter as a billed quantity or an included subset', () => {
   for (const meter of meters) {
-    expect(
-      card.entries.some((entry) => entry.meter === meter.id) ||
-        Object.hasOwn(includedIn, meter.id) ||
-        card.unpriced?.some(
-          (entry) => entry.meter === meter.id && entry.reason.trim().length > 0,
-        ),
-      meter.id,
-    ).toBe(true);
+    const dispositions = [
+      card.entries.some((entry) => entry.meter === meter.id),
+      Object.hasOwn(includedIn, meter.id),
+      card.unpriced?.some(
+        (entry) =>
+          entry.meter === meter.id &&
+          !entry.match &&
+          entry.reason.trim().length > 0,
+      ) ?? false,
+    ];
+    expect(dispositions.filter(Boolean), meter.id).toHaveLength(1);
   }
 });
 
@@ -264,7 +374,7 @@ it('validates the published card', () => {
 it('prices disjoint cached input and output including reasoning exactly', () => {
   const result = price(
     {
-      occurredAt: instant('2026-12-18T12:00:00Z'),
+      occurredAt: instant('2026-12-19T12:00:00Z'),
       dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
       measurements: [
         { meter: names.input, value: Decimal.parse('1000') },
@@ -283,7 +393,7 @@ it('prices disjoint cached input and output including reasoning exactly', () => 
 it('does not guess an unknown model rate', () => {
   const result = price(
     {
-      occurredAt: instant('2026-12-18T12:00:00Z'),
+      occurredAt: instant('2026-12-19T12:00:00Z'),
       dimensions: { vendor: 'openai', model: 'example-model' },
       measurements: [
         { meter: names.input, value: Decimal.parse('1') },
@@ -299,7 +409,7 @@ it('does not guess an unknown model rate', () => {
 it('does not silently discard a measurement without a published rate', () => {
   const result = price(
     {
-      occurredAt: instant('2026-12-18T12:00:00Z'),
+      occurredAt: instant('2026-12-19T12:00:00Z'),
       dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
       measurements: [
         { meter: names.input, value: Decimal.parse('1') },
@@ -319,7 +429,7 @@ it('does not silently discard a measurement without a published rate', () => {
 it('does not discard an uncovered measurement when the card is applied directly', () => {
   const result = corePrice(
     {
-      occurredAt: instant('2026-12-18T12:00:00Z'),
+      occurredAt: instant('2026-12-19T12:00:00Z'),
       dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
       measurements: [
         { meter: names.input, value: Decimal.parse('1') },
@@ -334,7 +444,7 @@ it('does not discard an uncovered measurement when the card is applied directly'
 
 it('requires the output parent when reasoning is present', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1') },
@@ -347,7 +457,7 @@ it('requires the output parent when reasoning is present', () => {
 
 it('does not use the short rate for an unrecognized context tier', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: {
       vendor: 'openai',
       model: 'gpt-6.2-sol',
@@ -363,7 +473,7 @@ it('does not use the short rate for an unrecognized context tier', () => {
 
 it('uses the published long-context rates for every token class', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: {
       vendor: 'openai',
       model: 'gpt-6.2-sol',
@@ -373,17 +483,16 @@ it('uses the published long-context rates for every token class', () => {
       { meter: names.input, value: Decimal.parse('1000') },
       { meter: names.cacheRead, value: Decimal.parse('2000') },
       { meter: names.output, value: Decimal.parse('300') },
-      { meter: names.cacheWrite, value: Decimal.parse('100') },
     ],
   });
   expect(result.kind).toBe('priced');
   if (result.kind === 'priced')
-    expect(result.amounts[0]?.amount.toString()).toBe('0.0094');
+    expect(result.amounts[0]?.amount.toString()).toBe('0.0089');
 });
 
-it('prices cache writes at the published default write rate', () => {
+it('returns unknown for cache-write measurements', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
     measurements: [
       { meter: names.input, value: Decimal.parse('100') },
@@ -391,16 +500,16 @@ it('prices cache writes at the published default write rate', () => {
       { meter: names.cacheWrite, value: Decimal.parse('100') },
     ],
   });
-  expect(result.kind).toBe('priced');
-  if (result.kind === 'priced')
-    expect(result.amounts[0]?.amount.toString()).toBe('0.00095');
+  expect(result.kind).toBe('unknown');
+  if (result.kind === 'unknown')
+    expect(result.reason).toContain(names.cacheWrite);
 });
 
 it.each([names.cacheWrite5m, names.cacheWrite1h])(
   'returns unknown when %s has no matching published rate',
   (lifetime) => {
     const result = price({
-      occurredAt: instant('2026-12-18T12:00:00Z'),
+      occurredAt: instant('2026-12-19T12:00:00Z'),
       dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
       measurements: [
         { meter: names.input, value: Decimal.parse('100') },
@@ -416,7 +525,7 @@ it.each([names.cacheWrite5m, names.cacheWrite1h])(
 
 it('rejects reasoning larger than its output parent', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1') },
@@ -431,7 +540,7 @@ it('rejects reasoning larger than its output parent', () => {
 
 it('prices a web-search request in addition to token usage', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-6.2-sol', tool: 'web-search' },
     measurements: [
       { meter: names.input, value: Decimal.parse('100') },
@@ -446,7 +555,7 @@ it('prices a web-search request in addition to token usage', () => {
 
 it('does not guess a web-search rate without its classification', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1') },
@@ -459,9 +568,9 @@ it('does not guess a web-search rate without its classification', () => {
     expect(result.reason).toContain(names.webSearch);
 });
 
-it('prices the published coding-specific token rates', () => {
+it('returns unknown for another absent coding-specific entry', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-5.3-codex' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000') },
@@ -469,14 +578,14 @@ it('prices the published coding-specific token rates', () => {
       { meter: names.output, value: Decimal.parse('300') },
     ],
   });
-  expect(result.kind).toBe('priced');
-  if (result.kind === 'priced')
-    expect(result.amounts[0]?.amount.toString()).toBe('0.0063');
+  expect(result.kind).toBe('unknown');
+  if (result.kind === 'unknown')
+    expect(result.reason).toContain('gpt-5.3-codex');
 });
 
 it('prices the published long-context rates for the general coding entry', () => {
   const result = price({
-    occurredAt: instant('2026-12-18T12:00:00Z'),
+    occurredAt: instant('2026-12-19T12:00:00Z'),
     dimensions: { vendor: 'openai', model: 'gpt-5.4', 'pricing-tier': 'long' },
     measurements: [
       { meter: names.input, value: Decimal.parse('1000') },

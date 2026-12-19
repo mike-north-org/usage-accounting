@@ -378,7 +378,10 @@ function checkCard(card: RateCard): void {
       throw new AccountingError('InvalidRateCard');
   }
   for (const item of card.unpriced ?? []) {
-    if (!item.match && card.entries.some((entry) => entry.meter === item.meter))
+    if (
+      (!item.match || Object.keys(item.match).length === 0) &&
+      card.entries.some((entry) => entry.meter === item.meter)
+    )
       throw new AccountingError('InvalidRateCard');
   }
   for (let i = 0; i < card.entries.length; i++)
@@ -461,11 +464,14 @@ export function selectCard(
   return applicable[0];
 }
 
-/** Price every billed measurement exactly or return an explicit unknown. */
-export function price(
+/** Capture and validate both pricing inputs before any selection or arithmetic. */
+export function capturePricing(
   activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
   card: RateCard,
-): Cost {
+): {
+  activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>;
+  card: RateCard;
+} {
   card = parseCard(snapshot(card));
   if (!activity || typeof activity !== 'object' || Array.isArray(activity))
     throw new AccountingError('InvalidActivity', { rule: 'activity' });
@@ -498,6 +504,15 @@ export function price(
     (card.effectiveTo && activity.occurredAt >= card.effectiveTo)
   )
     throw new AccountingError('RateCardNotEffective');
+  return { activity, card };
+}
+
+/** Price every billed measurement exactly or return an explicit unknown. */
+export function price(
+  activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
+  card: RateCard,
+): Cost {
+  ({ activity, card } = capturePricing(activity, card));
   const dimensionText = Object.entries(activity.dimensions)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, value]) => `${key}=${value}`)

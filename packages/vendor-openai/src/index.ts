@@ -1,24 +1,30 @@
 /** Standard list prices for measured model usage. */
-import { Decimal, instant, rateCardId } from '@usage-accounting/core';
+import {
+  AccountingError,
+  Decimal,
+  instant,
+  rateCardId,
+} from '@usage-accounting/core';
 import type { ActivityFacts, Cost } from '@usage-accounting/core';
-import { price as corePrice } from '@usage-accounting/core/pricing';
+import {
+  capturePricing,
+  price as corePrice,
+} from '@usage-accounting/core/pricing';
 import type { RateCard } from '@usage-accounting/core/pricing';
 import { meters, names } from '@usage-accounting/vocabulary-model-usage';
 
 /** Reasoning is included in the output quantity and must not be added again.
  * https://help.openai.com/en/articles/4936856-understanding-and-counting-tokens
- * Checked 2026-12-18. */
+ * Checked 2026-12-19. */
 export const includedIn = {
   [names.reasoning]: names.output,
-  [names.cacheWrite5m]: names.cacheWrite,
-  [names.cacheWrite1h]: names.cacheWrite,
 };
 
 /** Meter definitions use the shared vocabulary. */
 export { meters };
 
 // USD per million tokens, standard short and long context respectively.
-// https://developers.openai.com/api/docs/pricing checked 2026-12-18.
+// https://developers.openai.com/api/docs/pricing checked 2026-12-19.
 // Fast, batch and regional processing are assumed to use standard rates.
 const rates = [
   ['gpt-6.3-astra', '8', '0.4', '40', '16', '0.8', '60'],
@@ -37,27 +43,24 @@ const rates = [
 /** The card's entries constrain prices to known models and context tiers. */
 export const card: RateCard = {
   id: rateCardId('openai:list'),
-  version: '2026-12-18',
-  effectiveFrom: instant('2026-12-18T00:00:00Z'),
+  version: '2026-12-19',
+  effectiveFrom: instant('2026-12-19T00:00:00Z'),
   currency: 'USD',
   basis: 'list',
   required: [names.input, names.output],
   dimensionValues: { 'pricing-tier': ['short', 'long'] },
   unpriced: [
+    {
+      meter: names.cacheWrite,
+      reason: 'Cache-write pricing is not supported by this card.',
+    },
     ...(
       [
         'gpt-5.4-mini',
         'gpt-5.4-nano',
         'gpt-5.2',
         'gpt-5.2-pro',
-        'gpt-5.3-codex',
-        'gpt-5.2-codex',
         'gpt-5.1',
-        'gpt-5.1-codex',
-        'gpt-5-codex',
-        'gpt-5.1-codex-max',
-        'gpt-5.1-codex-mini',
-        'codex-mini-latest',
       ] as const
     ).flatMap((model) =>
       [names.input, names.output, names.cacheRead].map((meter) => ({
@@ -69,11 +72,11 @@ export const card: RateCard = {
     { meter: names.webFetch, reason: 'No separate fetch charge is published.' },
     {
       meter: names.cacheWrite5m,
-      reason: 'The corresponding retention rate is not published.',
+      reason: 'Cache-write pricing is not supported by this card.',
     },
     {
       meter: names.cacheWrite1h,
-      reason: 'The corresponding retention rate is not published.',
+      reason: 'Cache-write pricing is not supported by this card.',
     },
   ],
   entries: [
@@ -84,13 +87,6 @@ export const card: RateCard = {
             [names.input, input, longInput],
             [names.cacheRead, cached, longCached],
             [names.output, output, longOutput],
-            [
-              names.cacheWrite,
-              Decimal.parse(input).multiply(Decimal.parse('1.25')).toString(),
-              Decimal.parse(longInput)
-                .multiply(Decimal.parse('1.25'))
-                .toString(),
-            ],
           ] as const
         ).flatMap(([meter, normal, long]) => [
           {
@@ -107,62 +103,7 @@ export const card: RateCard = {
           },
         ]),
     ),
-    // https://developers.openai.com/api/docs/models/gpt-5.3-codex checked 2026-12-18.
-    // https://developers.openai.com/api/docs/models/gpt-5.2-codex checked 2026-12-18.
-    // https://developers.openai.com/api/docs/models/gpt-5.1-codex checked 2026-12-18.
-    // https://developers.openai.com/api/docs/models/gpt-5-codex checked 2026-12-18.
-    // https://developers.openai.com/api/docs/models/gpt-5.1-codex-max checked 2026-12-18.
-    // https://developers.openai.com/api/docs/models/gpt-5.1-codex-mini checked 2026-12-18.
-    // https://developers.openai.com/api/docs/models/codex-mini-latest checked 2026-12-18.
-    ...(
-      [
-        ['gpt-5.1-codex', '1.25', '0.125', '10'],
-        ['gpt-5-codex', '1.25', '0.125', '10'],
-        ['gpt-5.1-codex-max', '1.25', '0.125', '10'],
-        ['gpt-5.1-codex-mini', '0.25', '0.025', '2'],
-        ['codex-mini-latest', '1.5', '0.375', '6'],
-      ] as const
-    ).flatMap(([model, input, cached, output]) =>
-      (
-        [
-          [names.input, input],
-          [names.cacheRead, cached],
-          [names.output, output],
-        ] as const
-      ).map(([meter, value]) => ({
-        meter,
-        match: { vendor: 'openai', model },
-        unitPrice: Decimal.parse(value),
-        per: Decimal.parse('1000000'),
-      })),
-    ),
-    ...(['gpt-5.2-codex'] as const).flatMap((model) =>
-      (
-        [
-          [names.input, '1.75'],
-          [names.cacheRead, '0.175'],
-          [names.output, '14'],
-        ] as const
-      ).map(([meter, value]) => ({
-        meter,
-        match: { vendor: 'openai', model },
-        unitPrice: Decimal.parse(value),
-        per: Decimal.parse('1000000'),
-      })),
-    ),
-    ...(
-      [
-        [names.input, '1.75'],
-        [names.cacheRead, '0.175'],
-        [names.output, '14'],
-      ] as const
-    ).map(([meter, value]) => ({
-      meter,
-      match: { vendor: 'openai', model: 'gpt-5.3-codex' },
-      unitPrice: Decimal.parse(value),
-      per: Decimal.parse('1000000'),
-    })),
-    // https://developers.openai.com/api/docs/pricing?latest-pricing-expanded=true checked 2026-12-18.
+    // https://developers.openai.com/api/docs/pricing?latest-pricing-expanded=true checked 2026-12-19.
     ...(
       [
         [names.input, '21'],
@@ -256,7 +197,7 @@ export const card: RateCard = {
         per: Decimal.parse('1000000'),
       },
     ]),
-    // https://developers.openai.com/api/docs/pricing, checked 2026-12-18.
+    // https://developers.openai.com/api/docs/pricing, checked 2026-12-19.
     {
       meter: names.webSearch,
       match: { vendor: 'openai', tool: 'web-search' },
@@ -266,43 +207,48 @@ export const card: RateCard = {
   ],
 };
 
+/** Standalone call charges have no token-measurement requirements. */
+export const toolCard: RateCard = {
+  ...card,
+  id: rateCardId('openai:tool-list'),
+  required: [names.webSearch],
+  entries: card.entries.filter((entry) => entry.meter === names.webSearch),
+  unpriced: [
+    ...(card.unpriced ?? []).filter((item) => !item.match),
+    ...[names.input, names.output, names.cacheRead, names.reasoning].map(
+      (meter) => ({
+        meter,
+        reason: 'Token measurements require the token pricing card.',
+      }),
+    ),
+  ],
+};
+
 /** Refuse a partial total when a measured quantity has no rule in this card. */
 export function price(
   activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
   selected: RateCard = card,
 ): Cost {
-  const lifetime = activity.measurements.find(
-    (q) => q.meter === names.cacheWrite5m || q.meter === names.cacheWrite1h,
-  );
-  if (lifetime)
-    return {
-      kind: 'unknown',
-      reason: `No rate for ${lifetime.meter}; model=${activity.dimensions.model ?? 'missing'}`,
-    };
-  const tier = activity.dimensions['pricing-tier'];
-  if (tier !== undefined && tier !== 'short' && tier !== 'long')
-    return { kind: 'unknown', reason: `No rate for pricing-tier=${tier}` };
+  const isDefault = selected === card;
+  try {
+    ({ activity, card: selected } = capturePricing(activity, selected));
+  } catch (error) {
+    if (
+      error instanceof AccountingError &&
+      error.code === 'RateCardNotEffective'
+    )
+      return {
+        kind: 'unknown',
+        reason: 'No price card effective at the activity time',
+      };
+    throw error;
+  }
   if (
-    tier === 'long' &&
-    [
-      'gpt-5.3-codex',
-      'gpt-5.2-codex',
-      'gpt-5.4-mini',
-      'gpt-5.4-nano',
-      'gpt-5.2',
-      'gpt-5.2-pro',
-      'gpt-5.1',
-      'gpt-5.1-codex',
-      'gpt-5-codex',
-      'gpt-5.1-codex-max',
-      'gpt-5.1-codex-mini',
-      'codex-mini-latest',
-    ].includes(activity.dimensions.model ?? '')
+    isDefault &&
+    activity.measurements.length === 1 &&
+    activity.measurements[0]?.meter === names.webSearch
   )
-    return {
-      kind: 'unknown',
-      reason: `No rate for pricing-tier=long; model=${activity.dimensions.model ?? 'missing'}`,
-    };
+    selected = toolCard;
   const reasoning = activity.measurements.find(
     (q) => q.meter === names.reasoning,
   );
@@ -312,7 +258,7 @@ export function price(
       kind: 'unknown',
       reason: `${names.reasoning} exceeds ${names.output}`,
     };
-  const unknown = activity.measurements.find(
+  const unknown = activity.measurements.findLast(
     ({ meter }) =>
       !selected.entries.some((entry) => entry.meter === meter) &&
       !Object.hasOwn(includedIn, meter),

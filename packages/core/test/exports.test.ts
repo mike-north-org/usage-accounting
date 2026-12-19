@@ -84,6 +84,7 @@ it('resolves the built package surface without draft capabilities', async () => 
   );
   expect(Object.keys(pricing as object).sort()).toEqual(
     [
+      'capturePricing',
       'derive',
       'formatAmount',
       'price',
