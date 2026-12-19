@@ -42,6 +42,90 @@ const record: LedgerRecord = {
 
 // core.md 10.1: concurrent appends of one key yield exactly one position.
 // core.md 6.1 and 10.1: revision zero must be an initial record, never a correction.
+// core.md 3.1 and 10.1: a numeric amount cannot be coerced into an exact Decimal.
+// core.md 10.1: declared getter-backed fields encode like the corresponding plain record.
+it('captures getter-backed record fields as canonical plain data', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const initial = record;
+  class Initial {
+    get kind() {
+      return initial.kind;
+    }
+    get lineId() {
+      return initial.lineId;
+    }
+    get revision() {
+      return initial.revision;
+    }
+    get directoryVersion() {
+      return initial.directoryVersion;
+    }
+    get aliases() {
+      return initial.aliases;
+    }
+    get posting() {
+      return initial.posting;
+    }
+    get hints() {
+      return initial.hints;
+    }
+    get homeLedger() {
+      return initial.homeLedger;
+    }
+    get recordedAt() {
+      return initial.recordedAt;
+    }
+    get source() {
+      return initial.source;
+    }
+    get facts() {
+      return initial.facts;
+    }
+  }
+  const result = await ledger.appendIfAbsent(new Initial());
+  expect(result.record).toEqual(record);
+  expect(await ledger.readLine(lineId)).toEqual([{ position: 0, record }]);
+});
+
+it('rejects a numeric amount before reserving a ledger key', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const invalid = {
+    ...record,
+    facts: {
+      ...record.facts,
+      cost: {
+        kind: 'priced',
+        amounts: [{ amount: 42, currency: 'ABC', basis: 'reported' }],
+      },
+    },
+  } as unknown as LedgerRecord;
+  await expect(ledger.appendIfAbsent(invalid)).rejects.toMatchObject({
+    code: 'InvalidRecord',
+  });
+  expect(await ledger.head()).toBe(-1);
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const result = await source.record({
+    id: lineId,
+    hints: [],
+    facts: record.facts,
+  });
+  expect(result).toMatchObject({
+    status: 'created',
+    line: { facts: record.facts },
+  });
+});
+
 it('rejects a correction shaped as revision zero without reserving the key', async () => {
   const ledger = new MemoryLedger(ledgerId('ledger-a'));
   const invalid = {

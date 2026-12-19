@@ -13,11 +13,14 @@ import {
   type SourceId,
 } from './ids.js';
 import type { IdentityIndexPort } from './identity-index.js';
+import { parseIndexEntry } from './identity-index.js';
 import type { LedgerPort } from './ledger.js';
 import type { CostObjectDirectory } from './directory.js';
+import { parseCostObjectInfo } from './directory.js';
 import { instant, type Instant } from './instant.js';
 import type { MeterRegistry } from './meters.js';
 import { correctionRevision, encodeRecord } from './records.js';
+import { parseCommand, parseLedgerRecord } from './parse-record.js';
 import { aggregate } from './reporting.js';
 import type {
   ActivityFacts,
@@ -249,26 +252,39 @@ export function createBooks(options: {
     if (!result) throw new Error('Ledger is missing revision zero');
     return result;
   }
+  async function readLine(ledger: LedgerPort, id: ActivityId) {
+    return (await ledger.readLine(id)).map((entry) => ({
+      ...entry,
+      record: parseLedgerRecord(entry.record),
+    }));
+  }
+  async function lookup(id: ActivityId) {
+    const entry = await options.index.lookup(id);
+    return entry === undefined ? undefined : parseIndexEntry(entry);
+  }
   async function complete(mapping: import('./identity-index.js').IndexEntry) {
     const ledger = home(mapping.home);
-    const entries = await ledger.readLine(mapping.lineId);
+    const entries = await readLine(ledger, mapping.lineId);
     if (
       entries.some(
         ({ record }) => record.kind === 'revision' && record.revision === 0,
       )
     )
       return { appended: false, entries };
-    const result = await ledger.appendIfAbsent(mapping.intent);
+    const result = await ledger.appendIfAbsent(
+      parseLedgerRecord(mapping.intent),
+    );
+    parseLedgerRecord(result.record);
     return {
       appended: result.appended,
-      entries: await ledger.readLine(mapping.lineId),
+      entries: await readLine(ledger, mapping.lineId),
     };
   }
   async function line(id: ActivityId): Promise<LineView | undefined> {
     activityId(id);
-    const mapping = await options.index.lookup(id);
+    const mapping = await lookup(id);
     return mapping
-      ? view(await home(mapping.home).readLine(mapping.lineId))
+      ? view(await readLine(home(mapping.home), mapping.lineId))
       : undefined;
   }
   async function correct(
@@ -276,7 +292,7 @@ export function createBooks(options: {
     scope: readonly string[],
   ): Promise<LineView> {
     activityId(input.lineId);
-    const mapping = await options.index.lookup(input.lineId);
+    const mapping = await lookup(input.lineId);
     if (!mapping)
       throw new AccountingError('UnknownActivity', { lineId: input.lineId });
     const namespace = namespaceOf(mapping.lineId);
@@ -325,13 +341,19 @@ export function createBooks(options: {
       throw new AccountingError('InvalidActivity', { rule: 'correction key' });
     if (input.facts.evidenceRank < current.facts.evidenceRank)
       throw new AccountingError('StaleEvidence');
-    const result = await ledger.appendIfAbsent({
-      kind: 'revision',
-      lineId: mapping.lineId,
-      revision: correctionRevision(input.revision),
-      facts: input.facts,
-      correctionKey: input.correctionKey,
-    });
+    const rawResult = await ledger.appendIfAbsent(
+      parseLedgerRecord({
+        kind: 'revision',
+        lineId: mapping.lineId,
+        revision: correctionRevision(input.revision),
+        facts: input.facts,
+        correctionKey: input.correctionKey,
+      }),
+    );
+    const result = {
+      ...rawResult,
+      record: parseLedgerRecord(rawResult.record),
+    };
     if (!result.appended) {
       if (
         result.record.kind === 'revision' &&
@@ -349,7 +371,7 @@ export function createBooks(options: {
           throw new AccountingError('CorrectionKeyConflict', {
             correctionKey: input.correctionKey,
           });
-        return requiredView(await ledger.readLine(mapping.lineId));
+        return requiredView(await readLine(ledger, mapping.lineId));
       }
       throw new AccountingError('RevisionConflict', {
         revision:
@@ -358,7 +380,7 @@ export function createBooks(options: {
             : current.revision,
       });
     }
-    return requiredView(await ledger.readLine(mapping.lineId));
+    return requiredView(await readLine(ledger, mapping.lineId));
   }
   async function record(
     input: RecordInput,
@@ -381,7 +403,7 @@ export function createBooks(options: {
       import('./identity-index.js').IndexEntry
     >();
     for (const key of keys) {
-      const mapping = await options.index.lookup(key);
+      const mapping = await lookup(key);
       if (mapping) mappings.set(mapping.lineId, mapping);
     }
     // Only the atomic claim can decide the complete set of mapped lines.
@@ -397,8 +419,10 @@ export function createBooks(options: {
         version,
         source,
       );
-      const info =
+      const rawInfo =
         id === undefined ? undefined : await options.directory.get(id, version);
+      const info =
+        rawInfo === undefined ? undefined : parseCostObjectInfo(rawInfo);
       const posting: Posting =
         info && !info.retired
           ? { kind: 'cost-object', id: info.id }
@@ -422,25 +446,29 @@ export function createBooks(options: {
         },
       };
     }
-    const claim = await options.index.claim(keys, proposal, scope);
+    const claim = await options.index.claim(
+      keys,
+      parseIndexEntry(proposal),
+      scope,
+    );
     if (claim.kind === 'ambiguous')
       return { status: 'ambiguous', lineIds: claim.lineIds };
     if (claim.kind === 'outside')
       throw new AccountingError('OutsideAuthority', { lineId: claim.lineId });
-    const result = await complete(claim.line);
+    const result = await complete(parseIndexEntry(claim.line));
     return {
       status: result.appended ? 'created' : 'existing',
       line: requiredView(result.entries),
     };
   }
   async function assign(input: AssignInput): Promise<LineView> {
-    input = snapshot(input);
+    input = parseCommand(input, 'assign');
     commandShape(input, ['lineId', 'assignmentId', 'costObject']);
     activityId(input.lineId);
     costObjectId(input.costObject);
     if (typeof input.assignmentId !== 'string' || !input.assignmentId)
       throw new AccountingError('InvalidActivity', { rule: 'assignment id' });
-    const mapping = await options.index.lookup(input.lineId);
+    const mapping = await lookup(input.lineId);
     if (!mapping)
       throw new AccountingError('UnknownActivity', { lineId: input.lineId });
     const ledger = home(mapping.home);
@@ -463,9 +491,11 @@ export function createBooks(options: {
       return current;
     }
     const version = await options.directory.version();
-    const object = await options.directory.get(input.costObject, version);
+    const rawObject = await options.directory.get(input.costObject, version);
+    const object =
+      rawObject === undefined ? undefined : parseCostObjectInfo(rawObject);
     if (!object || object.retired) {
-      const refreshed = await ledger.readLine(mapping.lineId);
+      const refreshed = await readLine(ledger, mapping.lineId);
       const winner = refreshed
         .map((entry) => entry.record)
         .find(
@@ -482,13 +512,19 @@ export function createBooks(options: {
       }
       throw new AccountingError('UnknownCostObject', { id: input.costObject });
     }
-    const result = await ledger.appendIfAbsent({
-      kind: 'assignment',
-      lineId: mapping.lineId,
-      assignmentId: input.assignmentId,
-      costObject: input.costObject,
-      directoryVersion: version,
-    });
+    const rawResult = await ledger.appendIfAbsent(
+      parseLedgerRecord({
+        kind: 'assignment',
+        lineId: mapping.lineId,
+        assignmentId: input.assignmentId,
+        costObject: input.costObject,
+        directoryVersion: version,
+      }),
+    );
+    const result = {
+      ...rawResult,
+      record: parseLedgerRecord(rawResult.record),
+    };
     if (
       result.record.kind !== 'assignment' ||
       result.record.costObject !== input.costObject
@@ -496,7 +532,7 @@ export function createBooks(options: {
       throw new AccountingError('AssignmentConflict', {
         assignmentId: input.assignmentId,
       });
-    return requiredView(await ledger.readLine(mapping.lineId));
+    return requiredView(await readLine(ledger, mapping.lineId));
   }
   async function cut(): Promise<ReportingCut> {
     const heads = await Promise.all(
@@ -569,7 +605,11 @@ export function createBooks(options: {
     }
     const byLine = new Map<ActivityId, Array<{ record: LedgerRecord }>>();
     for (const [id, ledger] of ledgers) {
-      for await (const entry of ledger.read(0, at.positions[id] ?? -1)) {
+      for await (const rawEntry of ledger.read(0, at.positions[id] ?? -1)) {
+        const entry = {
+          ...rawEntry,
+          record: parseLedgerRecord(rawEntry.record),
+        };
         if ((entry.record.directoryVersion ?? 0) > at.directoryVersion)
           throw new AccountingError('IncoherentCut');
         const entries = byLine.get(entry.record.lineId) ?? [];
@@ -612,13 +652,13 @@ export function createBooks(options: {
       import('./identity-index.js').IndexEntry
     >();
     for await (const claim of options.index.claims()) {
-      const records = await home(claim.home).readLine(claim.lineId);
+      const records = await readLine(home(claim.home), claim.lineId);
       if (
         !records.some(
           ({ record }) => record.kind === 'revision' && record.revision === 0,
         )
       ) {
-        const entry = await options.index.lookup(claim.key);
+        const entry = await lookup(claim.key);
         if (entry) pending.set(entry.lineId, entry);
       }
     }
@@ -659,17 +699,13 @@ export function createBooks(options: {
         // Sources receive detached data, never the composer's shared snapshot.
         async get(id: import('./ids.js').CostObjectId, version: number) {
           const info = await options.directory.get(id, version);
-          return info === undefined
-            ? undefined
-            : (snapshot(
-                Object.fromEntries(Object.entries(info)),
-              ) as unknown as import('./directory.js').CostObjectInfo);
+          return info === undefined ? undefined : parseCostObjectInfo(info);
         },
         version: options.directory.version.bind(options.directory),
       },
       clock: clockFacade,
       async record(input: RecordInput): Promise<RecordResult> {
-        input = snapshot(input);
+        input = parseCommand(input, 'record');
         commandShape(input, ['id', 'aliases', 'hints', 'facts']);
         check(input.id, input.facts);
         if (input.aliases !== undefined && !Array.isArray(input.aliases))
@@ -706,7 +742,7 @@ export function createBooks(options: {
         return record(input, authority.namespaces);
       },
       async correct(input: CorrectInput): Promise<LineView> {
-        input = snapshot(input);
+        input = parseCommand(input, 'correct');
         commandShape(input, ['lineId', 'revision', 'correctionKey', 'facts']);
         if (typeof input.correctionKey !== 'string' || !input.correctionKey)
           throw new AccountingError('InvalidActivity', {

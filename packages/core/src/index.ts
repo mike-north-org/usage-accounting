@@ -24,11 +24,12 @@ export { instant } from './instant.js';
 export type { Instant } from './instant.js';
 export { MeterRegistry } from './meters.js';
 export type { Meter, Quantity } from './meters.js';
-export { encodeRecord, decodeRecord } from './records.js';
+export { encodeRecord, decodeRecord, correctionRevision } from './records.js';
 export type {
   ActivityFacts,
   AttributionHint,
   Cost,
+  CorrectionRevision,
   Draw,
   EvidenceRef,
   Funding,

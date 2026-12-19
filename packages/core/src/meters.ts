@@ -16,25 +16,35 @@ export interface Quantity {
   readonly value: Decimal;
 }
 
+/** Capture a meter's declared fields once before registering its definition. */
+function parseMeter(input: Meter): Meter {
+  try {
+    const value: unknown = input;
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+      throw new Error();
+    const id = meterId(input.id);
+    const unit = input.unit;
+    const maxScale = input.maxScale;
+    if (
+      typeof unit !== 'string' ||
+      !Number.isSafeInteger(maxScale) ||
+      maxScale < 0
+    )
+      throw new Error();
+    return Object.freeze({ id, unit, maxScale });
+  } catch (error) {
+    if (error instanceof AccountingError) throw error;
+    throw new AccountingError('MeterConflict');
+  }
+}
+
 /** Holds consistent meter definitions and validates measurements against them. */
 export class MeterRegistry {
   private readonly definitions = new Map<MeterId, Meter>();
 
   /** Register a definition, preserving any identical existing definition. */
   register(meter: Meter): void {
-    const input: unknown = meter;
-    if (!input || typeof input !== 'object' || Array.isArray(input))
-      throw new AccountingError('MeterConflict', { meter });
-    // Capture the declared definition once so validation and storage agree.
-    meter = { id: meter.id, unit: meter.unit, maxScale: meter.maxScale };
-    meterId(meter.id);
-    if (
-      typeof meter.unit !== 'string' ||
-      !Number.isSafeInteger(meter.maxScale) ||
-      meter.maxScale < 0
-    ) {
-      throw new AccountingError('MeterConflict', { meter });
-    }
+    meter = parseMeter(meter);
     const existing = this.definitions.get(meter.id);
     if (
       existing &&

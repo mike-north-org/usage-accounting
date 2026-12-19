@@ -1,6 +1,7 @@
 /** Exact aggregation of effective lines against a directory snapshot. */
 import { Decimal } from './decimal.js';
 import type { CostObjectDirectory } from './directory.js';
+import { parseCostObjectInfo } from './directory.js';
 import type { CostObjectId, MeterId, PoolId } from './ids.js';
 import type { Instant } from './instant.js';
 import type { LineView } from './books.js';
@@ -125,7 +126,9 @@ export async function aggregate(
     while (cursor !== undefined) {
       if (visited.has(cursor)) throw new Error('Directory cycle');
       visited.add(cursor);
-      const info = await directory.get(cursor, version);
+      const rawInfo = await directory.get(cursor, version);
+      const info =
+        rawInfo === undefined ? undefined : parseCostObjectInfo(rawInfo);
       if (!info) break;
       let object = objects.get(cursor);
       if (!object) {

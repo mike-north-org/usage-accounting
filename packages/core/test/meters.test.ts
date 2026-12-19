@@ -13,6 +13,21 @@ import { instant } from '../src/instant.js';
 
 describe('meters', () => {
   const id = meterId('source-a:requests');
+  // core.md 4: malformed getter-backed meter definitions use an accounting error.
+  it('rejects a throwing meter getter with an accounting error', () => {
+    const meters = new MeterRegistry();
+    const definition = {
+      id,
+      get unit(): string {
+        throw new Error('unavailable');
+      },
+      maxScale: 0,
+    };
+    expect(() => {
+      meters.register(definition);
+    }).toThrow(expect.objectContaining({ code: 'MeterConflict' }));
+    expect(meters.get(id)).toBeUndefined();
+  });
   // core.md 4: declared precision applies even when a meter uses prototype getters.
   it('retains definitions supplied by prototype getters', () => {
     const meters = new MeterRegistry();

@@ -3,9 +3,7 @@
 import { namespaceOf, type ActivityId, type LedgerId } from '../ids.js';
 import { Decimal } from '../decimal.js';
 import { AccountingError } from '../errors.js';
-import { decodeRecord, encodeRecord } from '../records.js';
-import { validateFacts } from '../facts.js';
-import { MeterRegistry } from '../meters.js';
+import { parseIndexEntry } from '../identity-index.js';
 import type {
   ClaimResult,
   IdentityIndexPort,
@@ -32,6 +30,7 @@ export class MemoryIdentityIndex implements IdentityIndexPort {
     proposal: IndexEntry,
     scope: readonly string[],
   ): Promise<ClaimResult> {
+    proposal = parseIndexEntry(proposal);
     const existing = new Map<ActivityId, IndexEntry>();
     for (const key of keys) {
       const mapping = this.mappings.get(key);
@@ -40,30 +39,7 @@ export class MemoryIdentityIndex implements IdentityIndexPort {
     if (existing.size > 1)
       return { kind: 'ambiguous', lineIds: [...existing.keys()].sort() };
     if (existing.size === 0) {
-      let intent: IndexEntry['intent'];
-      try {
-        proposal = copy(proposal);
-        const decoded = decodeRecord(encodeRecord(proposal.intent));
-        if (
-          decoded.kind !== 'revision' ||
-          decoded.revision !== 0 ||
-          decoded.correctionKey !== undefined
-        )
-          throw new AccountingError('InvalidRecord');
-        const meters = new MeterRegistry();
-        for (const quantity of decoded.facts.measurements) {
-          if (!meters.get(quantity.meter))
-            meters.register({
-              id: quantity.meter,
-              unit: '',
-              maxScale: quantity.value.scale,
-            });
-        }
-        validateFacts(proposal.intent.facts, meters);
-        intent = decoded;
-      } catch {
-        throw new AccountingError('InvalidRecord');
-      }
+      const intent = proposal.intent;
       // A new line's visible original aliases must be exactly its claimed keys.
       const intendedKeys = new Set([intent.lineId, ...intent.aliases]);
       const claimedKeys = new Set(keys);

@@ -37,6 +37,45 @@ function intentFor(lineId: ReturnType<typeof activityId>): InitialRevision {
 }
 
 // core.md 10.2: scope check and alias attachment are atomic for a stored intent.
+// core.md 10.2: a getter-backed initial intent has the same stored meaning as plain data.
+it('rejects a malformed proposal before attaching an alias to an existing line', async () => {
+  const index = new MemoryIdentityIndex();
+  const id = activityId('source-a:one');
+  const alias = activityId('source-a:alias');
+  const home = ledgerId('ledger-a');
+  const intent = intentFor(id);
+  await index.claim([id], { lineId: id, home, intent }, ['source-a']);
+  const malformed = {
+    ...intent,
+    facts: {
+      ...intent.facts,
+      cost: {
+        kind: 'priced',
+        amounts: [{ amount: 42, currency: 'ABC', basis: 'reported' }],
+      },
+    },
+  } as unknown as InitialRevision;
+  await expect(
+    index.claim([id, alias], { lineId: id, home, intent: malformed }, [
+      'source-a',
+    ]),
+  ).rejects.toMatchObject({ code: 'InvalidRecord' });
+  expect(await index.lookup(alias)).toBeUndefined();
+});
+
+it('captures a getter-backed initial claim intent', async () => {
+  const index = new MemoryIdentityIndex();
+  const id = activityId('source-a:one');
+  const home = ledgerId('ledger-a');
+  const original = intentFor(id);
+  const intent = Object.create(original) as InitialRevision;
+  const result = await index.claim([id], { lineId: id, home, intent }, [
+    'source-a',
+  ]);
+  expect(result).toMatchObject({ kind: 'claimed', line: { intent: original } });
+  expect((await index.lookup(id))?.intent).toEqual(original);
+});
+
 it('does not attach aliases to a line outside the claim scope', async () => {
   const index = new MemoryIdentityIndex();
   const id = activityId('source-a:one');
@@ -188,9 +227,11 @@ it('retains the stored home', async () => {
     'source-a',
   ]);
   expect(
-    await index.claim([id], { lineId: id, home: b, intent: intentFor(id) }, [
-      'source-a',
-    ]),
+    await index.claim(
+      [id],
+      { lineId: id, home: b, intent: { ...intentFor(id), homeLedger: b } },
+      ['source-a'],
+    ),
   ).toEqual({
     kind: 'existing',
     line: { lineId: id, home: a, intent: intentFor(id) },

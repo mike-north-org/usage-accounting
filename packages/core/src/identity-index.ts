@@ -1,6 +1,8 @@
 /** Atomic identity ownership and fixed home ledgers for accounting storage. */
-import type { ActivityId, LedgerId } from './ids.js';
+import { activityId, ledgerId, type ActivityId, type LedgerId } from './ids.js';
 import type { LedgerRecord } from './records.js';
+import { parseLedgerRecord } from './parse-record.js';
+import { AccountingError } from './errors.js';
 
 /** A complete initial revision retained as the claim's immutable intent. */
 export type InitialRevision = Extract<
@@ -13,6 +15,26 @@ export interface IndexEntry {
   readonly lineId: ActivityId;
   readonly home: LedgerId;
   readonly intent: InitialRevision;
+}
+
+/** Validate the index's canonical identity, home, and initial intent together. */
+export function parseIndexEntry(value: IndexEntry): IndexEntry {
+  try {
+    const lineId = activityId(value.lineId);
+    const home = ledgerId(value.home);
+    const intent = parseLedgerRecord(value.intent);
+    if (
+      intent.kind !== 'revision' ||
+      intent.revision !== 0 ||
+      intent.correctionKey !== undefined ||
+      intent.lineId !== lineId ||
+      intent.homeLedger !== home
+    )
+      throw new Error();
+    return Object.freeze({ lineId, home, intent });
+  } catch {
+    throw new AccountingError('InvalidRecord');
+  }
 }
 
 /** Result of atomically claiming a set of activity identifiers. */

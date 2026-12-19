@@ -1,5 +1,6 @@
 /** Composer-owned cost-object hierarchy and attribution lookup contract. */
-import type { CostObjectId, SourceId } from './ids.js';
+import { costObjectId, type CostObjectId, type SourceId } from './ids.js';
+import { AccountingError } from './errors.js';
 import type { Instant } from './instant.js';
 import type { AttributionHint } from './records.js';
 
@@ -9,6 +10,34 @@ export interface CostObjectInfo {
   readonly createdAtVersion: number;
   readonly retired: boolean;
   readonly label?: string;
+}
+
+/** Capture and validate the directory's declared snapshot fields. */
+export function parseCostObjectInfo(value: unknown): CostObjectInfo {
+  try {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+      throw new Error();
+    const input = value as CostObjectInfo;
+    const id = costObjectId(input.id);
+    const createdAtVersion = input.createdAtVersion;
+    const retired = input.retired;
+    const label = input.label;
+    if (
+      !Number.isSafeInteger(createdAtVersion) ||
+      createdAtVersion < 0 ||
+      typeof retired !== 'boolean' ||
+      (label !== undefined && typeof label !== 'string')
+    )
+      throw new Error();
+    return Object.freeze({
+      id,
+      createdAtVersion,
+      retired,
+      ...(label === undefined ? {} : { label }),
+    });
+  } catch {
+    throw new AccountingError('InvalidActivity', { rule: 'directory info' });
+  }
 }
 /** Read-only, versioned view of the composer's cost objects. */
 export interface CostObjectDirectory {

@@ -171,6 +171,15 @@ function rejectMalformedArray(value: unknown): void {
 export function encodeRecord(record: LedgerRecord): EncodedRecord {
   if (record.kind !== 'revision') return { ...record };
   const facts = record.facts;
+  // Never coerce a caller's numeric value into apparently exact wire data.
+  if (
+    facts.measurements.some((item) => !(item.value instanceof Decimal)) ||
+    (facts.cost.kind === 'priced' &&
+      facts.cost.amounts.some((item) => !(item.amount instanceof Decimal))) ||
+    (facts.funding.kind === 'drawn' &&
+      facts.funding.draws.some((item) => !(item.amount instanceof Decimal)))
+  )
+    throw new AccountingError('InvalidRecord');
   return {
     ...record,
     facts: {
@@ -185,7 +194,11 @@ export function encodeRecord(record: LedgerRecord): EncodedRecord {
           : {
               kind: 'priced',
               amounts: facts.cost.amounts.map((item) => ({
-                ...item,
+                ...(Object.fromEntries(
+                  Object.entries(item).filter(
+                    ([key, value]) => key !== 'rateCard' || value !== undefined,
+                  ),
+                ) as Omit<PricedAmount, 'amount'>),
                 amount: item.amount.toString(),
               })),
             },

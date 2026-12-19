@@ -15,8 +15,307 @@ import { MemoryCostObjectDirectory } from '../src/testing/directory.js';
 import { MemoryIdentityIndex } from '../src/testing/identity-index.js';
 import { MemoryLedger } from '../src/testing/ledger.js';
 import { FakeClock } from '../src/testing/clock.js';
-import { decodeRecord, encodeRecord } from '../src/records.js';
+import {
+  correctionRevision,
+  decodeRecord,
+  encodeRecord,
+} from '../src/records.js';
 import { Gate, PausableIndex, PausableLedger } from './pausable-ports.js';
+
+// core.md 5.1: dimensions are string-valued data and cannot hide lossy fields.
+it('rejects hidden dimension values before accessing the index', async () => {
+  const index = new MemoryIdentityIndex();
+  const lookup = vi.spyOn(index, 'lookup');
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index,
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const dimensions = Object.defineProperty({}, 'hidden', { value: 42 });
+  await expect(
+    source.record({
+      id: activityId('source-a:one'),
+      hints: [],
+      facts: {
+        occurredAt: instant('2024-01-01T00:00:00Z'),
+        evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+        measurements: [],
+        dimensions,
+        cost: {
+          kind: 'priced',
+          amounts: [
+            { amount: Decimal.parse('1'), currency: 'ABC', basis: 'reported' },
+          ],
+        },
+        funding: { kind: 'unknown', reason: 'unknown' },
+        evidenceRank: 0,
+      },
+    }),
+  ).rejects.toMatchObject({ code: 'InvalidActivity' });
+  expect(lookup).not.toHaveBeenCalled();
+});
+
+// core.md 6.1: malformed correction commands fail before port access.
+it('rejects a nonnumeric correction revision before lookup', async () => {
+  const index = new MemoryIdentityIndex();
+  const lookup = vi.spyOn(index, 'lookup');
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index,
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const facts = {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+    measurements: [],
+    dimensions: {},
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse('1'),
+          currency: 'ABC',
+          basis: 'reported' as const,
+        },
+      ],
+    },
+    funding: { kind: 'unknown' as const, reason: 'unknown' },
+    evidenceRank: 0,
+  };
+  await expect(
+    source.correct({
+      lineId: activityId('source-a:one'),
+      revision: '1' as unknown as number,
+      correctionKey: 'fix',
+      facts,
+    }),
+  ).rejects.toMatchObject({ code: 'InvalidActivity' });
+  expect(lookup).not.toHaveBeenCalled();
+});
+
+// core.md 5.3 and 10.2: an intent crosses into the index as immutable canonical data.
+it('passes a frozen parsed intent to the identity port', async () => {
+  const index = new MemoryIdentityIndex();
+  const claim = index.claim.bind(index);
+  vi.spyOn(index, 'claim').mockImplementation(async (keys, proposal, scope) => {
+    expect(Object.isFrozen(proposal)).toBe(true);
+    expect(Object.isFrozen(proposal.intent)).toBe(true);
+    expect(Object.isFrozen(proposal.intent.facts)).toBe(true);
+    return claim(keys, proposal, scope);
+  });
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index,
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  await source.record({
+    id: activityId('source-a:one'),
+    hints: [],
+    facts: {
+      occurredAt: instant('2024-01-01T00:00:00Z'),
+      evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+      measurements: [],
+      dimensions: {},
+      cost: {
+        kind: 'priced',
+        amounts: [
+          { amount: Decimal.parse('1'), currency: 'ABC', basis: 'reported' },
+        ],
+      },
+      funding: { kind: 'unknown', reason: 'unknown' },
+      evidenceRank: 0,
+    },
+  });
+});
+
+// core.md 10.2: malformed adapter intents are rejected before a line is read.
+it('rejects an invalid intent returned by the identity adapter', async () => {
+  const index = new MemoryIdentityIndex();
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index,
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const id = activityId('source-a:one');
+  await source.record({
+    id,
+    hints: [],
+    facts: {
+      occurredAt: instant('2024-01-01T00:00:00Z'),
+      evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+      measurements: [],
+      dimensions: {},
+      cost: {
+        kind: 'priced',
+        amounts: [
+          { amount: Decimal.parse('1'), currency: 'ABC', basis: 'reported' },
+        ],
+      },
+      funding: { kind: 'unknown', reason: 'unknown' },
+      evidenceRank: 0,
+    },
+  });
+  const entry = await index.lookup(id);
+  if (!entry) throw new Error('Missing entry');
+  const malformed = {
+    ...entry,
+    intent: {
+      ...entry.intent,
+      facts: {
+        ...entry.intent.facts,
+        cost: {
+          kind: 'priced',
+          amounts: [{ amount: 42, currency: 'ABC', basis: 'reported' }],
+        },
+      },
+    },
+  } as unknown as typeof entry;
+  vi.spyOn(index, 'lookup').mockResolvedValue(malformed);
+  const read = vi.spyOn(ledger, 'readLine');
+  await expect(source.line(id)).rejects.toMatchObject({
+    code: 'InvalidRecord',
+  });
+  expect(read).not.toHaveBeenCalled();
+});
+
+// core.md 10.1: adapter data is validated before becoming an effective line.
+it('rejects a lossy amount returned by a ledger adapter', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const id = activityId('source-a:one');
+  await source.record({
+    id,
+    hints: [],
+    facts: {
+      occurredAt: instant('2024-01-01T00:00:00Z'),
+      evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+      measurements: [],
+      dimensions: {},
+      cost: {
+        kind: 'priced',
+        amounts: [
+          { amount: Decimal.parse('1'), currency: 'ABC', basis: 'reported' },
+        ],
+      },
+      funding: { kind: 'unknown', reason: 'unknown' },
+      evidenceRank: 0,
+    },
+  });
+  const entries = await ledger.readLine(id);
+  const first = entries[0];
+  if (!first || first.record.kind !== 'revision')
+    throw new Error('Missing initial revision');
+  const malformed = {
+    ...first,
+    record: {
+      ...first.record,
+      facts: {
+        ...first.record.facts,
+        cost: {
+          kind: 'priced',
+          amounts: [{ amount: 42, currency: 'ABC', basis: 'reported' }],
+        },
+      },
+    },
+  } as unknown as typeof first;
+  vi.spyOn(ledger, 'readLine').mockResolvedValue([malformed]);
+  await expect(source.line(id)).rejects.toMatchObject({
+    code: 'InvalidRecord',
+  });
+});
+
+// core.md 5.3: record commands accept declared getter-backed values as plain data.
+it('records a getter-backed command with the same facts as a plain command', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const facts = {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+    measurements: [],
+    dimensions: {},
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse('1'),
+          currency: 'ABC',
+          basis: 'reported' as const,
+        },
+      ],
+    },
+    funding: { kind: 'unknown' as const, reason: 'unknown' },
+    evidenceRank: 0,
+  };
+  class Command {
+    get id() {
+      return activityId('source-a:one');
+    }
+    get hints() {
+      return [];
+    }
+    get facts() {
+      return facts;
+    }
+  }
+  expect(await source.record(new Command())).toMatchObject({
+    status: 'created',
+    line: { facts },
+  });
+});
 
 // core.md 4 and 5.3: a source enforces a getter-backed meter's declared precision.
 it('enforces getter-backed meter precision through record', async () => {
@@ -65,6 +364,48 @@ it('enforces getter-backed meter precision through record', async () => {
 });
 
 // core.md 12: a source's directory view cannot mutate the composer's snapshot.
+it('parses getter-backed directory information into a frozen declared shape', async () => {
+  const directory = new MemoryCostObjectDirectory();
+  const id = costObjectId('project:one');
+  class Info {
+    extra = 'ignored';
+    get id() {
+      return id;
+    }
+    get createdAtVersion() {
+      return 0;
+    }
+    get retired() {
+      return false;
+    }
+    get label() {
+      return 'Example';
+    }
+  }
+  vi.spyOn(directory, 'get').mockResolvedValue(new Info());
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory,
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const info = await source.costObjects.get(id, 0);
+  expect(info).toEqual({
+    id,
+    createdAtVersion: 0,
+    retired: false,
+    label: 'Example',
+  });
+  expect(Object.isFrozen(info)).toBe(true);
+});
+
 it('detaches directory information exposed to sources', async () => {
   const directory = new MemoryCostObjectDirectory();
   const id = costObjectId('project:one');
@@ -288,6 +629,66 @@ it('passes immutable hints to the resolver', async () => {
 });
 
 // core.md 6.1: a correction whose append committed before a lost response replays successfully.
+it('replays a correction whose stored price retains an undefined optional', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const books = createBooks({
+    ledgers: [ledger],
+    index: new MemoryIdentityIndex(),
+    directory: new MemoryCostObjectDirectory(),
+    routes: { entries: [], default: ledger.id },
+    meters: new MeterRegistry(),
+    clock: { now: () => instant('2024-01-01T00:00:00Z') },
+  });
+  const source = books.source({
+    sources: [sourceId('source-a:log')],
+    namespaces: ['source-a'],
+  });
+  const id = activityId('source-a:one');
+  const facts = {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence: [{ source: sourceId('source-a:log'), ref: 'one' }],
+    measurements: [],
+    dimensions: {},
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse('1'),
+          currency: 'ABC',
+          basis: 'reported' as const,
+        },
+      ],
+    },
+    funding: { kind: 'unknown' as const, reason: 'unknown' },
+    evidenceRank: 0,
+  };
+  await source.record({ id, hints: [], facts });
+  const withOptional = {
+    ...facts,
+    cost: {
+      kind: 'priced' as const,
+      amounts: [{ ...facts.cost.amounts[0], rateCard: undefined }],
+    },
+  } as unknown as typeof facts;
+  await ledger.appendIfAbsent({
+    kind: 'revision',
+    lineId: id,
+    revision: correctionRevision(1),
+    correctionKey: 'fix',
+    facts: withOptional,
+  });
+  expect(
+    (
+      await source.correct({
+        lineId: id,
+        revision: 1,
+        correctionKey: 'fix',
+        facts: withOptional,
+      })
+    ).revision,
+  ).toBe(1);
+});
+
 it('recovers a correction after its committed response is lost', async () => {
   const index = new MemoryIdentityIndex();
   const ledger = new MemoryLedger(ledgerId('ledger-a'));
