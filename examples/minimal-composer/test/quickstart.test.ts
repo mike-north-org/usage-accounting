@@ -59,7 +59,7 @@ it('prints the report shown in the README from the sample transcript', () => {
   expect(readme).toContain('```text\n' + output + '```');
 });
 
-it('counts a message once when it appears in another file and on a second run', () => {
+it('counts a message once when it appears in another file or is read again', () => {
   const output = run(
     `node examples/minimal-composer/compose.ts --task login=feature/login ${sample}/transcript.jsonl ${sample}/copy-of-message-1.jsonl ${sample}/transcript.jsonl`,
   );

@@ -88,12 +88,14 @@ const sink: claudeCode.RecordSink = {
 const read = {
   recorded: 0,
   superseded: 0,
+  conflicts: 0,
   skipped: {} as Record<string, number>,
 };
 for (const path of positionals) {
   const summary = await claudeCode.readFile(path, sink);
   read.recorded += summary.recorded;
   read.superseded += summary.superseded;
+  read.conflicts += summary.conflictingHints;
   for (const [reason, count] of Object.entries(summary.skipped))
     read.skipped[reason] = (read.skipped[reason] ?? 0) + count;
 }
@@ -101,7 +103,7 @@ const skipped = Object.entries(read.skipped).map(
   ([r, n]) => `${r} ${String(n)}`,
 );
 console.log(
-  `read  ${String(read.recorded)} recorded  ${String(read.superseded)} repeated  skipped: ${skipped.join(', ') || 'none'}`,
+  `read  ${String(read.recorded)} recorded  ${String(read.superseded)} repeated  skipped: ${skipped.join(', ') || 'none'}${read.conflicts ? `  conflicting hints ${String(read.conflicts)}` : ''}`,
 );
 
 // 5. Report: list-price totals per task, then unattributed suspense.
