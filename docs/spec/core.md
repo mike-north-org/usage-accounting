@@ -397,7 +397,7 @@ _Validation._ Property tests: (1) for the same history, reports over cuts that i
 
 ## 14. Errors
 
-Errors are instances of `AccountingError` with a stable string `code` and structured `details`. Codes in this slice: `InvalidId`, `InvalidDecimal`, `DivisionByZero`, `InvalidInstant`, `ScaleExceeded`, `NegativeQuantity`, `UnknownMeter`, `MeterConflict`, `InvalidActivity`, `InvalidRecord`, `UnknownCostObject`, `UnknownActivity`, `RevisionConflict`, `CorrectionKeyConflict`, `StaleEvidence`, `AssignmentConflict`, `OutsideAuthority`, `IncoherentCut`, `InvalidCut`. `ambiguous` from `record` is a result, not an error.
+Errors are instances of `AccountingError` with a stable string `code` and structured `details`. Codes in this slice: `InvalidId`, `InvalidDecimal`, `DivisionByZero`, `InvalidInstant`, `ScaleExceeded`, `NegativeQuantity`, `UnknownMeter`, `MeterConflict`, `InvalidActivity`, `InvalidRecord`, `UnknownCostObject`, `UnknownActivity`, `RevisionConflict`, `CorrectionKeyConflict`, `StaleEvidence`, `AssignmentConflict`, `OutsideAuthority`, `IncoherentCut`, `InvalidCut`, `InvalidRateCard`, `RateCardConflict`, `AmbiguousRate`, `RateCardNotEffective`, `ConversionConflict`. `ambiguous` from `record` is a result, not an error.
 
 ## 15. Delivery order
 

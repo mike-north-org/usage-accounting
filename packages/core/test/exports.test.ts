@@ -82,7 +82,16 @@ it('resolves the built package surface without draft capabilities', async () => 
       'MemoryLedger',
     ].sort(),
   );
-  expect(Object.keys(pricing as object)).toEqual([]);
+  expect(Object.keys(pricing as object).sort()).toEqual(
+    [
+      'derive',
+      'formatAmount',
+      'price',
+      'selectCard',
+      'validateRateCard',
+      'validateRateCards',
+    ].sort(),
+  );
   expect(Object.keys(funding as object)).toEqual([]);
 });
 
