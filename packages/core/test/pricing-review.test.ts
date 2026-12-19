@@ -54,16 +54,23 @@ it('prices complete activity facts identically to their pricing projection', () 
   expect(price(facts, card)).toEqual(price(activity, card));
 });
 
-it('formats a historical BGN price with its ISO minor units', () => {
+it('requires explicit minor units for withdrawn currencies', () => {
   const oldTime = instant('2025-12-01T00:00:00Z');
   const oldCard = { ...card, effectiveFrom: oldTime, currency: 'BGN' };
   const result = price({ ...activity, occurredAt: oldTime }, oldCard);
   expect(result.kind).toBe('priced');
   if (result.kind !== 'priced' || !result.amounts[0])
     throw new Error('expected price');
-  expect(
-    formatAmount(result.amounts[0].amount, result.amounts[0].currency),
-  ).toBe('1.00');
+  const amount = result.amounts[0].amount;
+  for (const currency of ['BGN', 'SLL', 'MRO', 'ZMK']) {
+    expect(() => formatAmount(amount, currency)).toThrow(
+      expect.objectContaining({
+        code: 'UnknownCurrencyMinorUnits',
+        details: { currency },
+      }),
+    );
+    expect(formatAmount(amount, currency, { minorUnits: 2 })).toBe('1.00');
+  }
 });
 
 it('rejects invalid and ambiguous rates even in direct price calls', () => {

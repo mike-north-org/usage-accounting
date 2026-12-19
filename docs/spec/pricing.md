@@ -67,6 +67,6 @@ _Example._ Wall minutes 3.2, conversion round `{scale: 0, mode: 'ceil'}` then fa
 
 ## 5. Presentation rounding
 
-`formatAmount(amount, currency, { minorUnits?, mode? })` rounds **once**, for display, to the currency's minor unit (ISO 4217 table for real currencies; `minorUnits` required for pseudo-currencies) using `half-even` by default. Sums are always taken over unrounded amounts; a total is rounded after summing, never summed after rounding.
+`formatAmount(amount, currency, { minorUnits?, mode? })` rounds **once**, for display, to the currency's minor unit using `half-even` by default. Its built-in table is a pinned current ISO 4217 list with numeric minor units. Any code outside that table, including withdrawn and pseudo-currencies, requires an explicit `minorUnits`; otherwise it throws `UnknownCurrencyMinorUnits` without rounding. Sums are always taken over unrounded amounts; a total is rounded after summing, never summed after rounding.
 
 _Validation._ Property test: for random lists of amounts, `formatAmount(Σ amounts)` equals the rounded exact total (no per-line drift), and differs from Σ of per-line rounded values only within the expected bound.

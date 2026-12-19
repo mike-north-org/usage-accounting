@@ -25,7 +25,8 @@ export type AccountingErrorCode =
   | 'RateCardConflict'
   | 'AmbiguousRate'
   | 'RateCardNotEffective'
-  | 'ConversionConflict';
+  | 'ConversionConflict'
+  | 'UnknownCurrencyMinorUnits';
 
 /** An accounting failure with a stable code and structured context. */
 export class AccountingError extends Error {

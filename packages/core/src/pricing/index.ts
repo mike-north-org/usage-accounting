@@ -439,6 +439,8 @@ export function formatAmount(
     scale = Object.hasOwn(minorUnits, currency)
       ? minorUnits[currency]
       : undefined;
+    if (scale === undefined)
+      throw new AccountingError('UnknownCurrencyMinorUnits', { currency });
   }
   if (scale === undefined || !Number.isSafeInteger(scale) || scale < 0)
     throw new RangeError('Invalid minor units');
