@@ -12,7 +12,7 @@
     "test": "vitest run",
     "leak-check": "node scripts/leak-check.ts",
     "smoke": "node scripts/smoke-pack.ts",
-    "check:ci": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test && pnpm build",
+    "check:ci": "pnpm build && pnpm typecheck && pnpm lint && pnpm format:check && pnpm test",
     "check": "pnpm check:ci && pnpm leak-check"
   },
   "devDependencies": {
