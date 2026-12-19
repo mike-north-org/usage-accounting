@@ -22,7 +22,11 @@ function quickstartCommands(): string[] {
 function run(command: string): string {
   const [program, ...args] = command.split(/\s+/);
   expect(program).toBe('node');
-  return execFileSync(process.execPath, args, { cwd: root, encoding: 'utf8' });
+  return execFileSync(process.execPath, args, {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
 }
 
 it('documents exactly the commands that are exercised', () => {
@@ -37,24 +41,35 @@ it('documents exactly the commands that are exercised', () => {
   ]);
 });
 
+const sample = 'examples/minimal-composer/sample';
+const report = (repeated: number, unsupported = 1) =>
+  [
+    `read  3 recorded  ${String(repeated)} repeated  skipped: unsupported-type ${String(unsupported)}`,
+    'task:login    2 lines  $0.90 list  0 unknown',
+    'suspense      1 line  $0.01 list  0 unknown',
+    '',
+  ].join('\n');
+
 it('prints the report shown in the README from the sample transcript', () => {
   const command = quickstartCommands().find((line) => line.startsWith('node '));
   if (!command) throw new Error('README has no node command');
   const output = run(command);
-  expect(output).toBe(
-    [
-      'task:login    2 lines  $0.90 list  0 unknown',
-      'suspense      1 lines  $0.01 list  0 unknown',
-      '',
-    ].join('\n'),
-  );
+  expect(output).toBe(report(1));
   const readme = readFileSync(join(root, 'README.md'), 'utf8');
-  expect(readme).toContain(output.trimEnd());
+  expect(readme).toContain('```text\n' + output + '```');
 });
 
-it('counts a replayed transcript once', () => {
+it('counts a message once when it appears in another file and on a second run', () => {
   const output = run(
-    'node examples/minimal-composer/compose.ts --task login=feature/login examples/minimal-composer/sample/transcript.jsonl examples/minimal-composer/sample/transcript.jsonl',
+    `node examples/minimal-composer/compose.ts --task login=feature/login ${sample}/transcript.jsonl ${sample}/copy-of-message-1.jsonl ${sample}/transcript.jsonl`,
   );
-  expect(output).toContain('task:login    2 lines  $0.90 list');
+  expect(output).toBe(report(6, 2));
+});
+
+it('rejects a task without a branch', () => {
+  expect(() =>
+    run(
+      `node examples/minimal-composer/compose.ts --task login ${sample}/transcript.jsonl`,
+    ),
+  ).toThrow(/--task must be <name>=<git branch>/);
 });

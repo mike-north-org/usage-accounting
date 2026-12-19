@@ -2,7 +2,7 @@
 
 TypeScript libraries that observe metered usage and keep the books for it: what was consumed, against which meter, by which cost object, from which source of funding, and what it cost.
 
-The goal of the first usable version (v0.1) is the total cost of each piece of development work: coding-agent usage and CI jobs, priced at list price,, per task.
+The goal of the first usable version (v0.1) is the total cost of each piece of development work: coding-agent usage and CI jobs, priced at list price, per task.
 
 ## What the libraries do, and what they do not
 
@@ -14,7 +14,7 @@ Nothing is published to npm yet. v0.1 runs from a clone.
 
 ## Quickstart
 
-You need Node 24 (Node 22.18 or later also works) and Git.
+You need Node 24 and Git.
 
 ```sh
 git clone https://github.com/mike-north-org/usage-accounting.git
@@ -28,35 +28,34 @@ node examples/minimal-composer/compose.ts --task login=feature/login examples/mi
 The last command reads a small synthetic Claude Code transcript, prices it with an illustrative rate card, posts every line on the `feature/login` branch to a task called `login`, and prints:
 
 ```text
+read  3 recorded  1 repeated  skipped: unsupported-type 1
 task:login    2 lines  $0.90 list  0 unknown
-suspense      1 lines  $0.01 list  0 unknown
+suspense      1 line  $0.01 list  0 unknown
 ```
 
-To try your own usage, pass your Claude Code transcripts instead of the sample. They are the `.jsonl` files under `~/.claude/projects/`. Add one `--task <name>=<git branch>` for each piece of work you want to see:
+To try your own usage, run the same command with your own Claude Code transcripts in place of the sample. They are the `.jsonl` files under `~/.claude/projects/`, including its subdirectories. Pass one `--task <name>=<git branch>` for each piece of work you want to see. A task with no matching usage is left out of the report.
 
-```sh
-node examples/minimal-composer/compose.ts --task my-feature=my-branch ~/.claude/projects/*/*.jsonl
-```
-
-The example reads only token counts, model names, timestamps and attribution hints such as the session ID and git branch. It does not read or keep conversation content.
+The example copies only token counts, model names and timestamps into its records, plus the session ID, working directory and git branch as attribution hints. It never copies conversation content.
 
 The prices in this example are made up so that the arithmetic is easy to check. They are not any vendor's prices. Vendor list-price cards are coming in v0.1 (see below).
 
 ### Reading the report
 
+- **read**: how many records were recorded, how many repeated a message already read, and how many were skipped and why. Transcripts contain many records without usage, such as your own messages, so `unsupported-type` is normal. Any other skip reason means usage the reader could not interpret, and every total is a lower bound. Please [open an issue](https://github.com/mike-north-org/usage-accounting/issues) with the reason and the Claude Code version.
+
 - **list**: money computed from a published price list, not from an invoice. What you were actually billed can differ, for example because of a subscription or included minutes. Funding comes later (see below).
 - **unknown**: lines that could not be priced, for example a model with no rate in the card. They are counted, never treated as zero, so a total with unknown lines is a lower bound.
 - **suspense**: lines that no cost object claimed. Here, that is usage on a branch you did not name with `--task`. Suspense is reported next to the tasks rather than hidden, so the sum of tasks plus suspense is everything that was read.
-- Running the same input twice gives the same numbers. A transcript that appears twice, or a message seen in more than one file, is counted once.
+- Running the same input twice gives the same numbers. A message seen twice, in one file or in several, is counted once.
 
 ## Write your own composer
 
 A composer is the application code that wires the libraries together for your setup. [`examples/minimal-composer/compose.ts`](examples/minimal-composer/compose.ts) is a complete one, in five steps:
 
-1. **Directory.** Create a cost object for each task, and map attribution hints to it. Readers attach hints such as `claude-code:session`, `claude-code:branch`, `github-actions:pull-request` and `github-actions:branch`; the directory resolves the first hint that matches at the activity's event time.
-2. **Books.** Call `createBooks` with a meter registry (each reader registers its meters), a ledger, an identity index, the directory and a clock. The in-memory adapters in `@usage-accounting/core/testing` are enough for a run that rebuilds from source evidence every time.
-3. **Pricing.** Readers never price. The composer calls `price` with each activity's facts and a rate card; with several cards over time, `selectCard` picks the one in effect at the event time. A measurement the card cannot price makes the whole line unknown rather than partly priced.
-4. **Source handle.** `books.source(...)` gives a handle scoped to one evidence source. Wrap its `record` and `correct` so that every fact is priced on the way in, then hand the wrapper to the reader (`readFile` for Claude Code, `readRepository` for GitHub Actions).
+1. **Directory.** The directory is yours to supply: it implements `CostObjectDirectory`, holds your cost objects and their hierarchy, and resolves an activity's attribution hints to a cost object, or to none, which leaves the line in suspense. Readers attach hints such as `claude-code:session`, `claude-code:branch`, `github-actions:pull-request` and `github-actions:branch`. The example uses the in-memory directory from `@usage-accounting/core/testing`, which maps a hint kind and value to a cost object over a time interval.
+2. **Books.** Call `createBooks` with a meter registry (each reader registers its meters), one or more ledgers with routes saying which ledger each line goes to, an identity index, the directory and a clock. The in-memory adapters in `@usage-accounting/core/testing` are enough for a run that rebuilds from source evidence every time.
+3. **Pricing.** Readers never price. The composer calls `price` with each activity's facts and a rate card; with several cards over time, `selectCard` picks the one in effect at the event time. If a required meter is missing, or a measurement the card bills has no matching rate, the whole line is unknown rather than partly priced. Measurements of meters the card does not bill are ignored, so a card must list every meter you pay for.
+4. **Source handle.** `books.source(...)` gives a handle scoped to one evidence source. Wrap its `record` and `correct` so that every fact is priced on the way in, then hand the wrapper to the reader (`readFile` for Claude Code, `readRepository` for GitHub Actions). Show the reader's skip counts: they are how you notice usage that was not read.
 5. **Report.** `books.report(await books.cut(), { asOf })` returns direct and rolled-up totals per cost object, and suspense with ages. Pass `breakdown: ['model']` (or any dimension key) to split totals further.
 
 ## Packages

@@ -18,7 +18,10 @@ const now = () => core.instant(new Date().toISOString());
 // 1. Directory: one cost object per task, matched by the git branch hint.
 const directory = new testing.MemoryCostObjectDirectory();
 for (const spec of values.task) {
-  const [task = '', branch = ''] = spec.split('=');
+  const at = spec.indexOf('=');
+  if (at < 1 || at === spec.length - 1)
+    throw new Error(`--task must be <name>=<git branch>, got "${spec}"`);
+  const [task, branch] = [spec.slice(0, at), spec.slice(at + 1)];
   const id = core.costObjectId(`task:${task}`);
   await directory.create(id);
   const always = [
@@ -81,7 +84,25 @@ const sink: claudeCode.RecordSink = {
   correct: (input) => source.correct({ ...input, facts: priced(input.facts) }),
   line: (id) => source.line(id),
 };
-for (const path of positionals) await claudeCode.readFile(path, sink);
+// Skipped records are coverage gaps: report them, never drop them silently.
+const read = {
+  recorded: 0,
+  superseded: 0,
+  skipped: {} as Record<string, number>,
+};
+for (const path of positionals) {
+  const summary = await claudeCode.readFile(path, sink);
+  read.recorded += summary.recorded;
+  read.superseded += summary.superseded;
+  for (const [reason, count] of Object.entries(summary.skipped))
+    read.skipped[reason] = (read.skipped[reason] ?? 0) + count;
+}
+const skipped = Object.entries(read.skipped).map(
+  ([r, n]) => `${r} ${String(n)}`,
+);
+console.log(
+  `read  ${String(read.recorded)} recorded  ${String(read.superseded)} repeated  skipped: ${skipped.join(', ') || 'none'}`,
+);
 
 // 5. Report: list-price totals per task, then unattributed suspense.
 const report = await books.report(await books.cut(), { asOf: now() });
@@ -94,7 +115,7 @@ const usd = (totals: core.Totals) =>
 const row = (name: string, t: core.Totals) =>
   [
     name.padEnd(12),
-    `${String(t.lines)} lines`,
+    `${String(t.lines)} line${t.lines === 1 ? '' : 's'}`,
     `$${usd(t)} list`,
     `${String(t.unknownCost)} unknown`,
   ].join('  ');
