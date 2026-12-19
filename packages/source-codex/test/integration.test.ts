@@ -94,6 +94,100 @@ const header = [
   }),
 ];
 
+it('combines crossed cumulative counters rather than selecting one row', async () => {
+  const f = booksFixture();
+  const reverse = booksFixture();
+  const row = (ordinal: number, input: number, output: number) => {
+    const value = JSON.parse(event(ordinal, 1)) as {
+      payload: { info: Record<string, unknown> };
+    };
+    value.payload.info.total_token_usage = {
+      input_tokens: input,
+      cached_input_tokens: 10,
+      output_tokens: output,
+      reasoning_output_tokens: 0,
+    };
+    return JSON.stringify(value);
+  };
+  const first = row(2, 100, 200);
+  const second = row(3, 200, 100);
+  await readLines([...header, first, second], f.source);
+  await readLines([...header, second], reverse.source);
+  await readLines([...header, first], reverse.source);
+  const a = await f.source.line(activityId('codex:session-a'));
+  const b = await reverse.source.line(activityId('codex:session-a'));
+  expect(a?.facts.measurements.map((m) => m.value.toString())).toEqual([
+    '190',
+    '10',
+    '200',
+    '0',
+  ]);
+  expect(b?.facts).toEqual(a?.facts);
+});
+
+it('retains billed maxima across a context-window overflow and replay', async () => {
+  const f = booksFixture();
+  const row = (
+    ordinal: number,
+    input: number,
+    cached: number,
+    output: number,
+    total: number,
+  ) => {
+    const value = JSON.parse(event(ordinal, 1)) as {
+      payload: { info: Record<string, unknown> };
+    };
+    value.payload.info.total_token_usage = {
+      input_tokens: input,
+      cached_input_tokens: cached,
+      output_tokens: output,
+      reasoning_output_tokens: 0,
+      total_tokens: total,
+    };
+    return JSON.stringify(value);
+  };
+  const positive = row(2, 100, 20, 10, 110);
+  const overflow = row(3, 0, 0, 0, 8192);
+  await readLines([...header, positive], f.source);
+  await readLines([...header, positive, overflow], f.source);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a'))
+    )?.facts.measurements.map((m) => m.value.toString()),
+  ).toEqual(['80', '20', '10', '0']);
+});
+
+it('uses componentwise maxima when a larger snapshot omits the aggregate', async () => {
+  const f = booksFixture();
+  const row = (ordinal: number, usage: Record<string, number>) => {
+    const value = JSON.parse(event(ordinal, 1)) as {
+      payload: { info: Record<string, unknown> };
+    };
+    value.payload.info.total_token_usage = usage;
+    return JSON.stringify(value);
+  };
+  const small = row(2, {
+    input_tokens: 100,
+    cached_input_tokens: 20,
+    output_tokens: 10,
+    reasoning_output_tokens: 0,
+    total_tokens: 110,
+  });
+  const large = row(3, {
+    input_tokens: 1000,
+    cached_input_tokens: 400,
+    output_tokens: 300,
+    reasoning_output_tokens: 0,
+  });
+  await readLines([...header, large], f.source);
+  await readLines([...header, small, large], f.source);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a'))
+    )?.facts.measurements.map((m) => m.value.toString()),
+  ).toEqual(['600', '400', '300', '0']);
+});
+
 it('rejects conflicting explicit session ids even with the same thread id', async () => {
   const f = booksFixture();
   const h = (session: string) =>
@@ -203,7 +297,7 @@ it('includes model evidence from context without a turn id', async () => {
   ).toBe('model-b');
 });
 
-it('prefers the higher total token count when other counters cross', async () => {
+it('retains componentwise maxima when cumulative counters cross', async () => {
   const f = booksFixture();
   const row = (
     ordinal: number,
@@ -231,7 +325,7 @@ it('prefers the higher total token count when other counters cross', async () =>
     (
       await f.source.line(activityId('codex:session-a'))
     )?.facts.measurements.map((m) => m.value.toString()),
-  ).toEqual(['70', '20', '200', '0']);
+  ).toEqual(['80', '20', '200', '0']);
 });
 
 it('converges concurrent session scans on the highest cumulative tuple', async () => {
@@ -1363,7 +1457,7 @@ it('records cache writes without a predecessor counter', async () => {
   ).toBe('400');
 });
 
-it('records optional cache writes only when present in the winning total', async () => {
+it('retains optional cache-write maxima when later rows omit the counter', async () => {
   const context = (ordinal: number, id: string) =>
     JSON.stringify({
       type: 'turn_context',
@@ -1407,7 +1501,7 @@ it('records optional cache writes only when present in the winning total', async
     aLine?.facts.measurements.some(
       (q) => q.meter === 'model-usage:cache-creation-input-tokens',
     ),
-  ).toBe(false);
+  ).toBe(true);
   expect(first.skipped['missing-cache-counter']).toBeUndefined();
   const b = booksFixture();
   const result = await readLines(
@@ -1438,7 +1532,7 @@ it('records optional cache writes only when present in the winning total', async
       (await b.source.line(responseId(id)))?.facts.measurements.some(
         (q) => q.meter === 'model-usage:cache-creation-input-tokens',
       ),
-    ).toBe(false);
+    ).toBe(true);
 });
 
 it('preserves a session with unsupported stored evidence', async () => {

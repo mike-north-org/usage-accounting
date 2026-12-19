@@ -548,6 +548,52 @@ function readEvidence(
   }
 }
 
+/** Combine valid cumulative counters without allowing any component to decrease. */
+function mergeCumulative(
+  left: ActivityFacts,
+  right: ActivityFacts,
+  id: string,
+): ActivityFacts | undefined {
+  const a = readEvidence(left, id);
+  const b = readEvidence(right, id);
+  if (!a || !b) return undefined;
+  const tuple = a.tuple.map((n, index) => Math.max(n, b.tuple[index] ?? -1));
+  if ((tuple[1] ?? 0) > (tuple[0] ?? 0)) return undefined;
+  const preferLeft = compareEvidence(left, a, right, b) >= 0;
+  const base = preferLeft ? left : right;
+  const fingerprint = preferLeft ? a.fingerprint : b.fingerprint;
+  const hasCache = [left, right].some((facts) =>
+    facts.measurements.some((m) => m.meter === names.cacheWrite),
+  );
+  const values = [
+    (tuple[0] ?? 0) - (tuple[1] ?? 0),
+    tuple[1] ?? 0,
+    tuple[2] ?? 0,
+    tuple[3] ?? 0,
+    tuple[4] ?? 0,
+  ];
+  const meters = [
+    names.input,
+    names.cacheRead,
+    names.output,
+    names.reasoning,
+    ...(hasCache ? [names.cacheWrite] : []),
+  ];
+  return {
+    ...base,
+    measurements: meters.map((meter, index) => ({
+      meter,
+      value: Decimal.parse(String(values[index] ?? 0)),
+    })),
+    evidence: [
+      {
+        source: sourceId('codex:session-log'),
+        ref: JSON.stringify({ version: 5, id, fingerprint, tuple }),
+      },
+    ],
+  };
+}
+
 /** Session context retained while interpreting an ordered rollout. */
 interface ParserState {
   session: Record<string, unknown> | undefined;
@@ -960,15 +1006,25 @@ export function parseLines(lines: Iterable<string>): {
     );
     const previous = readEvidence(current.input.facts, current.input.id);
     if (!incoming || !previous) throw new Error('Invalid parsed evidence');
-    if (
+    const merged = mergeCumulative(
+      observation.input.facts,
+      current.input.facts,
+      observation.input.id,
+    );
+    if (!merged) {
+      canonical.push({ kind: 'skip', reason: 'invalid-usage' });
+      continue;
+    }
+    const winner =
       compareEvidence(
         observation.input.facts,
         incoming,
         current.input.facts,
         previous,
       ) > 0
-    )
-      canonical[index] = observation;
+        ? observation
+        : current;
+    canonical[index] = { ...winner, input: { ...winner.input, facts: merged } };
   }
   return {
     state: {
@@ -1055,8 +1111,15 @@ async function readWithState(
           skip('unsupported-evidence');
           break;
         }
+        const merged = mergeCumulative(facts, current.facts, id);
+        if (!merged) {
+          skip('invalid-usage');
+          break;
+        }
+        const mergedEvidence = readEvidence(merged, id);
+        if (!mergedEvidence) throw new Error('Invalid merged evidence');
         if (
-          compareEvidence(facts, incomingEvidence, current.facts, evidence) <= 0
+          compareEvidence(merged, mergedEvidence, current.facts, evidence) <= 0
         ) {
           result.superseded++;
           break;
@@ -1067,7 +1130,7 @@ async function readWithState(
             lineId: id,
             revision,
             correctionKey: randomUUID(),
-            facts,
+            facts: merged,
           });
           result.recorded++;
           break;

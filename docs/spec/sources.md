@@ -168,14 +168,13 @@ not in the `token_count` payload. That observation alone does not establish
 how token-count events relate to turns, especially across incomplete or
 overlapping logs, nor whether `last_token_usage` is a complete turn total.
 No transcript content from that log is included here.
-The v0.1 reader records one activity per session, using its highest valid
-`total_token_usage` tuple. It does not infer individual responses or turns;
-there is no per-turn granularity. A later higher tuple corrects the session.
-Malformed observations are skipped and cannot lower the recorded total.
-Tuple comparison orders `total_tokens` first, then the other cumulative token
-counters, then selects the earliest timestamp and
-uses stable metadata as a deterministic tie-break. Conflicting posting inputs
-are counted and named for the composer as specified in section 1.
+The v0.1 reader records one activity per session, using the componentwise
+maximum of each supported counter across valid `total_token_usage` rows. It
+does not infer individual responses or turns; there is no per-turn granularity.
+A later observation can raise individual counters but cannot lower them.
+Malformed observations are skipped. Metadata is selected deterministically;
+conflicting posting inputs are counted and named for the composer as specified
+in section 1.
 The vendor dimension is the session's `model_provider` string; a missing or
 blank provider is skipped. This is the configured provider identifier and may
 identify a gateway rather than the underlying model vendor.
@@ -192,7 +191,8 @@ separately by the reader.
 When present, cumulative `cache_write_input_tokens` is emitted as the
 **Proposed, pending confirmation** shared meter
 `model-usage:cache-creation-input-tokens`; cache-write-only usage is not zero.
-When that optional counter is unavailable, it is omitted.
+When that optional counter is never observed, it is omitted; a later omission
+does not erase a previously observed value.
 
 The provisional canonical namespace is `codex`; the local part is
 `<session-id>`. The header's native `session_id` takes precedence; legacy
