@@ -156,9 +156,8 @@ payload has `type`, `info` and `rate_limits`. The observed `info` contains
 `last_token_usage`, `total_token_usage`, `last_usage_includes_reasoning` and
 `model_context_window`. Usage objects contain `input_tokens`,
 `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`,
-`reasoning_output_tokens` and `total_tokens`. The reader must establish native
-event identity, model and session context before recording. A position or
-ordinal alone is not a globally scoped native identity. Cumulative totals are
+`reasoning_output_tokens` and `total_tokens`. The reader establishes session
+identity before recording; model evidence may be unavailable. Cumulative totals are
 not independent per-event measurements and must not simply be summed. Unsupported
 or insufficient records are counted as skips. No endpoint is inferred from the
 local format.
@@ -169,30 +168,18 @@ not in the `token_count` payload. That observation alone does not establish
 how token-count events relate to turns, especially across incomplete or
 overlapping logs, nor whether `last_token_usage` is a complete turn total.
 No transcript content from that log is included here.
-In that log, turns had multiple token-count observations. Each supported
-`last_token_usage` describes a billed response rather than a whole turn.
-
-The implementation associates observations with the latest turn context and
-records only the observation's `last_token_usage`. Cumulative totals are not
-used to derive quantities; a missing or invalid response usage is skipped.
-Each activity uses the session ID and the response's cumulative usage tuple as
-its identity. Refreshes repeating the tuple identify the same response. For
-conflicting copies, the reader
-compares token counts, then prefers the earliest timestamp for equal counts,
-then compares remaining metadata to select a deterministic
-effective fact set. This is a tie-break for conflicting evidence, not a guarantee
-that the chosen copy is more accurate.
-The reader requires session context; a malformed usage snapshot is
-skipped without changing other turns. Conflicting posting inputs are
-counted and named for the composer, as specified in section 1; effective facts
-converge by the ordering above.
-The response event timestamp is used for the activity and hints.
+The v0.1 reader records one activity per session, using its highest valid
+`total_token_usage` tuple. It does not infer individual responses or turns;
+there is no per-turn granularity. A later higher tuple corrects the session.
+Malformed observations are skipped and cannot lower the recorded total.
+Tuple comparison orders token counters, then selects the earliest timestamp and
+uses stable metadata as a deterministic tie-break. Conflicting posting inputs
+are counted and named for the composer as specified in section 1.
 The vendor dimension is the session's `model_provider` string; a missing or
 blank provider is skipped. This is the configured provider identifier and may
 identify a gateway rather than the underlying model vendor.
-Only context belonging to the response's turn supplies a model. If the model
-is missing or ambiguous, the model dimension is omitted. A turn hint is included only when the response event itself supplies a
-valid turn ID, so a malformed boundary cannot attach an earlier turn's hint.
+If valid contexts name exactly one model, the session uses that model;
+otherwise the model dimension is omitted and pricing remains unknown.
 In the inspected file, ordinals began at zero and increased by one for every
 record. The reader requires a header ordinal of zero; gaps do not affect usage.
 `readRoot` treats each file as a separate rollout. It does not merge files or
@@ -201,25 +188,20 @@ are skipped without rejecting otherwise usable observations.
 The pure `parseLines` function interprets one complete rollout and returns
 sanitized observations and skip reasons. Ledger reconciliation is performed
 separately by the reader.
-An observation whose per-turn usage is zero is retained so that it can defeat
-stale, lower-ranked positive evidence regardless of scan order.
-When present, per-turn `cache_write_input_tokens` is emitted as the
+When present, cumulative `cache_write_input_tokens` is emitted as the
 **Proposed, pending confirmation** shared meter
 `model-usage:cache-creation-input-tokens`; cache-write-only usage is not zero.
-When that optional counter is unavailable, it is omitted. A higher-ranked
-observation of the same turn may supersede an earlier observation.
+When that optional counter is unavailable, it is omitted.
 
 The provisional canonical namespace is `codex`; the local part is
-`<session-id>/response-<digest>`, where the digest hashes the canonical
-cumulative-token tuple and optional cache-write presence. The session ID is a bounded ASCII identifier
+`<session-id>`. The session ID is a bounded ASCII identifier
 matching `[A-Za-z0-9][A-Za-z0-9._:-]*`, with colons percent-encoded as `%3A`.
-The event ordinal is not part of identity. The turn ID is a hint,
-not part of identity. The evidence source is `codex:session-log`.
-Its versioned JSON reference records the activity ID, observation ordinal, and
-a fingerprint of the winning observation's posting inputs; unsupported references
+Neither event ordinal nor turn ID forms part of identity. The evidence source
+is `codex:session-log`. Its versioned reference records the activity ID, the
+cumulative tuple and a fingerprint of posting inputs; unsupported references
 are skipped before a write. The immutable original hints remain on the line and
-are used to detect conflicts. Version 4 evidence identifies response observations;
-earlier evidence formats are not compared as response evidence.
+are used to detect conflicts. Version 5 evidence identifies session observations;
+earlier evidence formats are not compared as session evidence.
 
 Input tokens exclude cached input: the reader subtracts cached input from the
 reported input and skips records where cached input exceeds input.

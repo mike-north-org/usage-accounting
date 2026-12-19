@@ -198,7 +198,7 @@ it('chooses the same observation from conflicting valid copies before folding', 
   const recorded = left.observations.filter((item) => item.kind === 'record');
   expect(recorded).toHaveLength(1);
   if (recorded[0]?.kind !== 'record') throw new Error('expected record');
-  expect(recorded[0].input.facts.measurements[0]?.value.toString()).toBe('20');
+  expect(recorded[0].input.facts.measurements[0]?.value.toString()).toBe('100');
 });
 
 it('counts an unsupported same-ordinal candidate without changing a valid turn', () => {

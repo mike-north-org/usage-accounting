@@ -1,6 +1,5 @@
 /** Codex turn accounting preserves per-turn usage and excludes content. */
 import { expect, it, vi } from 'vitest';
-import { createHash } from 'node:crypto';
 import { registerMeters } from '../src/index.js';
 import { readLines as readNativeLines } from './whole-file.js';
 import {
@@ -16,10 +15,8 @@ import type {
 
 /** Reader-owned evidence for mocked earlier observations. */
 function responseId(totals: number[]) {
-  const digest = createHash('sha256')
-    .update(JSON.stringify([totals, false]))
-    .digest('hex');
-  return `codex:session-a/response-${digest}`;
+  if (totals.some((value) => value < 0)) throw new Error('invalid total');
+  return 'codex:session-a';
 }
 function supportedEvidence(_ordinal: number) {
   if (_ordinal < 0) throw new Error('invalid synthetic ordinal');
@@ -32,9 +29,10 @@ function supportedEvidence(_ordinal: number) {
       {
         source: 'codex:session-log',
         ref: JSON.stringify({
-          version: 4,
+          version: 5,
           id: responseId([200, 0, 0, 0, 0]),
           fingerprint: 'a'.repeat(64),
+          tuple: [0, 0, 0, 0, 0, -1],
         }),
       },
     ],
@@ -106,7 +104,7 @@ it('registers the shared token meters idempotently', () => {
   }
 });
 
-it('records a billed turn with per-turn counts and counts non-usage records', async () => {
+it('records the highest cumulative session counts and counts context records', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const lines = [
     {
@@ -133,6 +131,12 @@ it('records a billed turn with per-turn counts and counts non-usage records', as
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 90,
+            cached_input_tokens: 27,
+            output_tokens: 45,
+            reasoning_output_tokens: 18,
+          },
           last_token_usage: {
             input_tokens: 90,
             cached_input_tokens: 27,
@@ -172,19 +176,19 @@ it('records a billed turn with per-turn counts and counts non-usage records', as
     },
   ].map((row) => JSON.stringify(row));
   expect(await readLines(lines, { record })).toEqual({
-    recorded: 2,
+    recorded: 1,
     superseded: 0,
     conflictingHints: 0,
     conflictingActivities: [],
     skipped: { 'context-record': 3 },
   });
-  const input = record.mock.calls[1]?.[0] as RecordInput;
-  expect(input.id).toBe(responseId([100, 30, 50, 20, 0]));
+  const input = record.mock.calls[0]?.[0] as RecordInput;
+  expect(input.id).toBe('codex:session-a');
   expect(
     input.facts.measurements.map((m: { value: { toString(): string } }) =>
       m.value.toString(),
     ),
-  ).toEqual(['7', '3', '5', '2']);
+  ).toEqual(['70', '30', '50', '20']);
   expect(
     JSON.stringify(input, (_key, value: unknown) =>
       typeof value === 'bigint' ? String(value) : value,
@@ -200,7 +204,7 @@ it('corrects a turn using the later per-turn observation', async () => {
     .mockResolvedValueOnce({
       status: 'created',
       line: {
-        id: 'codex:session-a/response-2',
+        id: 'codex:session-a',
         aliases: [],
         hints: [],
         revision: 0,
@@ -210,7 +214,7 @@ it('corrects a turn using the later per-turn observation', async () => {
     .mockResolvedValueOnce({
       status: 'existing',
       line: {
-        id: 'codex:session-a/response-2',
+        id: 'codex:session-a',
         aliases: [],
         hints: [],
         revision: 0,
@@ -264,7 +268,7 @@ it('corrects a turn using the later per-turn observation', async () => {
     (
       correct.mock.calls[0]?.[0] as CorrectInput
     ).facts.measurements[0]?.value.toString(),
-  ).toBe('5');
+  ).toBe('200');
   expect((correct.mock.calls[0]?.[0] as CorrectInput).facts.evidenceRank).toBe(
     0,
   );
@@ -277,7 +281,7 @@ it('records both responses when context is repeated within a turn', async () => 
     .mockResolvedValueOnce({
       status: 'existing',
       line: {
-        id: 'codex:session-a/response-2',
+        id: 'codex:session-a',
         aliases: [],
         hints: [],
         revision: 0,
@@ -322,9 +326,9 @@ it('records both responses when context is repeated within a turn', async () => 
   );
   expect(
     (
-      record.mock.calls[1]?.[0] as RecordInput
+      record.mock.calls[0]?.[0] as RecordInput
     ).facts.measurements[0]?.value.toString(),
-  ).toBe('15');
+  ).toBe('400');
 });
 
 it('attributes a later turn when an earlier usage snapshot is malformed', async () => {
@@ -345,7 +349,7 @@ it('attributes a later turn when an earlier usage snapshot is malformed', async 
       timestamp: '2024-01-01T00:00:00Z',
       payload: {
         type: 'token_count',
-        info: { last_token_usage: { input_tokens: 'bad' } },
+        info: { total_token_usage: { input_tokens: 'bad' } },
       },
     },
     {
@@ -375,7 +379,7 @@ it('attributes a later turn when an earlier usage snapshot is malformed', async 
   expect(summary.skipped['invalid-usage']).toBe(1);
 });
 
-it('accepts a later smaller per-turn usage observation', async () => {
+it('records the highest cumulative observation', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const event = (ordinal: number, input: number) =>
     JSON.stringify({
@@ -408,7 +412,7 @@ it('accepts a later smaller per-turn usage observation', async () => {
     event(3, 5),
   ];
   const summary = await readLines(lines, { record });
-  expect(record).toHaveBeenCalledTimes(2);
+  expect(record).toHaveBeenCalledTimes(1);
   expect(summary.skipped['invalid-usage']).toBeUndefined();
 });
 
@@ -464,7 +468,7 @@ it('passes unpriced corrections to the caller for pricing', async () => {
     .mockResolvedValueOnce({
       status: 'existing',
       line: {
-        id: 'codex:session-a/response-2',
+        id: 'codex:session-a',
         aliases: [],
         hints: [],
         revision: 0,
@@ -609,7 +613,7 @@ it('records later usage despite an ordinal gap', async () => {
     rows.map((row) => JSON.stringify(row)),
     { record, correct: vi.fn(), line: vi.fn() },
   );
-  expect(record).toHaveBeenCalledTimes(2);
+  expect(record).toHaveBeenCalledTimes(1);
   expect(summary.skipped['unknown-baseline']).toBeUndefined();
 });
 
@@ -705,7 +709,7 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
   const input = record.mock.calls[0]?.[0] as RecordInput;
   expect(input.id).toBe(responseId([200, 0, 0, 0, 0]));
   expect(JSON.parse(input.facts.evidence[0]?.ref ?? '{}')).toMatchObject({
-    version: 4,
+    version: 5,
     id: responseId([200, 0, 0, 0, 0]),
   });
   expect(input.hints.map((hint) => hint.kind)).toEqual([
@@ -721,7 +725,7 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
   ).not.toMatch(/private text|private command/);
 });
 
-it('records a response after turn completion without a turn hint', async () => {
+it('records session usage after turn completion', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const token = (value: number) => ({
     type: 'event_msg',
@@ -759,7 +763,7 @@ it('records a response after turn completion without a turn hint', async () => {
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).toHaveBeenCalledTimes(2);
+  expect(record).toHaveBeenCalledTimes(1);
   expect(summary.skipped['missing-context']).toBeUndefined();
 });
 
@@ -820,7 +824,7 @@ it.each([
   ).toBe(1);
 });
 
-it('accepts independent valid cache counts on separate turns', async () => {
+it('records the winning cumulative cache count across turns', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const token = (input: number, cached: number) => ({
     type: 'event_msg',
@@ -856,7 +860,7 @@ it('accepts independent valid cache counts on separate turns', async () => {
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).toHaveBeenCalledTimes(2);
+  expect(record).toHaveBeenCalledTimes(1);
   expect(summary.skipped['invalid-usage']).toBeUndefined();
 });
 
@@ -938,7 +942,7 @@ it('skips a turn whose vendor is not observed', async () => {
   expect(summary.skipped['missing-context']).toBe(1);
 });
 
-it('records equal per-turn observations on distinct turns', async () => {
+it('records one session across distinct turns', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const token = () => ({
     type: 'event_msg',
@@ -974,7 +978,7 @@ it('records equal per-turn observations on distinct turns', async () => {
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).toHaveBeenCalledTimes(2);
+  expect(record).toHaveBeenCalledTimes(1);
   expect(summary.skipped['no-usage']).toBeUndefined();
 });
 
@@ -1013,7 +1017,7 @@ it('keeps a turn when reasoning output is the only observed usage', async () => 
   expect(record).toHaveBeenCalledTimes(1);
 });
 
-it('records a response after a new task starts', async () => {
+it('records session usage after a new task starts', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const token = (input: number) => ({
     type: 'event_msg',
@@ -1048,11 +1052,11 @@ it('records a response after a new task starts', async () => {
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).toHaveBeenCalledTimes(2);
+  expect(record).toHaveBeenCalledTimes(1);
   expect(summary.skipped['missing-context']).toBeUndefined();
 });
 
-it('records independent responses after a model change', async () => {
+it('records one unknown-model session after a model change', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const correct = vi.fn();
   const token = (input: number) => ({
@@ -1089,7 +1093,10 @@ it('records independent responses after a model change', async () => {
     rows.map((row) => JSON.stringify(row)),
     { record, correct },
   );
-  expect(record).toHaveBeenCalledTimes(2);
+  expect(record).toHaveBeenCalledTimes(1);
+  expect(
+    (record.mock.calls[0]?.[0] as RecordInput).facts.dimensions.model,
+  ).toBeUndefined();
   expect(correct).not.toHaveBeenCalled();
   expect(summary.skipped['model-changed']).toBeUndefined();
 });
@@ -1298,6 +1305,13 @@ it('records positive cache-write usage on the shared cache-creation meter', asyn
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 10,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 4,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 0,
@@ -1339,6 +1353,13 @@ it('records cache-write-only usage as a billed turn', async () => {
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 4,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: 0,
             cached_input_tokens: 0,
@@ -1381,7 +1402,7 @@ it.each([
         timestamp: '2024-01-01T00:00:00Z',
         payload: { turn_id: 'turn-a', model: 'model-a' },
       }),
-      `{"type":"event_msg","ordinal":${ordinal},"timestamp":"2024-01-01T00:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":${count},"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}}}`,
+      `{"type":"event_msg","ordinal":${ordinal},"timestamp":"2024-01-01T00:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":${count},"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}}}`,
     ];
     const result = await readNativeLines(lines, {
       record,
@@ -1432,7 +1453,7 @@ it.each([null, { turn_id: 'turn-a' }])(
       rows.map((row) => JSON.stringify(row)),
       { record },
     );
-    expect(record).toHaveBeenCalledTimes(2);
+    expect(record).toHaveBeenCalledTimes(1);
     expect(result.skipped['malformed-context']).toBe(1);
     expect(result.skipped['model-changed']).toBeUndefined();
   },
@@ -1524,7 +1545,7 @@ it('counts an observation without a session id as missing-session', async () => 
 
 it('rechecks the effective line after a concurrent correction', async () => {
   const old = {
-    id: 'codex:session-a/response-2',
+    id: 'codex:session-a',
     aliases: [],
     hints: [],
     revision: 0,
@@ -1636,7 +1657,7 @@ it.each([
     {
       type: 'event_msg',
       timestamp: '2024-01-01T00:00:00Z',
-      payload: { type: 'token_count', info: { last_token_usage: total } },
+      payload: { type: 'token_count', info: { total_token_usage: total } },
     },
   ];
   const summary = await readLines(
