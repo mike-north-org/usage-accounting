@@ -1,0 +1,328 @@
+/** Pricing contracts from pricing.md sections 2 through 5. */
+import { describe, expect, it } from 'vitest';
+import fc from 'fast-check';
+import {
+  Decimal,
+  instant,
+  meterId,
+  rateCardId,
+  MeterRegistry,
+} from '../src/index.js';
+import {
+  derive,
+  formatAmount,
+  price,
+  selectCard,
+  validateRateCard,
+  validateRateCards,
+  type RateCard,
+} from '../src/pricing/index.js';
+
+const input = meterId('vendor-a:input');
+const output = meterId('vendor-a:output');
+const card: RateCard = {
+  id: rateCardId('vendor-a:card'),
+  version: '1',
+  effectiveFrom: instant('2026-01-01T00:00:00Z'),
+  currency: 'USD',
+  basis: 'list',
+  entries: [
+    {
+      meter: input,
+      match: { model: 'model-a' },
+      unitPrice: Decimal.parse('3'),
+      per: Decimal.parse('1000000'),
+    },
+    {
+      meter: output,
+      match: { model: 'model-a' },
+      unitPrice: Decimal.parse('15'),
+      per: Decimal.parse('1000000'),
+    },
+  ],
+  required: [input, output],
+};
+
+describe('pricing.md section 3', () => {
+  it('ignores unbilled meters, treats absent optional meters as zero, and chooses the most specific rate', () => {
+    const activity = {
+      occurredAt: instant('2026-02-01T00:00:00Z'),
+      dimensions: { model: 'model-a' },
+      measurements: [
+        { meter: input, value: Decimal.parse('1000000') },
+        { meter: meterId('vendor-a:wall'), value: Decimal.parse('9') },
+      ],
+    };
+    const custom = {
+      ...card,
+      required: [input],
+      entries: [
+        {
+          meter: input,
+          match: {},
+          unitPrice: Decimal.parse('2'),
+          per: Decimal.parse('1000000'),
+        },
+        ...card.entries,
+      ],
+    };
+    const cost = price(activity, custom);
+    expect(cost.kind).toBe('priced');
+    if (cost.kind === 'priced')
+      expect(cost.amounts[0]?.amount.toString()).toBe('3');
+  });
+  it('returns unknown for an unmatched billed measurement and rejects an ineffective card', () => {
+    const activity = {
+      occurredAt: instant('2026-02-01T00:00:00Z'),
+      dimensions: {},
+      measurements: [
+        { meter: input, value: Decimal.parse('1') },
+        { meter: output, value: Decimal.parse('1') },
+      ],
+    };
+    const cost = price(activity, card);
+    expect(cost.kind).toBe('unknown');
+    if (cost.kind === 'unknown') {
+      expect(cost.reason).toContain(input);
+      expect(cost.reason).toContain(output);
+    }
+    expect(() =>
+      price(activity, { ...card, effectiveTo: activity.occurredAt }),
+    ).toThrow(/RateCardNotEffective/);
+  });
+  it('prices the worked example exactly', () => {
+    const cost = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: { model: 'model-a' },
+        measurements: [
+          { meter: input, value: Decimal.parse('1200') },
+          { meter: output, value: Decimal.parse('300') },
+        ],
+      },
+      card,
+    );
+    expect(cost.kind).toBe('priced');
+    if (cost.kind === 'priced')
+      expect(cost.amounts[0]?.amount.toString()).toBe('0.0081');
+  });
+  it('names the absent required meter rather than returning a partial price', () => {
+    const cost = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: { model: 'model-a' },
+        measurements: [{ meter: input, value: Decimal.parse('1200') }],
+      },
+      card,
+    );
+    expect(cost.kind).toBe('unknown');
+    if (cost.kind === 'unknown') expect(cost.reason).toContain(output);
+  });
+  it('does not price an activity with no billed measurements even if all meters are optional', () => {
+    const cost = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: {},
+        measurements: [],
+      },
+      { ...card, required: [] },
+    );
+    expect(cost.kind).toBe('unknown');
+  });
+});
+
+describe('pricing.md section 2', () => {
+  it('rejects changes to the same card identity', () => {
+    expect(() => {
+      validateRateCards([card, { ...card, currency: 'EUR' }]);
+    }).toThrow(/RateCardConflict/);
+    expect(() => {
+      validateRateCards([card, { ...card }]);
+    }).not.toThrow();
+  });
+  it('rejects duplicate and incomparable overlapping rates', () => {
+    const first = card.entries[0];
+    if (!first) throw new Error('fixture requires a rate');
+    expect(() => {
+      validateRateCard({ ...card, entries: [...card.entries, first] });
+    }).toThrow(/AmbiguousRate/);
+    expect(() => {
+      validateRateCard({
+        ...card,
+        entries: [...card.entries, { ...first, match: { region: 'a' } }],
+      });
+    }).toThrow(/AmbiguousRate/);
+  });
+  it('selects the latest effective card and rejects ties', () => {
+    const later = {
+      ...card,
+      version: '2',
+      effectiveFrom: instant('2026-02-01T00:00:00Z'),
+    };
+    expect(selectCard([card, later], instant('2026-02-01T00:00:00Z'))).toEqual(
+      later,
+    );
+    expect(() =>
+      selectCard(
+        [card, { ...card, version: '2' }],
+        instant('2026-02-01T00:00:00Z'),
+      ),
+    ).toThrow(/AmbiguousRate/);
+  });
+  it('enforces the exclusive end and rejects invalid rates and missing required meters', () => {
+    const ended = { ...card, effectiveTo: instant('2026-02-01T00:00:00Z') };
+    expect(selectCard([ended], ended.effectiveTo)).toBeUndefined();
+    expect(() => {
+      validateRateCard({ ...card, effectiveTo: card.effectiveFrom });
+    }).toThrow();
+    expect(() => {
+      validateRateCard({ ...card, required: [meterId('vendor-a:missing')] });
+    }).toThrow();
+    expect(() => {
+      validateRateCard({
+        ...card,
+        required: [input],
+        entries: [
+          {
+            ...card.entries[0],
+            meter: input,
+            match: {},
+            unitPrice: Decimal.parse('3'),
+            per: Decimal.parse('3'),
+          },
+        ],
+      });
+    }).toThrow();
+    expect(() => {
+      validateRateCard({
+        ...card,
+        required: [input],
+        entries: [
+          {
+            meter: input,
+            match: {},
+            per: Decimal.parse('1'),
+            unitPrice: Decimal.parse('-1'),
+          },
+        ],
+      });
+    }).toThrow();
+  });
+});
+
+describe('pricing.md sections 4 and 5', () => {
+  it('rounds the source before multiplying in the conversion example', () => {
+    const wall = meterId('vendor-a:wall');
+    const billable = meterId('vendor-a:billable');
+    const meters = new MeterRegistry();
+    meters.register({ id: billable, unit: 'minutes', maxScale: 0 });
+    const result = derive(
+      [{ meter: wall, value: Decimal.parse('3.2') }],
+      {},
+      [
+        {
+          from: wall,
+          to: billable,
+          round: { scale: 0, mode: 'ceil' },
+          factor: Decimal.parse('2'),
+        },
+      ],
+      meters,
+    );
+    expect(
+      result.find((quantity) => quantity.meter === billable)?.value.toString(),
+    ).toBe('8');
+    expect(result[0]?.value.toString()).toBe('3.2');
+  });
+  it('only derives when source and dimensional constraints are present', () => {
+    const meters = new MeterRegistry();
+    const conversion = {
+      from: input,
+      to: output,
+      factor: Decimal.parse('2'),
+      match: { model: 'model-a' },
+    };
+    const measured = [{ meter: input, value: Decimal.parse('1') }];
+    expect(
+      derive(measured, { model: 'model-b' }, [conversion], meters),
+    ).toEqual(measured);
+    expect(derive([], { model: 'model-a' }, [conversion], meters)).toEqual([]);
+  });
+  it('rejects unknown targets, excessive precision, and target collisions', () => {
+    const source = meterId('vendor-a:source');
+    const target = meterId('vendor-a:target');
+    const meters = new MeterRegistry();
+    const measurements = [{ meter: source, value: Decimal.parse('1.2') }];
+    const conversion = { from: source, to: target, factor: Decimal.parse('1') };
+    expect(() => derive(measurements, {}, [conversion], meters)).toThrow(
+      /UnknownMeter/,
+    );
+    meters.register({ id: target, unit: 'minutes', maxScale: 0 });
+    expect(() => derive(measurements, {}, [conversion], meters)).toThrow(
+      /ScaleExceeded/,
+    );
+    const whole = [{ meter: source, value: Decimal.parse('1') }];
+    expect(() => derive(whole, {}, [conversion, conversion], meters)).toThrow(
+      /ConversionConflict/,
+    );
+    expect(() =>
+      derive(
+        [...whole, { meter: target, value: Decimal.parse('1') }],
+        {},
+        [conversion],
+        meters,
+      ),
+    ).toThrow(/ConversionConflict/);
+  });
+  it('uses half-even at the currency minor unit', () => {
+    expect(formatAmount(Decimal.parse('1.005'), 'USD')).toBe('1.00');
+    expect(formatAmount(Decimal.parse('1.015'), 'USD')).toBe('1.02');
+    expect(formatAmount(Decimal.parse('1.5'), 'JPY')).toBe('2');
+    expect(formatAmount(Decimal.parse('1.2345'), 'KWD')).toBe('1.234');
+    expect(
+      formatAmount(Decimal.parse('1.235'), 'vendor-a:credits', {
+        minorUnits: 2,
+        mode: 'half-up',
+      }),
+    ).toBe('1.24');
+    expect(() =>
+      formatAmount(Decimal.parse('1'), 'vendor-a:credits'),
+    ).toThrow();
+  });
+  it('bounds per-line rounding drift from the once-rounded exact sum', () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.integer({ min: 0, max: 100000 }), { maxLength: 30 }),
+        (values) => {
+          const amounts = values.map((value) =>
+            Decimal.parse((value / 1000).toFixed(3)),
+          );
+          const sum = amounts.reduce((a, b) => a.add(b), Decimal.parse('0'));
+          const rounded = Decimal.parse(formatAmount(sum, 'USD'));
+          const thousandths = values.reduce((a, b) => a + b, 0);
+          const cents = Math.floor(thousandths / 10);
+          const rem = thousandths % 10;
+          const expected =
+            cents + (rem > 5 || (rem === 5 && cents % 2 === 1) ? 1 : 0);
+          expect(
+            rounded.compare(
+              Decimal.parse(
+                `${String(Math.floor(expected / 100))}.${String(expected % 100).padStart(2, '0')}`,
+              ),
+            ),
+          ).toBe(0);
+          const lines = amounts.reduce(
+            (a, b) => a.add(Decimal.parse(formatAmount(b, 'USD'))),
+            Decimal.parse('0'),
+          );
+          const difference = rounded.subtract(lines);
+          const bound = Decimal.parse((0.005 * (values.length + 1)).toFixed(3));
+          expect(difference.compare(bound)).toBeLessThanOrEqual(0);
+          expect(
+            difference.compare(Decimal.parse('-' + bound.toString())),
+          ).toBeGreaterThanOrEqual(0);
+        },
+      ),
+    );
+  });
+});
