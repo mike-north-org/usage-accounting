@@ -11,6 +11,7 @@ it('declares the specified CI vocabulary', () => {
   expect(dimensions).toEqual({
     runnerVendor: 'runner-vendor',
     runnerClass: 'runner-class',
+    repositoryVisibility: 'repository-visibility',
     os: 'os',
     repository: 'repository',
   });

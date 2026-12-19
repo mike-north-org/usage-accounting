@@ -8,6 +8,8 @@ export const meters = [{ id: names.wallSeconds, unit: 'seconds', maxScale: 0 }];
 export const dimensions = {
   runnerVendor: 'runner-vendor',
   runnerClass: 'runner-class',
+  /** Repository visibility determines whether standard runner usage is free. */
+  repositoryVisibility: 'repository-visibility',
   repository: 'repository',
   /** Proposed, pending confirmation: operating system of the runner. */
   os: 'os',

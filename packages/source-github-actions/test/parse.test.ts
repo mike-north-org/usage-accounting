@@ -21,6 +21,19 @@ const job = {
 };
 
 describe('workflow job observations', () => {
+  it('never treats mixed or self-hosted labels as a hosted class', () => {
+    for (const labels of [
+      ['Self-Hosted', 'ubuntu-latest'],
+      ['ubuntu-latest', 'on-prem'],
+    ]) {
+      const result = parseJob({ ...job, labels }, context);
+      if (result.kind !== 'record') throw new Error('expected job');
+      expect(result.input.facts.dimensions['runner-class']).toBe('unknown');
+      expect(result.input.facts.dimensions['runner-vendor']).not.toBe(
+        'github-hosted',
+      );
+    }
+  });
   it('maps documented runner labels to a billing class', () => {
     const result = parseJob(job, context);
     if (result.kind !== 'record') throw new Error('expected record');
@@ -108,7 +121,7 @@ describe('workflow job observations', () => {
     expect(result.kind).toBe('record');
     if (result.kind !== 'record') return;
     expect(result.input.facts.dimensions).toMatchObject({
-      'runner-vendor': 'buildjet',
+      'runner-vendor': 'self-hosted',
       'runner-class': 'unknown',
       os: 'linux',
     });

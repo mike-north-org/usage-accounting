@@ -66,13 +66,19 @@ export const card: RateCard = {
   currency: 'USD',
   basis: 'list',
   required: [billableMinutes],
-  entries: rates.map(([runner, rate]) => ({
-    meter: billableMinutes,
-    match: {
-      [dimensions.runnerVendor]: 'github-hosted',
-      [dimensions.runnerClass]: runner,
-    },
-    unitPrice: Decimal.parse(rate),
-    per: Decimal.parse('1'),
-  })),
+  // https://docs.github.com/en/billing/concepts/product-billing/github-actions checked 2026-12-19: standard public runners are free.
+  entries: rates.flatMap(([runner, rate]) =>
+    ['private', 'public'].map((visibility) => ({
+      meter: billableMinutes,
+      match: {
+        [dimensions.runnerVendor]: 'github-hosted',
+        [dimensions.runnerClass]: runner,
+        [dimensions.repositoryVisibility]: visibility,
+      },
+      unitPrice: Decimal.parse(
+        runner.startsWith('actions_') && visibility === 'public' ? '0' : rate,
+      ),
+      per: Decimal.parse('1'),
+    })),
+  ),
 };

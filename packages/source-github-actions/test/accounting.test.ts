@@ -69,6 +69,45 @@ const job = {
   labels: ['ubuntu-latest'],
 };
 
+it('keeps visibility unknown after contradictory replays', async () => {
+  const source = fixture();
+  let second = 1;
+  for (const visibility of ['public', 'private', 'public'] as const) {
+    await readObservations(
+      [
+        {
+          job: {
+            ...job,
+            completed_at: `2026-01-01T00:00:0${String(second++)}Z`,
+          },
+          context: { ...context, repositoryVisibility: visibility },
+        },
+      ],
+      source,
+    );
+  }
+  expect(
+    (await source.line(activityId('github-actions:303/202/1')))?.facts
+      .dimensions['repository-visibility'],
+  ).toBe('unknown');
+});
+
+it('keeps the class unknown when label observations disagree in either order', async () => {
+  for (const labels of [
+    ['ubuntu-latest', 'windows-latest'],
+    ['windows-latest', 'ubuntu-latest'],
+  ]) {
+    const source = fixture();
+    for (const label of labels)
+      await readObservations(
+        [{ job: { ...job, labels: [label] }, context }],
+        source,
+      );
+    const line = await source.line(activityId('github-actions:303/202/1'));
+    expect(line?.facts.dimensions['runner-class']).toBe('unknown');
+  }
+});
+
 it('converges when ledger returns dimension keys in canonical order', async () => {
   const run = async (labels: string[]) => {
     const source = fixture();
@@ -155,7 +194,9 @@ it('rederives billing facts from fresh source facts on correction', async () => 
     expect(facts.cost.kind).toBe('unknown');
     expect(facts.funding.kind).toBe('unknown');
     expect(Object.keys(facts.dimensions).sort()).toEqual([
+      'github-actions:label-digest',
       'os',
+      'repository-visibility',
       'runner-class',
       'runner-vendor',
     ]);
@@ -213,6 +254,12 @@ it('rederives billing facts from fresh source facts on correction', async () => 
       { amount: Decimal.parse('2'), currency: 'USD', basis: 'estimate' },
     ],
   });
+  await readObservations(
+    [{ job: { ...job, labels: ['windows-latest'] }, context }],
+    sink,
+  );
+  const conflicted = await source.line(activityId('github-actions:303/202/1'));
+  expect(conflicted?.facts.dimensions['runner-class']).toBe('unknown');
 });
 
 it('accepts composer-derived measurements on recording and correction', async () => {
@@ -614,7 +661,7 @@ it('passes API jobs to the supplied accounting sink', async () => {
           {
             id: 101,
             run_attempt: 1,
-            repository: { id: 303 },
+            repository: { id: 303, private: false },
             pull_requests: [],
           },
         ],
@@ -642,6 +689,10 @@ it('passes API jobs to the supplied accounting sink', async () => {
   expect(
     await source.line(activityId('github-actions:303/202/1')),
   ).toBeDefined();
+  expect(
+    (await source.line(activityId('github-actions:303/202/1')))?.facts
+      .dimensions['repository-visibility'],
+  ).toBe('public');
 });
 
 it('records both attempts from documented response fixtures', async () => {

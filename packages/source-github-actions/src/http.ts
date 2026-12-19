@@ -187,6 +187,12 @@ export async function listJobs(options: ListOptions): Promise<ListResult> {
           owner: options.owner,
           repository: options.repository,
           repositoryId: repository.id as number,
+          repositoryVisibility:
+            'private' in repository && repository.private === true
+              ? ('private' as const)
+              : 'private' in repository && repository.private === false
+                ? ('public' as const)
+                : ('unknown' as const),
           runId: run.id as number,
           attempt,
           ...(typeof run.workflow_id === 'number'

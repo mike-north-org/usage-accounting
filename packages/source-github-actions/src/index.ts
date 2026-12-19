@@ -35,8 +35,13 @@ export async function readRepository(
 }
 import { dimensions, meters, names } from '@usage-accounting/vocabulary-ci';
 
+/** Digest of the observed label set; a disagreement remains unknown on replay. */
+const labelDigest = 'github-actions:label-digest';
+
 /** Request context supplies the repository and the attempt omitted from job records. */
 export interface JobContext {
+  /** Visibility observed on the workflow run's repository. */
+  repositoryVisibility?: 'public' | 'private' | 'unknown';
   owner: string;
   repository: string;
   repositoryId: number;
@@ -90,6 +95,8 @@ function observationKey(input: RecordInput): string {
       facts.dimensions[dimensions.runnerVendor],
       facts.dimensions[dimensions.runnerClass],
       facts.dimensions[dimensions.os],
+      facts.dimensions[dimensions.repositoryVisibility],
+      facts.dimensions[labelDigest],
     ],
   ]);
 }
@@ -155,7 +162,7 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
         typeof tuple[1][0][1] !== 'string' ||
         !/^(0|[1-9][0-9]*)$/.test(tuple[1][0][1]) ||
         !Array.isArray(tuple[2]) ||
-        tuple[2].length !== 3 ||
+        tuple[2].length !== 5 ||
         tuple[2].some(
           (value: unknown) => typeof value !== 'string' || !safe(value),
         ) ||
@@ -234,12 +241,53 @@ export async function readObservations(
         if (!summary.conflictingActivities.includes(current.id))
           summary.conflictingActivities.push(current.id);
       }
-      if (compareFacts(facts, current.facts) <= 0) {
+      const labelsDisagree =
+        current.facts.dimensions[labelDigest] !== facts.dimensions[labelDigest];
+      const visibilityDisagrees =
+        current.facts.dimensions[dimensions.repositoryVisibility] !==
+        facts.dimensions[dimensions.repositoryVisibility];
+      const priorConflict =
+        current.facts.dimensions[labelDigest] === 'conflict';
+      const shouldMark =
+        (labelsDisagree && !priorConflict) ||
+        (visibilityDisagrees &&
+          current.facts.dimensions[dimensions.repositoryVisibility] !==
+            'unknown');
+      if (!shouldMark && compareFacts(facts, current.facts) <= 0) {
         if (outcome.status === 'created') summary.recorded++;
         else summary.superseded++;
         break;
       }
       const revision = current.revision + 1;
+      const selected =
+        compareFacts(facts, current.facts) > 0 ? facts : current.facts;
+      const corrected = {
+        ...selected,
+        measurements: selected.measurements.filter(
+          (quantity) => quantity.meter === names.wallSeconds,
+        ),
+        dimensions: {
+          [labelDigest]: selected.dimensions[labelDigest] ?? 'conflict',
+          [dimensions.runnerVendor]:
+            selected.dimensions[dimensions.runnerVendor] ?? 'unknown',
+          [dimensions.runnerClass]:
+            selected.dimensions[dimensions.runnerClass] ?? 'unknown',
+          [dimensions.os]: selected.dimensions[dimensions.os] ?? 'unknown',
+          [dimensions.repositoryVisibility]:
+            selected.dimensions[dimensions.repositoryVisibility] ?? 'unknown',
+          ...(labelsDisagree || priorConflict
+            ? { [labelDigest]: 'conflict', [dimensions.runnerClass]: 'unknown' }
+            : {}),
+          ...(visibilityDisagrees
+            ? { [dimensions.repositoryVisibility]: 'unknown' }
+            : {}),
+        },
+        cost: {
+          kind: 'unknown' as const,
+          reason: 'not priced by source',
+        },
+        funding: { kind: 'unknown' as const, reason: 'not observed' },
+      };
       const correctionKey = createHash('sha256')
         .update(JSON.stringify([revision, key]))
         .digest('hex');
@@ -248,7 +296,7 @@ export async function readObservations(
           lineId: current.id,
           revision,
           correctionKey,
-          facts,
+          facts: corrected,
         });
         summary.recorded++;
         break;
@@ -333,6 +381,15 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
         .filter((x): x is string => typeof x === 'string' && safe(x))
         .sort()
     : [];
+  const digest = createHash('sha256')
+    .update(
+      JSON.stringify(
+        Array.isArray(job.labels)
+          ? [...(job.labels as unknown[])].map(String).sort()
+          : null,
+      ),
+    )
+    .digest('hex');
   // https://docs.github.com/en/actions/reference/runners/github-hosted-runners checked 2026-12-19.
   // https://docs.github.com/en/actions/reference/runners/larger-runners checked 2026-12-19.
   // Only documented labels identify standard runner billing classes.
@@ -394,11 +451,14 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
       ].includes(label),
     ) ??
     'unknown';
-  const vendor = thirdParty
-    ? 'buildjet'
-    : labels.includes('self-hosted')
-      ? 'self-hosted'
-      : matchedClasses.length === 1
+  const vendor = labels.some((label) => label.toLowerCase() === 'self-hosted')
+    ? 'self-hosted'
+    : thirdParty
+      ? 'buildjet'
+      : matchedClasses.length === 1 &&
+          Array.isArray(job.labels) &&
+          job.labels.length === labels.length &&
+          labels.every((label) => Object.hasOwn(standard, label))
         ? 'github-hosted'
         : 'unknown';
   const os =
@@ -470,11 +530,14 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
         { meter: names.wallSeconds, value: Decimal.parse(String(end - start)) },
       ],
       dimensions: {
+        [labelDigest]: digest,
         [dimensions.runnerVendor]: vendor,
+        [dimensions.repositoryVisibility]:
+          context.repositoryVisibility ?? 'unknown',
         [dimensions.runnerClass]:
           vendor === 'self-hosted' || thirdParty
             ? 'unknown'
-            : matchedClasses.length === 1
+            : vendor === 'github-hosted' && matchedClasses.length === 1
               ? (matchedClasses[0] ?? 'unknown')
               : 'unknown',
         [dimensions.os]: os,
