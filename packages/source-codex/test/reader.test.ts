@@ -715,7 +715,7 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
   const input = record.mock.calls[0]?.[0] as RecordInput;
   expect(input.id).toBe(responseId([200, 0, 0, 0, 0]));
   expect(JSON.parse(input.facts.evidence[0]?.ref ?? '{}')).toMatchObject({
-    version: 6,
+    version: 7,
     id: responseId([200, 0, 0, 0, 0]),
   });
   expect(input.hints.map((hint) => hint.kind)).toEqual([

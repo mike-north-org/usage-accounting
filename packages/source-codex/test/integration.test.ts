@@ -1737,6 +1737,50 @@ it('selects the same vendor after accumulating model evidence in either order', 
   expect(results[0]).toEqual(results[1]);
 });
 
+it('omits ambiguous providers independently of scan order and usage times', async () => {
+  const file = (
+    vendor: string,
+    input: number,
+    output: number,
+    minute: string,
+    model: boolean,
+  ) => {
+    const row = JSON.parse(event(2, 0)) as TestUsageRow;
+    row.timestamp = `2024-01-01T00:0${minute}:00Z`;
+    row.payload.info.total_token_usage.input_tokens = input;
+    row.payload.info.total_token_usage.output_tokens = output;
+    return [
+      JSON.stringify({
+        type: 'session_meta',
+        ordinal: 0,
+        payload: { id: 'session-a', model_provider: vendor },
+      }),
+      ...(model ? [header[1] ?? ''] : []),
+      JSON.stringify(row),
+    ];
+  };
+  const files = [
+    file('vendor-b', 100, 20, '1', true),
+    file('vendor-a', 100, 0, '2', false),
+    file('vendor-a', 100, 20, '2', false),
+  ];
+  const results = [];
+  for (const order of [
+    [0, 1, 2],
+    [0, 2, 1],
+  ]) {
+    const fixture = booksFixture();
+    for (const i of order) {
+      const item = files[i];
+      if (!item) throw new Error('missing file');
+      await readLines(item, fixture.source);
+    }
+    results.push((await fixture.source.line(responseId(2)))?.facts);
+  }
+  expect(results[0]).toEqual(results[1]);
+  expect(results[0]?.dimensions.vendor).toBeUndefined();
+});
+
 it('reports legacy model ambiguity without applying a single-model correction', async () => {
   const fixture = booksFixture();
   const second = JSON.stringify({
@@ -1779,14 +1823,14 @@ it('reports legacy model ambiguity without applying a single-model correction', 
   expect(await fixture.source.line(responseId(2))).toEqual(before);
 });
 
-it('does not report a posting conflict for a later-only scan with unchanged hints', async () => {
+it('reports a posting conflict when the new resolution instant differs', async () => {
   const fixture = booksFixture();
   const early = event(2, 0).replace('00:00:00Z', '00:03:00Z');
   const late = event(3, 0).replace('00:00:00Z', '00:04:00Z');
   await readLines([...header, early], fixture.source);
   const result = await readLines([...header, late], fixture.source);
-  expect(result.conflictingHints).toBe(0);
-  expect(result.conflictingActivities).toEqual([]);
+  expect(result.conflictingHints).toBe(1);
+  expect(result.conflictingActivities).toContain(responseId(2));
 });
 
 it('resolves a growing session at its earliest usage time and reports earlier discoveries', async () => {

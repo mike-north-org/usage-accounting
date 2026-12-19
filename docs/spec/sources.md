@@ -175,18 +175,18 @@ A later observation can raise individual counters but cannot lower them.
 Malformed observations are skipped. The activity time is the latest valid
 usage-row timestamp, independently of counter values and scan order. Every
 correction carries unknown cost and funding for the composer to determine.
-Initial posting resolution uses the earliest valid usage-row timestamp. If a
-subsequent read discovers an earlier timestamp, it reports a posting conflict
-for the composer while preserving the original posting.
+Initial posting resolution uses the earliest valid usage-row timestamp in the
+observation. A subsequent observation with a different resolution time or
+hints reports a posting conflict while preserving the original posting.
 Other metadata is selected deterministically;
 conflicting posting inputs are counted and named for the composer as specified
 in section 1.
-The vendor dimension is the session's `model_provider` string; a missing or
-blank provider is skipped. This is the configured provider identifier and may
+The vendor dimension comes from the session's `model_provider` string; a missing or
+blank provider is skipped. This configured provider identifier may
 identify a gateway rather than the underlying model vendor.
-If valid contexts name exactly one model, the session uses that model;
-otherwise the model dimension is omitted and pricing remains unknown.
-Model names are accumulated across reads independently of usage timestamps.
+For every dimension, the session retains a set of observed values and emits
+the dimension only when that set has exactly one value. Dimension evidence is
+accumulated independently of usage timestamps.
 In the inspected file, ordinals began at zero and increased by one for every
 record. The reader requires a header ordinal of zero; gaps do not affect usage.
 `readRoot` treats each file as a separate rollout. It does not merge files or

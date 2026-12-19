@@ -488,7 +488,9 @@ function compareEvidence(
 function readEvidence(
   facts: ActivityFacts,
   id: string,
-): { fingerprint: string; tuple: number[]; models: string[] } | undefined {
+):
+  | { fingerprint: string; tuple: number[]; values: Record<string, string[]> }
+  | undefined {
   try {
     if (
       facts.evidence.length !== 1 ||
@@ -498,11 +500,13 @@ function readEvidence(
     const item = obj(JSON.parse(facts.evidence[0].ref) as unknown);
     if (
       !item ||
-      (item.version !== 5 && item.version !== 6) ||
+      (item.version !== 5 && item.version !== 6 && item.version !== 7) ||
       Object.keys(item).sort().join(',') !==
         (item.version === 5
           ? 'fingerprint,id,tuple,version'
-          : 'fingerprint,id,models,tuple,version') ||
+          : item.version === 6
+            ? 'fingerprint,id,models,tuple,version'
+            : 'fingerprint,id,tuple,values,version') ||
       item.id !== id ||
       typeof item.fingerprint !== 'string' ||
       !/^[a-f0-9]{64}$/.test(item.fingerprint) ||
@@ -549,7 +553,9 @@ function readEvidence(
         ? facts.dimensions[dimensions.model]
           ? [facts.dimensions[dimensions.model]]
           : []
-        : item.models;
+        : item.version === 6
+          ? item.models
+          : (obj(item.values)?.[dimensions.model] ?? []);
     if (
       !Array.isArray(models) ||
       !models.every(
@@ -564,14 +570,55 @@ function readEvidence(
       facts.dimensions[dimensions.model]
     )
       return undefined;
+    if (item.version === 7 && !obj(item.values)) return undefined;
+    const values: Record<string, string[]> =
+      item.version === 7
+        ? (obj(item.values) as Record<string, string[]>)
+        : {
+            ...Object.fromEntries(
+              Object.entries(facts.dimensions)
+                .filter(([key]) => key !== dimensions.model)
+                .map(([key, value]) => [key, [value]]),
+            ),
+            [dimensions.model]: models,
+          };
+    if (
+      !Object.entries(values).every(
+        ([key, entries]) =>
+          Array.isArray(entries) &&
+          entries.every(
+            (value: unknown) => typeof value === 'string' && identifier(value),
+          ) &&
+          new Set(entries).size === entries.length &&
+          [...entries].sort().join('\0') === entries.join('\0') &&
+          (entries.length === 1 ? entries[0] : undefined) ===
+            facts.dimensions[key],
+      )
+    )
+      return undefined;
     return {
       fingerprint: item.fingerprint,
       tuple: item.tuple as number[],
-      models,
+      values,
     };
   } catch {
     return undefined;
   }
+}
+
+/** Union every observed dimension independently; sorted sets make replay deterministic. */
+function mergeDimensionValues(
+  a: Record<string, string[]>,
+  b: Record<string, string[]>,
+): Record<string, string[]> {
+  return Object.fromEntries(
+    [...new Set([...Object.keys(a), ...Object.keys(b)])]
+      .sort()
+      .map((key) => [
+        key,
+        [...new Set([...(a[key] ?? []), ...(b[key] ?? [])])].sort(),
+      ]),
+  );
 }
 
 /** Combine valid cumulative counters without allowing any component to decrease. */
@@ -587,11 +634,12 @@ function mergeCumulative(
   if ((tuple[1] ?? 0) > (tuple[0] ?? 0)) return undefined;
   const preferLeft = compareEvidence(left, a, right, b) >= 0;
   const base = preferLeft ? left : right;
-  const fingerprint = preferLeft ? a.fingerprint : b.fingerprint;
+  const fingerprint =
+    [a.fingerprint, b.fingerprint].sort().at(-1) ?? a.fingerprint;
   const hasCache = [left, right].some((facts) =>
     facts.measurements.some((m) => m.meter === names.cacheWrite),
   );
-  const values = [
+  const quantities = [
     (tuple[0] ?? 0) - (tuple[1] ?? 0),
     tuple[1] ?? 0,
     tuple[2] ?? 0,
@@ -605,12 +653,14 @@ function mergeCumulative(
     names.reasoning,
     ...(hasCache ? [names.cacheWrite] : []),
   ];
+  const values = mergeDimensionValues(a.values, b.values);
   const mergedDimensions = Object.fromEntries(
-    Object.entries(base.dimensions).filter(([key]) => key !== dimensions.model),
+    Object.entries(values).flatMap(([key, entries]) =>
+      entries.length === 1 && entries[0] !== undefined
+        ? [[key, entries[0]]]
+        : [],
+    ),
   );
-  const models = [...new Set([...a.models, ...b.models])].sort();
-  if (models.length === 1 && models[0])
-    mergedDimensions[dimensions.model] = models[0];
   return {
     ...base,
     dimensions: mergedDimensions,
@@ -620,12 +670,12 @@ function mergeCumulative(
     funding: { kind: 'unknown', reason: 'not observed' },
     measurements: meters.map((meter, index) => ({
       meter,
-      value: Decimal.parse(String(values[index] ?? 0)),
+      value: Decimal.parse(String(quantities[index] ?? 0)),
     })),
     evidence: [
       {
         source: sourceId('codex:session-log'),
-        ref: JSON.stringify({ version: 6, id, fingerprint, tuple, models }),
+        ref: JSON.stringify({ version: 7, id, fingerprint, tuple, values }),
       },
     ],
   };
@@ -1001,7 +1051,7 @@ export function parseLines(lines: Iterable<string>): {
       {
         source: sourceId('codex:session-log'),
         ref: JSON.stringify({
-          version: 6,
+          version: 7,
           id,
           fingerprint,
           tuple: [
@@ -1010,7 +1060,13 @@ export function parseLines(lines: Iterable<string>): {
               ? cumulativeObject.total_tokens
               : -1,
           ],
-          models: [...models].sort(),
+          values: mergeDimensionValues(
+            {},
+            {
+              [dimensions.vendor]: [session.model_provider.normalize('NFC')],
+              [dimensions.model]: [...models].sort(),
+            },
+          ),
         }),
       },
     ];
@@ -1129,16 +1185,7 @@ async function readWithState(
     }
     if (
       previousEvidence &&
-      hintFingerprint(recorded.line.hints) !==
-        hintFingerprint(
-          hints.map((hint) => ({
-            ...hint,
-            at:
-              recorded.line.hints[0] && recorded.line.hints[0].at < hint.at
-                ? recorded.line.hints[0].at
-                : hint.at,
-          })),
-        )
+      hintFingerprint(recorded.line.hints) !== hintFingerprint(hints)
     ) {
       result.conflictingHints++;
       if (!result.conflictingActivities.includes(recorded.line.id))
@@ -1157,7 +1204,7 @@ async function readWithState(
         }
         if (
           !current.facts.dimensions[dimensions.model] &&
-          incomingEvidence.models.length === 1
+          (incomingEvidence.values[dimensions.model]?.length ?? 0) === 1
         ) {
           skip('model-conflict');
           if (!result.conflictingActivities.includes(current.id))
@@ -1176,8 +1223,8 @@ async function readWithState(
             0 &&
           JSON.stringify(merged.dimensions) ===
             JSON.stringify(current.facts.dimensions) &&
-          JSON.stringify(mergedEvidence.models) ===
-            JSON.stringify(evidence.models)
+          JSON.stringify(mergedEvidence.values) ===
+            JSON.stringify(evidence.values)
         ) {
           result.superseded++;
           break;
