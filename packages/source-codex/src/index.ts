@@ -36,7 +36,6 @@ export type RecordSink = Pick<SourceContext, 'record' | 'correct' | 'line'>;
 
 /** Check the mathematical JSON number before its conversion can lose precision. */
 function exactNonnegativeInteger(token: string): boolean {
-  if (token.length > 1024) return false;
   const match =
     /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(token);
   if (!match) return false;
@@ -119,56 +118,6 @@ function decodeWire(line: string):
   };
 }
 
-/** Collect a caller-identified rollout until its canonical candidate set is complete. */
-export function createStreamReader(streamKey: string, source: RecordSink) {
-  if (!identifier(streamKey)) throw new TypeError('Invalid stream key');
-  const candidate: unknown = source;
-  if (
-    !candidate ||
-    typeof candidate !== 'object' ||
-    !('record' in candidate) ||
-    typeof candidate.record !== 'function' ||
-    !('correct' in candidate) ||
-    typeof candidate.correct !== 'function' ||
-    !('line' in candidate) ||
-    typeof candidate.line !== 'function'
-  )
-    throw new TypeError('A correction-capable source is required');
-  const lines: string[] = [];
-  let finished = false;
-  let pending: Promise<unknown> = Promise.resolve();
-  return {
-    /** Accumulate fragments without committing a provisional candidate. */
-    read(
-      fragment: Iterable<string> | AsyncIterable<string>,
-    ): Promise<ReadSummary> {
-      if (finished) return Promise.reject(new Error('Stream is finalized'));
-      const operation = pending.then(async () => {
-        const staged: string[] = [];
-        for await (const line of fragment) staged.push(line);
-        lines.push(...staged);
-        return {
-          recorded: 0,
-          superseded: 0,
-          conflictingHints: 0,
-          conflictingActivities: [],
-          skipped: {},
-        };
-      });
-      pending = operation.catch(() => undefined);
-      return operation;
-    },
-    /** Canonicalize the complete input before making any ledger writes. */
-    finish(): Promise<ReadSummary> {
-      if (finished) return Promise.reject(new Error('Stream is finalized'));
-      finished = true;
-      return pending.then(
-        async () =>
-          (await readWithState(lines, source, createParserState())).summary,
-      );
-    },
-  };
-}
 /** Install the vocabulary shared with pricing and reporting. */
 export function registerMeters(registry: MeterRegistry): void {
   for (const meter of meters) registry.register(meter);
@@ -257,6 +206,43 @@ function counts(value: unknown): number[] | undefined {
   );
 }
 
+/** Rank accounting quantities consistently in native and stored evidence. */
+function compareRank(
+  left: {
+    ordinal: number;
+    baseline: number;
+    quantities: readonly bigint[];
+    metadata: string;
+    fingerprint: string;
+  },
+  right: {
+    ordinal: number;
+    baseline: number;
+    quantities: readonly bigint[];
+    metadata: string;
+    fingerprint: string;
+  },
+): number {
+  if (left.ordinal !== right.ordinal)
+    return left.ordinal > right.ordinal ? 1 : -1;
+  if (left.baseline !== right.baseline)
+    return left.baseline > right.baseline ? 1 : -1;
+  for (
+    let i = 0;
+    i < Math.max(left.quantities.length, right.quantities.length);
+    i++
+  ) {
+    const a = left.quantities[i] ?? -1n;
+    const b = right.quantities[i] ?? -1n;
+    if (a !== b) return a > b ? 1 : -1;
+  }
+  if (left.metadata !== right.metadata)
+    return left.metadata > right.metadata ? 1 : -1;
+  if (left.fingerprint !== right.fingerprint)
+    return left.fingerprint > right.fingerprint ? 1 : -1;
+  return 0;
+}
+
 /** Compare native candidates by modeled values, never by JSON spelling or content fields. */
 function compareNativeRows(
   left: Record<string, unknown>,
@@ -308,15 +294,47 @@ function compareNativeRows(
     }
     return (
       row.type === 'event_msg' &&
+      typeof payload?.type === 'string' &&
       ['task_started', 'task_complete', 'turn_aborted'].includes(
-        String(payload?.type),
+        payload.type,
       ) &&
-      identifier(payload?.turn_id)
+      identifier(payload.turn_id)
     );
   };
   const l = usable(left);
   const r = usable(right);
   if (l !== r) return l ? 1 : -1;
+  const nativeCounts = (row: Record<string, unknown>) => {
+    const payload = obj(row.payload);
+    if (row.type !== 'event_msg' || payload?.type !== 'token_count')
+      return undefined;
+    const usage = obj(obj(payload.info)?.total_token_usage);
+    return counts(usage)?.map((n, i) =>
+      i === 4 && usage?.cache_write_input_tokens === undefined
+        ? -1n
+        : BigInt(n),
+    );
+  };
+  const lc = nativeCounts(left);
+  const rc = nativeCounts(right);
+  if (lc && rc) {
+    return compareRank(
+      {
+        ordinal: 0,
+        baseline: 0,
+        quantities: lc,
+        metadata: '',
+        fingerprint: '',
+      },
+      {
+        ordinal: 0,
+        baseline: 0,
+        quantities: rc,
+        metadata: '',
+        fingerprint: '',
+      },
+    );
+  }
   const projection = (row: Record<string, unknown>) => {
     const payload = obj(row.payload);
     const git = obj(payload?.git);
@@ -344,11 +362,10 @@ function compareNativeRows(
     }
     if (
       row.type === 'event_msg' &&
-      ['task_started', 'task_complete', 'turn_aborted'].includes(
-        String(payload?.type),
-      )
+      typeof payload?.type === 'string' &&
+      ['task_started', 'task_complete', 'turn_aborted'].includes(payload.type)
     )
-      return [3, row.type, payload?.type, payload?.turn_id];
+      return [3, row.type, payload.type, payload.turn_id];
     return [0, row.type];
   };
   const a = projection(left);
@@ -366,34 +383,55 @@ function compareNativeRows(
 }
 
 /** Order equally ranked observations by token values, then stable metadata. */
-function compareFacts(left: ActivityFacts, right: ActivityFacts): number {
-  for (const meter of [
+function factsRank(
+  facts: ActivityFacts,
+  evidence: { baselineOrdinal: number; fingerprint: string },
+) {
+  const meterOrder = [
     names.input,
     names.cacheRead,
     names.output,
     names.reasoning,
     names.cacheWrite,
-  ]) {
-    const a = BigInt(
-      left.measurements
+  ];
+  const quantities = meterOrder.map((meter) =>
+    BigInt(
+      facts.measurements
         .find((entry) => entry.meter === meter)
         ?.value.toString() ?? '-1',
-    );
-    const b = BigInt(
-      right.measurements
-        .find((entry) => entry.meter === meter)
-        ?.value.toString() ?? '-1',
-    );
-    if (a !== b) return a > b ? 1 : -1;
-  }
-  const metadata = (facts: ActivityFacts) =>
-    JSON.stringify({
+    ),
+  );
+  return {
+    ordinal: facts.evidenceRank,
+    baseline: evidence.baselineOrdinal,
+    quantities,
+    fingerprint: evidence.fingerprint,
+    metadata: JSON.stringify({
       dimensions: Object.entries(facts.dimensions).sort(),
       occurredAt: facts.occurredAt,
-    });
-  const a = metadata(left);
-  const b = metadata(right);
-  return a === b ? 0 : a > b ? 1 : -1;
+    }),
+  };
+}
+
+/** Compare the common rank fields before inspecting complete fact details. */
+function compareEvidence(
+  left: ActivityFacts,
+  le: { baselineOrdinal: number; fingerprint: string },
+  right: ActivityFacts,
+  re: { baselineOrdinal: number; fingerprint: string },
+): number {
+  const partial = (
+    facts: ActivityFacts,
+    evidence: { baselineOrdinal: number },
+  ) => ({
+    ordinal: facts.evidenceRank,
+    baseline: evidence.baselineOrdinal,
+    quantities: [],
+    metadata: '',
+    fingerprint: '',
+  });
+  const first = compareRank(partial(left, le), partial(right, re));
+  return first || compareRank(factsRank(left, le), factsRank(right, re));
 }
 
 /** Interpret only evidence owned by this reader and bound to the same activity. */
@@ -439,7 +477,7 @@ function readEvidence(
 }
 
 /** State required to interpret a contiguous ordered rollout. */
-export interface ParserState {
+interface ParserState {
   session: Record<string, unknown> | undefined;
   turn: Record<string, unknown> | undefined;
   turnTime: unknown;
@@ -455,7 +493,7 @@ export interface ParserState {
   expectedOrdinal: number | undefined;
 }
 /** Begin interpreting a rollout without retaining any transcript content. */
-export function createParserState(): ParserState {
+function createParserState(): ParserState {
   return {
     session: undefined,
     turn: undefined,
@@ -483,10 +521,11 @@ export type ParsedObservation =
       warnings?: string[];
     };
 /** Parse ordered lines with explicit state; neither the input state nor a ledger is mutated. */
-export function parseLines(
-  lines: Iterable<string>,
-  state: ParserState,
-): { state: ParserState; observations: ParsedObservation[] } {
+export function parseLines(lines: Iterable<string>): {
+  state: ParserState;
+  observations: ParsedObservation[];
+} {
+  const state = createParserState();
   let {
     session,
     turn,
@@ -530,11 +569,18 @@ export function parseLines(
     number,
     Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>
   >();
+  const invalidCandidates = new Set<
+    Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>
+  >();
+  const groups = new Map<
+    number,
+    Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>[]
+  >();
   for (const item of ordered) {
     if (item.kind !== 'row' || item.invalidUsage) continue;
-    const current = winners.get(item.row.ordinal);
-    if (!current || compareNativeRows(item.row, current.row) > 0)
-      winners.set(item.row.ordinal, item);
+    const group = groups.get(item.row.ordinal) ?? [];
+    group.push(item);
+    groups.set(item.row.ordinal, group);
   }
   const seen = new Map<number, Record<string, unknown>[]>();
   for (const decoded of ordered) {
@@ -546,19 +592,56 @@ export function parseLines(
       skip('malformed-record');
       continue;
     }
+    if (!decoded.invalidUsage && !winners.has(decoded.row.ordinal)) {
+      const group = groups.get(decoded.row.ordinal) ?? [];
+      const usable = group.filter((item) => {
+        const payload = obj(item.row.payload);
+        if (item.row.type !== 'event_msg' || payload?.type !== 'token_count')
+          return true;
+        const usage = obj(obj(payload.info)?.total_token_usage);
+        const total = counts(usage);
+        if (!total) return false;
+        if (usage?.cache_write_input_tokens === undefined)
+          total[4] = last[4] ?? 0;
+        const valid =
+          !total.some((n, i) => n < (last[i] ?? 0)) &&
+          (total[1] ?? 0) - (baseline[1] ?? 0) <=
+            (total[0] ?? 0) - (baseline[0] ?? 0);
+        if (!valid) invalidCandidates.add(item);
+        return valid;
+      });
+      const pool = usable.length ? usable : group;
+      const winner = pool.reduce((a, b) =>
+        compareNativeRows(a.row, b.row) >= 0 ? a : b,
+      );
+      winners.set(decoded.row.ordinal, winner);
+    }
     if (!decoded.invalidUsage && winners.get(decoded.row.ordinal) !== decoded) {
       const payload = obj(decoded.row.payload);
+      if (invalidCandidates.has(decoded)) {
+        skip('invalid-usage');
+        continue;
+      }
+      if (
+        decoded.row.type === 'event_msg' &&
+        payload?.type === 'token_count' &&
+        !counts(obj(payload.info)?.total_token_usage)
+      ) {
+        skip('invalid-usage');
+        continue;
+      }
       if (
         decoded.row.type !== 'session_meta' &&
         decoded.row.type !== 'turn_context' &&
         !(
           decoded.row.type === 'event_msg' &&
+          typeof payload?.type === 'string' &&
           [
             'token_count',
             'task_started',
             'task_complete',
             'turn_aborted',
-          ].includes(String(payload?.type))
+          ].includes(payload.type)
         )
       )
         skip('unsupported-type');
@@ -709,7 +792,6 @@ export function parseLines(
       (total[1] ?? 0) - (baseline[1] ?? 0) >
         (total[0] ?? 0) - (baseline[0] ?? 0)
     ) {
-      lastKnown = false;
       skip('invalid-usage');
       continue;
     }
@@ -774,17 +856,6 @@ export function parseLines(
     } catch {
       lastKnown = false;
       skip('malformed-record');
-      continue;
-    }
-    const hasKnownUsage =
-      total.slice(0, 4).some((value, index) => value !== baseline[index]) ||
-      (hasCache && baselineCacheKnown && total[4] !== baseline[4]);
-    if (!hasKnownUsage) {
-      last = total;
-      lastKnown = true;
-      lastCacheKnown = hasCache;
-      lastOrdinal = row.ordinal;
-      skip(warning ?? 'no-usage');
       continue;
     }
     const hints = (
@@ -867,21 +938,13 @@ export function parseLines(
     );
     const previous = readEvidence(current.input.facts, current.input.id);
     if (!incoming || !previous) throw new Error('Invalid parsed evidence');
-    const rank =
-      observation.input.facts.evidenceRank - current.input.facts.evidenceRank;
-    const baseline = incoming.baselineOrdinal - previous.baselineOrdinal;
-    const comparison = compareFacts(
-      observation.input.facts,
-      current.input.facts,
-    );
     if (
-      rank > 0 ||
-      (rank === 0 &&
-        (baseline > 0 ||
-          (baseline === 0 &&
-            (comparison > 0 ||
-              (comparison === 0 &&
-                incoming.fingerprint > previous.fingerprint)))))
+      compareEvidence(
+        observation.input.facts,
+        incoming,
+        current.input.facts,
+        previous,
+      ) > 0
     )
       canonical[index] = observation;
   }
@@ -908,7 +971,6 @@ export function parseLines(
 async function readWithState(
   lines: Iterable<string> | AsyncIterable<string>,
   source: RecordSink,
-  initialState: ParserState,
 ): Promise<{ summary: ReadSummary; state: ParserState }> {
   const candidate: unknown = source;
   if (
@@ -934,7 +996,7 @@ async function readWithState(
   };
   const input: string[] = [];
   for await (const line of lines) input.push(line);
-  const parsed = parseLines(input, initialState);
+  const parsed = parseLines(input);
   const state = parsed.state;
   for (const observation of parsed.observations) {
     if (observation.kind === 'skip') {
@@ -945,6 +1007,14 @@ async function readWithState(
     const { id, hints, facts } = observation.input;
     const { fingerprint } = observation;
     const existing = await source.line(id);
+    // Zero evidence can repair a prior line but does not create a billed turn.
+    if (
+      !existing &&
+      facts.measurements.every((item) => item.value.toString() === '0')
+    ) {
+      skip('no-usage');
+      continue;
+    }
     if (existing && !readEvidence(existing.facts, id)) {
       skip('unsupported-evidence');
       continue;
@@ -983,17 +1053,8 @@ async function readWithState(
           skip('unsupported-evidence');
           break;
         }
-        const factOrder =
-          facts.evidenceRank === current.facts.evidenceRank
-            ? compareFacts(facts, current.facts)
-            : 0;
         if (
-          facts.evidenceRank < current.facts.evidenceRank ||
-          (facts.evidenceRank === current.facts.evidenceRank &&
-            (incomingEvidence.baselineOrdinal < evidence.baselineOrdinal ||
-              (incomingEvidence.baselineOrdinal === evidence.baselineOrdinal &&
-                (factOrder < 0 ||
-                  (factOrder === 0 && fingerprint <= evidence.fingerprint)))))
+          compareEvidence(facts, incomingEvidence, current.facts, evidence) <= 0
         ) {
           result.superseded++;
           break;
@@ -1025,24 +1086,15 @@ async function readWithState(
 }
 
 /** Read one ordered rollout from its beginning. */
-export async function readLines(
+async function readLines(
   lines: Iterable<string> | AsyncIterable<string>,
   source: RecordSink,
 ): Promise<ReadSummary> {
-  const reader = createStreamReader('rollout', source);
-  const result = await reader.read(lines);
-  const remaining = await reader.finish();
-  result.recorded += remaining.recorded;
-  result.superseded += remaining.superseded;
-  result.conflictingHints += remaining.conflictingHints;
-  result.conflictingActivities.push(...remaining.conflictingActivities);
-  for (const [reason, count] of Object.entries(remaining.skipped))
-    result.skipped[reason] = (result.skipped[reason] ?? 0) + count;
-  return result;
+  return (await readWithState(lines, source)).summary;
 }
 
 /** Read one caller-selected file and propagate file errors. */
-export async function readFile(
+async function readFile(
   path: string,
   source: RecordSink,
 ): Promise<ReadSummary> {
@@ -1051,7 +1103,27 @@ export async function readFile(
     crlfDelay: Infinity,
   });
   try {
-    return await readLines(lines, source);
+    const rows: string[] = [];
+    for await (const line of lines) rows.push(line);
+    const headers = rows
+      .map(decodeWire)
+      .filter(
+        (item) =>
+          item.kind === 'row' &&
+          item.row.type === 'session_meta' &&
+          item.row.ordinal === 0 &&
+          identifier(obj(item.row.payload)?.id) &&
+          identifier(obj(item.row.payload)?.model_provider),
+      );
+    if (headers.length > 1)
+      return {
+        recorded: 0,
+        superseded: 0,
+        conflictingHints: 0,
+        conflictingActivities: [],
+        skipped: { 'invalid-rollout': 1 },
+      };
+    return await readLines(rows, source);
   } finally {
     lines.close();
   }
@@ -1061,37 +1133,7 @@ export async function readFile(
 export async function readRoot(
   root: string,
   source: RecordSink,
-  options?: { streamKey: string },
 ): Promise<ReadSummary> {
-  if (options) {
-    /** The caller's key declares that discovered files belong to one stream. */
-    async function* linesIn(directory: string): AsyncGenerator<string> {
-      for (const entry of await readdir(directory, { withFileTypes: true })) {
-        const path = join(directory, entry.name);
-        if (entry.isDirectory()) yield* linesIn(path);
-        else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-          const stream = createReadStream(path);
-          const lines = createInterface({ input: stream, crlfDelay: Infinity });
-          try {
-            for await (const line of lines) yield line;
-          } finally {
-            lines.close();
-            stream.destroy();
-          }
-        }
-      }
-    }
-    const reader = createStreamReader(options.streamKey, source);
-    const result = await reader.read(linesIn(root));
-    const remaining = await reader.finish();
-    result.recorded += remaining.recorded;
-    result.superseded += remaining.superseded;
-    result.conflictingHints += remaining.conflictingHints;
-    result.conflictingActivities.push(...remaining.conflictingActivities);
-    for (const [reason, count] of Object.entries(remaining.skipped))
-      result.skipped[reason] = (result.skipped[reason] ?? 0) + count;
-    return result;
-  }
   const summary: ReadSummary = {
     recorded: 0,
     superseded: 0,
@@ -1099,7 +1141,9 @@ export async function readRoot(
     conflictingActivities: [],
     skipped: {},
   };
-  for (const entry of await readdir(root, { withFileTypes: true })) {
+  const entries = await readdir(root, { withFileTypes: true });
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
     const path = join(root, entry.name);
     const part = entry.isDirectory()
       ? await readRoot(path, source)

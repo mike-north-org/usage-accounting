@@ -1,6 +1,7 @@
 /** Codex turn accounting preserves per-turn usage and excludes content. */
 import { expect, it, vi } from 'vitest';
-import { readLines as readNativeLines, registerMeters } from '../src/index.js';
+import { registerMeters } from '../src/index.js';
+import { readLines as readNativeLines } from './whole-file.js';
 import {
   AccountingError,
   MeterRegistry,

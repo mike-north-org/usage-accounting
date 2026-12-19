@@ -22,13 +22,8 @@ import {
   MemoryIdentityIndex,
   MemoryLedger,
 } from '@usage-accounting/core/testing';
-import {
-  createStreamReader,
-  readFile,
-  readLines,
-  readRoot,
-  registerMeters,
-} from '../src/index.js';
+import { readRoot, registerMeters } from '../src/index.js';
+import { readLines } from './whole-file.js';
 
 /** A fresh accounting system for comparing effective reports. */
 function booksFixture() {
@@ -86,6 +81,181 @@ const header = [
   }),
 ];
 
+it('does not merge separate file fragments into one rollout', async () => {
+  const f = booksFixture();
+  const root = await mkdtemp(join(tmpdir(), 'codex-source-'));
+  try {
+    await writeFile(join(root, 'a.jsonl'), header.join('\n'));
+    await writeFile(join(root, 'b.jsonl'), event(2, 10));
+    await readRoot(root, f.source);
+    expect(
+      await f.source.line(activityId('codex:session-a/turn-a')),
+    ).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('counts a malformed usage candidate even when a valid copy shares its ordinal', async () => {
+  const fixture = booksFixture();
+  const malformed = event(2, 12).replace(
+    '"input_tokens":12',
+    '"input_tokens":"12"',
+  );
+  const result = await readLines(
+    [...header, malformed, event(2, 10)],
+    fixture.source,
+  );
+  expect(result.skipped['invalid-usage']).toBe(1);
+  expect(
+    (
+      await fixture.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('10');
+});
+
+it('ranks same-ordinal snapshots by quantity before event timestamp', async () => {
+  const f = booksFixture();
+  const early = event(2, 15).replace('00:00:00Z', '00:00:01Z');
+  const late = event(2, 10).replace('00:00:00Z', '00:00:02Z');
+  await readLines([...header, early, late], f.source);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+});
+
+it('counts an object discriminant without aborting other rows', async () => {
+  const f = booksFixture();
+  const bad = JSON.stringify({
+    type: 'event_msg',
+    ordinal: 2,
+    payload: { type: { toString: null } },
+  });
+  const result = await readLines([...header, bad, event(2, 10)], f.source);
+  expect(result.skipped['unsupported-type']).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('10');
+});
+
+it('selects a valid snapshot over a larger one with a decreasing cached counter', async () => {
+  const f = booksFixture();
+  const snapshot = (ordinal: number, input: number, cached: number) =>
+    event(ordinal, input).replace(
+      '"cached_input_tokens":0',
+      `"cached_input_tokens":${String(cached)}`,
+    );
+  const context = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 4,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-b', model: 'model-a' },
+  });
+  const result = await readLines(
+    [
+      ...header,
+      snapshot(2, 10, 2),
+      snapshot(3, 15, 3),
+      snapshot(3, 20, 1),
+      context,
+      snapshot(5, 25, 4),
+    ],
+    f.source,
+  );
+  expect(result.skipped['invalid-usage']).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-b'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('10');
+});
+
+it('corrects a provisional positive turn to zero when the baseline is repaired', async () => {
+  const fixture = booksFixture();
+  const next = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 4,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-b', model: 'model-a' },
+  });
+  const malformed = event(3, 15).replace(
+    '"input_tokens":15',
+    '"input_tokens":15.5',
+  );
+  await readLines(
+    [...header, event(2, 10), malformed, next, event(5, 15)],
+    fixture.source,
+  );
+  await readLines(
+    [...header, event(2, 10), event(3, 15), next, event(5, 15)],
+    fixture.source,
+  );
+  expect(
+    (
+      await fixture.source.line(activityId('codex:session-a/turn-b'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('0');
+});
+
+it('skips malformed modeled usage without changing later turns', async () => {
+  const fixture = booksFixture();
+  const malformed = event(3, 12).replace(
+    '"input_tokens":12',
+    '"input_tokens":"12"',
+  );
+  const next = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 4,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-b', model: 'model-a' },
+  });
+  const result = await readLines(
+    [...header, event(2, 10), malformed, next, event(5, 25)],
+    fixture.source,
+  );
+  expect(result.skipped['invalid-usage']).toBe(1);
+  expect(
+    (
+      await fixture.source.line(activityId('codex:session-a/turn-b'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+});
+
+it('treats a long zero-padded ordinal as the same integer', async () => {
+  const plain = booksFixture();
+  const padded = booksFixture();
+  const context = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 3,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-b', model: 'model-a' },
+  });
+  const rows = [...header, event(2, 10), context, event(4, 25)];
+  await readLines(rows, plain.source);
+  await readLines(
+    rows.map((row) =>
+      row === context
+        ? row.replace('"ordinal":3', `"ordinal":3.${'0'.repeat(1023)}`)
+        : row,
+    ),
+    padded.source,
+  );
+  expect(
+    (await padded.source.line(activityId('codex:session-a/turn-b')))?.facts,
+  ).toEqual(
+    (await plain.source.line(activityId('codex:session-a/turn-b')))?.facts,
+  );
+});
+
 // An early file and its later complete copy must lead to the same effective report.
 it('reconciles overlapping rollout snapshots in either order and on replay', async () => {
   const a = booksFixture();
@@ -107,301 +277,6 @@ it('reconciles overlapping rollout snapshots in either order and on replay', asy
       .find((q) => q.meter === 'model-usage:input-tokens')
       ?.value.toString(),
   ).toBe('15');
-});
-
-it('does not resubmit an already processed overlapping ordinal', async () => {
-  const fixture = booksFixture();
-  const record = vi.fn((input: import('@usage-accounting/core').RecordInput) =>
-    fixture.source.record(input),
-  );
-  const reader = createStreamReader('stream-a', { ...fixture.source, record });
-  const rows = [
-    ...header,
-    event(2, 10),
-    JSON.stringify({
-      type: 'turn_context',
-      ordinal: 3,
-      timestamp: '2024-01-01T00:00:00Z',
-      payload: { turn_id: 'turn-b', model: 'model-a' },
-    }),
-    event(4, 25),
-  ];
-  await reader.read(rows.slice(0, 3));
-  await reader.read(rows.slice(2));
-  await reader.finish();
-  expect(record).toHaveBeenCalledTimes(2);
-});
-
-it('converges conflicting fragments without discarding later rows', async () => {
-  for (const reverse of [false, true]) {
-    const f = booksFixture();
-    const reader = createStreamReader('stream-a', f.source);
-    await reader.read([...header, event(2, 10)]);
-    const added = event(3, 20);
-    const conflict = event(2, 11);
-    await reader.read(reverse ? [conflict, added] : [added, conflict]);
-    await reader.finish();
-    expect(
-      (
-        await f.source.line(activityId('codex:session-a/turn-a'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('20');
-  }
-});
-
-it('accepts a differently formatted equivalent overlap and counts only new rows', async () => {
-  const f = booksFixture();
-  const reader = createStreamReader('stream-a', f.source);
-  await reader.read([...header, event(2, 10)]);
-  const context = JSON.stringify({
-    type: 'turn_context',
-    ordinal: 3,
-    timestamp: '2024-01-01T00:00:00Z',
-    payload: { turn_id: 'turn-b', model: 'model-a' },
-  });
-  await reader.read([' ' + event(2, 10), context, event(4, 25)]);
-  const second = await reader.finish();
-  expect(second).toMatchObject({
-    recorded: 2,
-    superseded: 0,
-    skipped: { 'context-record': 3 },
-  });
-  expect(
-    (
-      await f.source.line(activityId('codex:session-a/turn-b'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('15');
-});
-
-it('does not accept a lossy fractional counter as an equivalent overlapping row', async () => {
-  const f = booksFixture();
-  const reader = createStreamReader('stream-a', f.source);
-  await reader.read([...header, event(2, 1)]);
-  const fractional = event(2, 1).replace(
-    '"input_tokens":1',
-    '"input_tokens":1.00000000000000001',
-  );
-  await reader.read([fractional]);
-  const result = await reader.finish();
-  expect(result.skipped['malformed-record']).toBe(1);
-  expect(
-    (
-      await f.source.line(activityId('codex:session-a/turn-a'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('1');
-});
-
-it('lets a valid overlap repair a malformed snapshot in either arrival order', async () => {
-  const valid = event(2, 10);
-  const malformed = valid.replace(
-    '"input_tokens":10',
-    '"input_tokens":10.00000000000000001',
-  );
-  const next = JSON.stringify({
-    type: 'turn_context',
-    ordinal: 3,
-    timestamp: '2024-01-01T00:00:00Z',
-    payload: { turn_id: 'turn-b', model: 'model-a' },
-  });
-  for (const reverse of [false, true]) {
-    const fixture = booksFixture();
-    const reader = createStreamReader('stream-a', fixture.source);
-    await reader.read(header);
-    const candidates = reverse ? [valid, malformed] : [malformed, valid];
-    for (const candidate of candidates) await reader.read([candidate]);
-    await reader.read([next, event(4, 25)]);
-    await reader.finish();
-    expect(
-      (
-        await fixture.source.line(activityId('codex:session-a/turn-a'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('10');
-    expect(
-      (
-        await fixture.source.line(activityId('codex:session-a/turn-b'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('15');
-  }
-});
-
-it('recovers a dependent turn when its valid predecessor arrives after the turn', async () => {
-  const valid = event(2, 10);
-  const malformed = valid.replace(
-    '"input_tokens":10',
-    '"input_tokens":10.00000000000000001',
-  );
-  const next = JSON.stringify({
-    type: 'turn_context',
-    ordinal: 3,
-    timestamp: '2024-01-01T00:00:00Z',
-    payload: { turn_id: 'turn-b', model: 'model-a' },
-  });
-  const f = booksFixture();
-  const reader = createStreamReader('stream-a', f.source);
-  await reader.read([...header, malformed, next, event(4, 25)]);
-  expect(
-    await f.source.line(activityId('codex:session-a/turn-b')),
-  ).toBeUndefined();
-  await reader.read([valid]);
-  await reader.finish();
-  expect(
-    (
-      await f.source.line(activityId('codex:session-a/turn-a'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('10');
-  expect(
-    (
-      await f.source.line(activityId('codex:session-a/turn-b'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('15');
-});
-
-it('keeps skip counts invariant when a late valid copy repairs a dependent turn', async () => {
-  const valid = event(2, 10);
-  const malformed = valid.replace(
-    '"input_tokens":10',
-    '"input_tokens":10.00000000000000001',
-  );
-  const next = JSON.stringify({
-    type: 'turn_context',
-    ordinal: 3,
-    timestamp: '2024-01-01T00:00:00Z',
-    payload: { turn_id: 'turn-b', model: 'model-a' },
-  });
-  const f = booksFixture();
-  const reader = createStreamReader('stream-a', f.source);
-  const first = await reader.read([...header, malformed, next, event(4, 25)]);
-  await reader.read([valid]);
-  const second = await reader.finish();
-  const combined: Record<string, number> = { ...first.skipped };
-  for (const [reason, count] of Object.entries(second.skipped))
-    combined[reason] = (combined[reason] ?? 0) + count;
-  expect(combined).toEqual({ 'context-record': 3, 'malformed-record': 1 });
-});
-
-it.each([false, true])(
-  'accepts a valid and malformed copy of one ordinal in the same fragment',
-  async (reverse) => {
-    const f = booksFixture();
-    const reader = createStreamReader('stream-a', f.source);
-    const valid = event(2, 10);
-    const bad = valid.replace(
-      '"input_tokens":10',
-      '"input_tokens":10.00000000000000001',
-    );
-    const next = JSON.stringify({
-      type: 'turn_context',
-      ordinal: 3,
-      timestamp: '2024-01-01T00:00:00Z',
-      payload: { turn_id: 'turn-b', model: 'model-a' },
-    });
-    await reader.read([
-      ...header,
-      ...(reverse ? [valid, bad] : [bad, valid]),
-      next,
-      event(4, 25),
-    ]);
-    const result = await reader.finish();
-    expect(result.skipped['malformed-record']).toBe(1);
-    expect(
-      (
-        await f.source.line(activityId('codex:session-a/turn-a'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('10');
-    expect(
-      (
-        await f.source.line(activityId('codex:session-a/turn-b'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('15');
-  },
-);
-
-it('ignores malformed usage without suppressing later turns in either ingestion path', async () => {
-  const bad = event(3, 12).replace('"input_tokens":12', '"input_tokens":12.5');
-  const next = JSON.stringify({
-    type: 'turn_context',
-    ordinal: 4,
-    timestamp: '2024-01-01T00:00:00Z',
-    payload: { turn_id: 'turn-b', model: 'model-a' },
-  });
-  const rows = [...header, event(2, 10), bad, next, event(5, 25)];
-  const a = booksFixture();
-  const b = booksFixture();
-  const whole = await readLines(rows, a.source);
-  const reader = createStreamReader('stream-a', b.source);
-  await reader.read(rows);
-  const chunked = await reader.finish();
-  expect(whole.skipped['malformed-record']).toBe(1);
-  expect(chunked.skipped).toEqual(whole.skipped);
-  for (const f of [a, b])
-    expect(
-      (
-        await f.source.line(activityId('codex:session-a/turn-b'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('15');
-});
-
-it('reports unresolved gap coverage consistently when a stream is finalized', async () => {
-  const context = JSON.stringify({
-    type: 'turn_context',
-    ordinal: 4,
-    timestamp: '2024-01-01T00:00:00Z',
-    payload: { turn_id: 'turn-b', model: 'model-a' },
-  });
-  const rows = [...header, event(2, 10), context, event(5, 25)];
-  const a = booksFixture();
-  const b = booksFixture();
-  const whole = await readLines(rows, a.source);
-  const stream = createStreamReader('stream-a', b.source);
-  const first = await stream.read(rows);
-  const end = await stream.finish();
-  const combined: Record<string, number> = { ...first.skipped };
-  for (const [key, count] of Object.entries(end.skipped))
-    combined[key] = (combined[key] ?? 0) + count;
-  expect(combined).toEqual(whole.skipped);
-  expect(whole.skipped['unknown-baseline']).toBe(1);
-  expect(
-    (
-      await a.source.line(activityId('codex:session-a/turn-a'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('10');
-  expect(
-    await a.source.line(activityId('codex:session-a/turn-b')),
-  ).toBeUndefined();
-});
-
-it('reconciles a dependent turn when an omitted predecessor observation arrives later', async () => {
-  const f = booksFixture();
-  const reader = createStreamReader('stream-a', f.source);
-  const malformed = event(3, 15).replace(
-    '"input_tokens":15',
-    '"input_tokens":15.00000000000000001',
-  );
-  const bContext = JSON.stringify({
-    type: 'turn_context',
-    ordinal: 4,
-    timestamp: '2024-01-01T00:00:00Z',
-    payload: { turn_id: 'turn-b', model: 'model-a' },
-  });
-  await reader.read([
-    ...header,
-    event(2, 10),
-    malformed,
-    bContext,
-    event(5, 25),
-  ]);
-  await reader.read([event(3, 15)]);
-  await reader.finish();
-  expect(
-    (
-      await f.source.line(activityId('codex:session-a/turn-a'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('15');
-  expect(
-    (
-      await f.source.line(activityId('codex:session-a/turn-b'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('10');
 });
 
 it('prefers the more complete baseline for the same native turn in either file order', async () => {
@@ -435,25 +310,6 @@ it('prefers the more complete baseline for the same native turn in either file o
       )?.facts.measurements[0]?.value.toString(),
     ).toBe('10');
   }
-});
-
-it('accepts exact integer exponent spellings in whole and fragmented input', async () => {
-  const f = booksFixture();
-  const g = booksFixture();
-  const raw = event(3, 15)
-    .replace('"ordinal":3', '"ordinal":3e0')
-    .replace('"input_tokens":15', '"input_tokens":1.5e1');
-  const rows = [...header, event(2, 10), raw];
-  await readLines(rows, f.source);
-  const stream = createStreamReader('stream-a', g.source);
-  await stream.read(rows);
-  await stream.finish();
-  for (const fixture of [f, g])
-    expect(
-      (
-        await fixture.source.line(activityId('codex:session-a/turn-a'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('15');
 });
 
 it('uses percent-encoded colons for native session and turn identifiers', async () => {
@@ -502,39 +358,7 @@ it('ignores unrelated numeric fields and recovers after an invalid usage snapsho
   ).toBe('15');
 });
 
-it('keeps whole and fragmented ingestion equal around malformed JSON', async () => {
-  const rows = [
-    ...header,
-    event(2, 10),
-    '{',
-    JSON.stringify({
-      type: 'turn_context',
-      ordinal: 3,
-      timestamp: '2024-01-01T00:00:00Z',
-      payload: { turn_id: 'turn-b', model: 'model-a' },
-    }),
-    event(4, 25),
-  ];
-  const a = booksFixture();
-  const b = booksFixture();
-  const whole = await readLines(rows, a.source);
-  const stream = createStreamReader('stream-a', b.source);
-  await stream.read(rows);
-  const fragment = await stream.finish();
-  expect(whole.skipped['malformed-json']).toBe(1);
-  expect(fragment.skipped['malformed-json']).toBe(1);
-  const asOf = instant('2024-01-01T01:00:00Z');
-  expect(await a.books.report(await a.books.cut(), { asOf })).toEqual(
-    await b.books.report(await b.books.cut(), { asOf }),
-  );
-  expect(
-    (
-      await a.source.line(activityId('codex:session-a/turn-b'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('15');
-});
-
-it('preserves books and skip counts across ingestion APIs, chunk order and JSON formatting', async () => {
+it('preserves books and skip counts across whole-file JSON formatting', async () => {
   await fc.assert(
     fc.asyncProperty(
       fc.array(fc.integer({ min: 1, max: 25 }), { minLength: 2, maxLength: 5 }),
@@ -577,11 +401,9 @@ it('preserves books and skip counts across ingestion APIs, chunk order and JSON 
           ...tail,
         ];
         const a = booksFixture();
-        const b = booksFixture();
         const c = booksFixture();
         const d = booksFixture();
         const expected = await readLines(rows, a.source);
-        const stream = createStreamReader('stream-a', b.source);
         const format = (row: string) => {
           if (row === '{' || (badKind === 2 && row === bad)) return ` ${row}`;
           if (!reorderKeys) return ` ${row}`;
@@ -590,35 +412,18 @@ it('preserves books and skip counts across ingestion APIs, chunk order and JSON 
             Object.fromEntries(Object.entries(value).reverse()),
           );
         };
-        const split = 1 + (splitSeed % (rows.length - 1));
-        const chunks = [rows.slice(0, split), rows.slice(split).map(format)];
-        if (reverse) chunks.reverse();
-        const summaries = [];
-        for (const chunk of chunks) summaries.push(await stream.read(chunk));
-        summaries.push(await stream.finish());
-        const skips: Record<string, number> = {};
-        for (const summary of summaries)
-          for (const [reason, count] of Object.entries(summary.skipped))
-            skips[reason] = (skips[reason] ?? 0) + count;
-        expect(skips).toEqual(expected.skipped);
+        const formatted = rows.map((row, index) =>
+          (index + splitSeed) % 2 === Number(reverse) ? format(row) : row,
+        );
         const root = await mkdtemp(join(tmpdir(), 'codex-source-'));
         try {
           const path = join(root, 'rollout.jsonl');
           await writeFile(path, rows.join('\n'));
-          const fromFile = await readFile(path, c.source);
+          const fromFile = await readRoot(root, c.source);
           const parts = join(root, 'parts');
           await mkdir(parts);
-          await writeFile(
-            join(parts, 'part-a.jsonl'),
-            (chunks[0] ?? []).join('\n'),
-          );
-          await writeFile(
-            join(parts, 'part-b.jsonl'),
-            (chunks[1] ?? []).join('\n'),
-          );
-          const fromRoot = await readRoot(parts, d.source, {
-            streamKey: 'stream-a',
-          });
+          await writeFile(join(parts, 'part-a.jsonl'), formatted.join('\n'));
+          const fromRoot = await readRoot(parts, d.source);
           expect(fromFile.skipped).toEqual(expected.skipped);
           expect(fromRoot.skipped).toEqual(expected.skipped);
           const asOf = instant('2024-01-01T01:00:00Z');
@@ -633,7 +438,7 @@ it('preserves books and skip counts across ingestion APIs, chunk order and JSON 
                 await a.source.line(activityId(`codex:session-a/${id}`))
               )?.facts.measurements[0]?.value.toString(),
             ).toBe(String(amounts[index]));
-          for (const fixture of [b, c, d]) {
+          for (const fixture of [c, d]) {
             expect(
               await fixture.books.report(await fixture.books.cut(), { asOf }),
             ).toEqual(report);
@@ -654,39 +459,6 @@ it('preserves books and skip counts across ingestion APIs, chunk order and JSON 
     { numRuns: 100 },
   );
 }, 30000);
-
-it.each([undefined, null, '3'])(
-  'keeps books equal across APIs when a row lacks a usable ordinal',
-  async (ordinal) => {
-    const malformed = JSON.stringify({
-      type: 'future',
-      ...(ordinal === undefined ? {} : { ordinal }),
-    });
-    const context = JSON.stringify({
-      type: 'turn_context',
-      ordinal: 3,
-      timestamp: '2024-01-01T00:00:00Z',
-      payload: { turn_id: 'turn-b', model: 'model-a' },
-    });
-    const rows = [...header, event(2, 10), malformed, context, event(4, 25)];
-    const a = booksFixture();
-    const b = booksFixture();
-    const whole = await readLines(rows, a.source);
-    const stream = createStreamReader('stream-a', b.source);
-    await stream.read(rows);
-    const chunked = await stream.finish();
-    expect(whole.skipped).toEqual(chunked.skipped);
-    const asOf = instant('2024-01-01T01:00:00Z');
-    expect(await a.books.report(await a.books.cut(), { asOf })).toEqual(
-      await b.books.report(await b.books.cut(), { asOf }),
-    );
-    expect(
-      (
-        await a.source.line(activityId('codex:session-a/turn-b'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('15');
-  },
-);
 
 it.each([
   { turn_id: '  ', model: 'model-a', timestamp: '2024-01-01T00:00:00Z' },
@@ -770,139 +542,6 @@ it('converges concurrent same-rank corrections with different winning evidence',
   ).toEqual(
     (await expected.source.line(activityId('codex:session-a/turn-a')))?.facts,
   );
-});
-
-it('counts malformed fragment records while retaining valid fragments', async () => {
-  const f = booksFixture();
-  const reader = createStreamReader('stream-a', f.source);
-  await reader.read(['{', ...header, event(2, 10)]);
-  const summary = await reader.finish();
-  expect(summary.skipped['malformed-json']).toBe(1);
-  expect(
-    (
-      await f.source.line(activityId('codex:session-a/turn-a'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('10');
-});
-
-it('reconciles overlapping chunks in either order to the unsplit turn totals', async () => {
-  const rows = [
-    ...header,
-    event(2, 10),
-    JSON.stringify({
-      type: 'turn_context',
-      ordinal: 3,
-      timestamp: '2024-01-01T00:00:00Z',
-      payload: { turn_id: 'turn-b', model: 'model-a' },
-    }),
-    event(4, 25),
-  ];
-  const full = booksFixture();
-  await readLines(rows, full.source);
-  const asOf = instant('2024-01-01T01:00:00Z');
-  const expected = await full.books.report(await full.books.cut(), { asOf });
-  expect(expected.suspense.lines).toBe(2);
-  expect(
-    expected.suspense.quantities
-      .find((q) => q.meter === 'model-usage:input-tokens')
-      ?.value.toString(),
-  ).toBe('25');
-  for (const chunks of [
-    [rows.slice(0, 3), rows.slice(2)],
-    [rows.slice(2), rows.slice(0, 3)],
-  ]) {
-    const fixture = booksFixture();
-    const reader = createStreamReader('stream-a', fixture.source);
-    for (const chunk of chunks) await reader.read(chunk);
-    await reader.finish();
-    expect(
-      await fixture.books.report(await fixture.books.cut(), { asOf }),
-    ).toEqual(expected);
-    expect(
-      (
-        await fixture.source.line(activityId('codex:session-a/turn-a'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('10');
-    expect(
-      (
-        await fixture.source.line(activityId('codex:session-a/turn-b'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('15');
-  }
-});
-
-it('reads overlapping files for one rollout through the root API', async () => {
-  const f = booksFixture();
-  const rows = [
-    ...header,
-    event(2, 10),
-    JSON.stringify({
-      type: 'turn_context',
-      ordinal: 3,
-      timestamp: '2024-01-01T00:00:00Z',
-      payload: { turn_id: 'turn-b', model: 'model-a' },
-    }),
-    event(4, 25),
-  ];
-  const root = await mkdtemp(join(tmpdir(), 'codex-source-'));
-  try {
-    await writeFile(join(root, 'part-a.jsonl'), rows.slice(0, 3).join('\n'));
-    await writeFile(join(root, 'part-b.jsonl'), rows.slice(2).join('\n'));
-    await readRoot(root, f.source, { streamKey: 'stream-a' });
-    expect(
-      (
-        await f.source.line(activityId('codex:session-a/turn-a'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('10');
-    expect(
-      (
-        await f.source.line(activityId('codex:session-a/turn-b'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('15');
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-it('reads disjoint caller-grouped fragments in either filename order', async () => {
-  const rows = [
-    ...header,
-    event(2, 10),
-    JSON.stringify({
-      type: 'turn_context',
-      ordinal: 3,
-      timestamp: '2024-01-01T00:00:00Z',
-      payload: { turn_id: 'turn-b', model: 'model-a' },
-    }),
-    event(4, 25),
-  ];
-  for (const reverse of [false, true]) {
-    const f = booksFixture();
-    const root = await mkdtemp(join(tmpdir(), 'codex-source-'));
-    try {
-      await writeFile(
-        join(root, reverse ? 'z.jsonl' : 'a.jsonl'),
-        rows.slice(0, 3).join('\n'),
-      );
-      await writeFile(
-        join(root, reverse ? 'a.jsonl' : 'z.jsonl'),
-        rows.slice(3).join('\n'),
-      );
-      await readRoot(root, f.source, { streamKey: 'stream-a' });
-      expect(
-        (
-          await f.source.line(activityId('codex:session-a/turn-a'))
-        )?.facts.measurements[0]?.value.toString(),
-      ).toBe('10');
-      expect(
-        (
-          await f.source.line(activityId('codex:session-a/turn-b'))
-        )?.facts.measurements[0]?.value.toString(),
-      ).toBe('15');
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  }
 });
 
 it('keeps distinct sessions separate when discovering rollout files', async () => {
@@ -1030,39 +669,6 @@ it('handles conflicting copies of the same ranked observation independently of a
   expect(await a.books.report(await a.books.cut(), { asOf })).toEqual(
     await b.books.report(await b.books.cut(), { asOf }),
   );
-});
-
-it('converges conflicting valid copies of one ordinal across stream arrival orders', async () => {
-  for (const reverse of [false, true]) {
-    const f = booksFixture();
-    const reader = createStreamReader('stream-a', f.source);
-    const a = event(2, 10);
-    const b = event(2, 20);
-    await reader.read([...header, reverse ? b : a]);
-    await reader.read([reverse ? a : b]);
-    await reader.finish();
-    expect(
-      (
-        await f.source.line(activityId('codex:session-a/turn-a'))
-      )?.facts.measurements[0]?.value.toString(),
-    ).toBe('20');
-  }
-});
-
-it('does not write an incomplete candidate set before canonicalization is finalized', async () => {
-  const fixture = booksFixture();
-  const reader = createStreamReader('stream-a', fixture.source);
-  await reader.read([...header, event(2, 10)]);
-  expect(
-    await fixture.source.line(activityId('codex:session-a/turn-a')),
-  ).toBeUndefined();
-  await reader.read([event(2, 20)]);
-  await reader.finish();
-  expect(
-    (
-      await fixture.source.line(activityId('codex:session-a/turn-a'))
-    )?.facts.measurements[0]?.value.toString(),
-  ).toBe('20');
 });
 
 it('writes only the canonical observation for a multi-snapshot turn', async () => {

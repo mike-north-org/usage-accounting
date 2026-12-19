@@ -3,8 +3,30 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { readFile, readRoot } from '../src/index.js';
+import { readRoot } from '../src/index.js';
 import type { SourceContext } from '@usage-accounting/core';
+
+it('skips a file containing more than one rollout header', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'codex-source-'));
+  const sink = {
+    record: vi.fn(),
+    correct: vi.fn(),
+    line: vi.fn(),
+  } as unknown as Pick<SourceContext, 'record' | 'correct' | 'line'>;
+  const header = JSON.stringify({
+    type: 'session_meta',
+    ordinal: 0,
+    payload: { id: 'session-a', model_provider: 'vendor-a' },
+  });
+  try {
+    await writeFile(join(root, 'rollout.jsonl'), `${header}\n${header}\n`);
+    const result = await readRoot(root, sink);
+    expect(result.skipped['invalid-rollout']).toBe(1);
+    expect(sink.record).not.toHaveBeenCalled();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 it('counts invalid records in nested JSONL files and propagates missing roots', async () => {
   const root = await mkdtemp(join(tmpdir(), 'codex-source-'));
@@ -27,7 +49,6 @@ it('counts invalid records in nested JSONL files and propagates missing roots', 
       conflictingActivities: [],
       skipped: { 'malformed-json': 1, 'malformed-record': 1 },
     });
-    await expect(readFile(join(root, 'absent.jsonl'), sink)).rejects.toThrow();
     await expect(readRoot(join(root, 'absent'), sink)).rejects.toThrow();
     expect(sink.record).not.toHaveBeenCalled();
   } finally {
@@ -75,7 +96,7 @@ it('propagates accounting failures', async () => {
     ];
     const path = join(root, 'rollout.jsonl');
     await writeFile(path, lines.map((x) => JSON.stringify(x)).join('\n'));
-    await expect(readFile(path, sink)).rejects.toBe(failure);
+    await expect(readRoot(root, sink)).rejects.toBe(failure);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

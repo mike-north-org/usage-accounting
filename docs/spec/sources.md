@@ -183,9 +183,8 @@ compares the four token counts numerically in input, cached input, output,
 reasoning order, then compares model and time metadata to select a deterministic
 effective fact set. This is a tie-break for conflicting evidence, not a guarantee
 that the chosen copy is more accurate.
-The reader requires a session header and an intact baseline; an invalid usage
-snapshot makes a later turn's baseline unknown unless another
-valid snapshot of the same turn restores it. Conflicting posting inputs are
+The reader requires a session header and an intact baseline; a malformed usage
+snapshot is skipped without replacing the last valid snapshot. Conflicting posting inputs are
 counted and named for the composer, as specified in section 1; effective facts
 converge by the ordering above.
 The turn-context timestamp is used for the activity and hints, so later usage
@@ -202,20 +201,15 @@ to one model without an additional breakdown.
 In the inspected file, ordinals began at zero and increased by one for every
 record. The reader requires a header ordinal of zero and treats a gap as an
 unknown baseline, counting subsequent usage records as skips.
-For overlapping fragments, a caller can retain a stream reader identified by a
-caller-supplied key. It buffers gaps, rejects conflicting contents for one
-ordinal, and processes the contiguous prefix as it becomes available.
-Call `finish` when no more fragments will arrive; unresolved records and
-deferred baseline skips are then counted. Whole-file readers finalize automatically.
-By default `readRoot` treats each file as a separate rollout. When the caller
-knows that all files under a root are fragments of one rollout, it can supply
-`streamKey` to group them through one stream reader without inferring identity
-from file contents or names.
-The pure `parseLines` API accepts ordered lines and explicit parser state,
-returning a new state with sanitized observations or skip reasons. Ledger
-reconciliation is performed separately by the reader.
+`readRoot` treats each file as a separate rollout. It does not merge files or
+infer that separate files are fragments of the same rollout. A file containing
+more than one valid rollout header is skipped as `invalid-rollout`.
+The pure `parseLines` function interprets one complete rollout and returns
+sanitized observations and skip reasons. Ledger reconciliation is performed
+separately by the reader.
 An observation whose per-turn delta is zero across all supported token
-meters is counted as `no-usage`, rather than creating a zero-usage activity.
+meters is counted as `no-usage` if no activity exists; it can correct an
+existing activity to zero when its evidence wins.
 When present, cumulative `cache_write_input_tokens` is differenced by turn
 and emitted as the **Proposed, pending confirmation** shared meter
 `model-usage:cache-creation-input-tokens`; cache-write-only usage is not zero.

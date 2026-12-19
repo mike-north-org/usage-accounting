@@ -1,72 +1,6 @@
 /** The parser observes rollout lines without writing to an accounting sink. */
 import { expect, it } from 'vitest';
-import { createParserState, parseLines } from '../src/index.js';
-
-it('returns sanitized observations and updated explicit state without mutating its input', () => {
-  const initial = createParserState();
-  const before = structuredClone(initial);
-  const context = parseLines(
-    [
-      JSON.stringify({
-        type: 'session_meta',
-        ordinal: 0,
-        payload: {
-          id: 'session-a',
-          model_provider: 'vendor-a',
-          instructions: 'private text',
-        },
-      }),
-      JSON.stringify({
-        type: 'turn_context',
-        ordinal: 1,
-        timestamp: '2024-01-01T00:00:00Z',
-        payload: { turn_id: 'turn-a', model: 'model-a' },
-      }),
-    ],
-    initial,
-  );
-  expect(initial).toEqual(before);
-  expect(context.observations).toEqual([
-    { kind: 'skip', reason: 'context-record' },
-    { kind: 'skip', reason: 'context-record' },
-  ]);
-  const contextBefore = structuredClone(context.state);
-  const result = parseLines(
-    [
-      JSON.stringify({
-        type: 'event_msg',
-        ordinal: 2,
-        timestamp: '2024-01-01T00:00:00Z',
-        payload: {
-          type: 'token_count',
-          info: {
-            total_token_usage: {
-              input_tokens: 10,
-              cached_input_tokens: 2,
-              output_tokens: 3,
-              reasoning_output_tokens: 1,
-            },
-          },
-        },
-      }),
-    ],
-    context.state,
-  );
-  expect(context.state).toEqual(contextBefore);
-  const observation = result.observations[0];
-  expect(observation?.kind).toBe('record');
-  if (!observation || observation.kind !== 'record')
-    throw new Error('expected observation');
-  expect(observation.input.id).toBe('codex:session-a/turn-a');
-  expect(
-    observation.input.facts.measurements.map((q) => q.value.toString()),
-  ).toEqual(['10', '2', '3', '1']);
-  expect(
-    JSON.stringify(result, (_key, value: unknown) =>
-      typeof value === 'bigint' ? String(value) : value,
-    ),
-  ).not.toContain('private text');
-});
+import { parseLines } from '../src/index.js';
 
 it('canonicalizes the same rollout regardless of record arrival order', () => {
   const rows = [
@@ -98,11 +32,8 @@ it('canonicalizes the same rollout regardless of record arrival order', () => {
       },
     }),
   ];
-  const a = parseLines(rows, createParserState());
-  const b = parseLines(
-    [...rows].reverse().map((row) => ` ${row}`),
-    createParserState(),
-  );
+  const a = parseLines(rows);
+  const b = parseLines([...rows].reverse().map((row) => ` ${row}`));
   expect(b.observations).toEqual(a.observations);
 });
 
@@ -138,8 +69,8 @@ it('canonicalizes a malformed and valid copy of one ordinal independent of order
     '"input_tokens":10',
     '"input_tokens":10.00000000000000001',
   );
-  const left = parseLines([h, c, bad, valid], createParserState());
-  const right = parseLines([h, c, valid, bad], createParserState());
+  const left = parseLines([h, c, bad, valid]);
+  const right = parseLines([h, c, valid, bad]);
   expect(left.observations).toEqual(right.observations);
   expect(left.observations.some((item) => item.kind === 'record')).toBe(true);
   expect(
@@ -179,11 +110,8 @@ it('deduplicates semantically identical valid records before folding state', () 
       },
     }),
   ];
-  const once = parseLines(rows, createParserState());
-  const duplicate = parseLines(
-    [...rows, ` ${rows[2] ?? ''}`],
-    createParserState(),
-  );
+  const once = parseLines(rows);
+  const duplicate = parseLines([...rows, ` ${rows[2] ?? ''}`]);
   expect(duplicate).toEqual(once);
 });
 
@@ -216,8 +144,8 @@ it('chooses the same observation from conflicting valid copies before folding', 
         },
       },
     });
-  const left = parseLines([h, c, token(10), token(20)], createParserState());
-  const right = parseLines([h, c, token(20), token(10)], createParserState());
+  const left = parseLines([h, c, token(10), token(20)]);
+  const right = parseLines([h, c, token(20), token(10)]);
   expect(left.observations).toEqual(right.observations);
   const recorded = left.observations.filter((item) => item.kind === 'record');
   expect(recorded).toHaveLength(1);
@@ -256,7 +184,7 @@ it('counts an unsupported same-ordinal candidate without changing a valid turn',
     }),
     JSON.stringify({ type: 'future', ordinal: 2 }),
   ];
-  const result = parseLines(rows, createParserState());
+  const result = parseLines(rows);
   expect(
     result.observations.filter(
       (item) => item.kind === 'skip' && item.reason === 'unsupported-type',
