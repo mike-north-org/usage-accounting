@@ -466,7 +466,9 @@ function factsRank(
     quantities,
     fingerprint: evidence.fingerprint,
     metadata: JSON.stringify({
-      dimensions: Object.entries(facts.dimensions).sort(),
+      dimensions: Object.entries(facts.dimensions)
+        .filter(([key]) => key !== dimensions.model)
+        .sort(),
       occurredAt: facts.occurredAt,
     }),
   };
@@ -1104,7 +1106,6 @@ async function readWithState(
     }
     for (const reason of observation.warnings ?? []) skip(reason);
     const { id, hints, facts } = observation.input;
-    const { fingerprint } = observation;
     const existing = await source.line(id);
     if (existing && !readEvidence(existing.facts, id)) {
       skip('unsupported-evidence');
@@ -1128,7 +1129,16 @@ async function readWithState(
     }
     if (
       previousEvidence &&
-      hintFingerprint(recorded.line.hints) !== fingerprint
+      hintFingerprint(recorded.line.hints) !==
+        hintFingerprint(
+          hints.map((hint) => ({
+            ...hint,
+            at:
+              recorded.line.hints[0] && recorded.line.hints[0].at < hint.at
+                ? recorded.line.hints[0].at
+                : hint.at,
+          })),
+        )
     ) {
       result.conflictingHints++;
       if (!result.conflictingActivities.includes(recorded.line.id))
@@ -1143,6 +1153,15 @@ async function readWithState(
         const evidence = readEvidence(current.facts, id);
         if (!evidence) {
           skip('unsupported-evidence');
+          break;
+        }
+        if (
+          !current.facts.dimensions[dimensions.model] &&
+          incomingEvidence.models.length === 1
+        ) {
+          skip('model-conflict');
+          if (!result.conflictingActivities.includes(current.id))
+            result.conflictingActivities.push(current.id);
           break;
         }
         const merged = mergeCumulative(facts, current.facts, id);

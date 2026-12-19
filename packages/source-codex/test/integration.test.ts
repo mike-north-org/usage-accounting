@@ -1711,6 +1711,84 @@ it('removes the model when a later scan reveals multiple session models', async 
   expect(facts?.dimensions.model).toBeUndefined();
 });
 
+it('selects the same vendor after accumulating model evidence in either order', async () => {
+  const files = ['a', 'b', 'c'].map((vendor) => [
+    JSON.stringify({
+      type: 'session_meta',
+      ordinal: 0,
+      payload: { id: 'session-a', model_provider: `vendor-${vendor}` },
+    }),
+    ...(vendor === 'a' ? [] : [header[1] ?? '']),
+    event(2, 0),
+  ]);
+  const results = [];
+  for (const order of [
+    [0, 1, 2],
+    [0, 2, 1],
+  ]) {
+    const fixture = booksFixture();
+    for (const index of order) {
+      const file = files[index];
+      if (!file) throw new Error('missing fixture');
+      await readLines(file, fixture.source);
+    }
+    results.push((await fixture.source.line(responseId(2)))?.facts);
+  }
+  expect(results[0]).toEqual(results[1]);
+});
+
+it('reports legacy model ambiguity without applying a single-model correction', async () => {
+  const fixture = booksFixture();
+  const second = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 3,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { model: 'model-b', turn_id: 'turn-b' },
+  });
+  const legacy = {
+    ...fixture.source,
+    record: (input: import('@usage-accounting/core').RecordInput) => {
+      const ref = JSON.parse(input.facts.evidence[0]?.ref ?? '{}') as {
+        id: string;
+        fingerprint: string;
+        tuple: number[];
+      };
+      return fixture.source.record({
+        ...input,
+        facts: {
+          ...input.facts,
+          evidence: [
+            {
+              source: sourceId('codex:session-log'),
+              ref: JSON.stringify({
+                version: 5,
+                id: ref.id,
+                fingerprint: ref.fingerprint,
+                tuple: ref.tuple,
+              }),
+            },
+          ],
+        },
+      });
+    },
+  };
+  await readLines([...header, second, event(2, 0)], legacy);
+  const before = await fixture.source.line(responseId(2));
+  const result = await readLines([...header, event(2, 0)], fixture.source);
+  expect(result.conflictingActivities).toContain(responseId(2));
+  expect(await fixture.source.line(responseId(2))).toEqual(before);
+});
+
+it('does not report a posting conflict for a later-only scan with unchanged hints', async () => {
+  const fixture = booksFixture();
+  const early = event(2, 0).replace('00:00:00Z', '00:03:00Z');
+  const late = event(3, 0).replace('00:00:00Z', '00:04:00Z');
+  await readLines([...header, early], fixture.source);
+  const result = await readLines([...header, late], fixture.source);
+  expect(result.conflictingHints).toBe(0);
+  expect(result.conflictingActivities).toEqual([]);
+});
+
 it('resolves a growing session at its earliest usage time and reports earlier discoveries', async () => {
   const a = booksFixture();
   const b = booksFixture();

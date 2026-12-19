@@ -29,7 +29,7 @@ function supportedEvidence(_ordinal: number) {
       'model-usage:output-tokens',
       'model-usage:reasoning-output-tokens',
     ].map((meter) => ({ meter: meterId(meter), value: Decimal.parse('0') })),
-    dimensions: {},
+    dimensions: { model: 'model-a' },
     occurredAt: '2024-01-01T00:01:00.000Z',
     evidence: [
       {
