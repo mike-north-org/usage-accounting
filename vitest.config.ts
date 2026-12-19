@@ -24,6 +24,12 @@ export default defineConfig({
       },
       {
         test: {
+          name: 'vendor-openai',
+          include: ['packages/vendor-openai/test/**/*.test.ts'],
+        },
+      },
+      {
+        test: {
           name: 'source-claude-code',
           include: ['packages/source-claude-code/test/**/*.test.ts'],
         },

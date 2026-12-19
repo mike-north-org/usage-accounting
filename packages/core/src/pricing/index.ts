@@ -147,6 +147,12 @@ export interface RateCard {
     readonly disjointGroup?: string;
     readonly requires?: MeterId;
   }[];
+  /** Measurements that cannot be priced by this card, with their reason. */
+  readonly unpriced?: readonly {
+    readonly meter: MeterId;
+    readonly reason: string;
+    readonly match?: Readonly<Record<string, string>>;
+  }[];
 }
 
 /** Test a dimensional constraint against a fact's dimensions. */
@@ -179,6 +185,7 @@ function parseCard(input: RateCard): RateCard {
       'subsets',
       'excludedMatches',
       'unpricedMeters',
+      'unpriced',
     ],
   );
   const {
@@ -194,6 +201,7 @@ function parseCard(input: RateCard): RateCard {
     subsets,
     excludedMatches,
     unpricedMeters,
+    unpriced,
   } = input;
   if (
     typeof version !== 'string' ||
@@ -201,6 +209,7 @@ function parseCard(input: RateCard): RateCard {
     currency.normalize('NFC') !== currency ||
     !Array.isArray(entries) ||
     !Array.isArray(required) ||
+    (unpriced !== undefined && !Array.isArray(unpriced)) ||
     Object.keys(entries).length !== entries.length ||
     Object.keys(required).length !== required.length
   )
@@ -243,6 +252,23 @@ function parseCard(input: RateCard): RateCard {
     ...(subsets === undefined ? {} : { subsets }),
     ...(excludedMatches === undefined ? {} : { excludedMatches }),
     ...(unpricedMeters === undefined ? {} : { unpricedMeters }),
+    ...(unpriced === undefined
+      ? {}
+      : {
+          unpriced: Object.freeze(
+            (unpriced as NonNullable<RateCard['unpriced']>).map((item) => {
+              shape(item, ['meter', 'reason'], ['match']);
+              if (typeof item.reason !== 'string' || !item.reason.trim())
+                throw new AccountingError('InvalidRateCard');
+              if (item.match !== undefined) checkDimensions(item.match);
+              return Object.freeze({
+                meter: meterId(item.meter),
+                reason: item.reason,
+                ...(item.match === undefined ? {} : { match: item.match }),
+              });
+            }),
+          ),
+        }),
   });
   checkCard(parsed);
   return parsed;
@@ -349,6 +375,10 @@ function checkCard(card: RateCard): void {
   for (const required of card.required) {
     meterId(required);
     if (!card.entries.some((e) => e.meter === required))
+      throw new AccountingError('InvalidRateCard');
+  }
+  for (const item of card.unpriced ?? []) {
+    if (!item.match && card.entries.some((entry) => entry.meter === item.meter))
       throw new AccountingError('InvalidRateCard');
   }
   for (let i = 0; i < card.entries.length; i++)
@@ -559,6 +589,16 @@ export function price(
         reason: `Invalid disjoint subsets ${siblings.map((item) => item.child).join(', ')} of ${subset.parent} with ${dimensionText}`,
       };
   }
+  const unavailable = card.unpriced?.find(
+    (item) =>
+      activity.measurements.some((q) => q.meter === item.meter) &&
+      matches(item.match ?? {}, activity.dimensions),
+  );
+  if (unavailable)
+    return {
+      kind: 'unknown',
+      reason: `${unavailable.meter}: ${unavailable.reason}`,
+    };
   const billed = activity.measurements.filter((q) =>
     card.entries.some((e) => e.meter === q.meter),
   );

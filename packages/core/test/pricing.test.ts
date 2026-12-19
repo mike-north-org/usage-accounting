@@ -320,6 +320,56 @@ describe('pricing.md section 2', () => {
       ]);
     }).toThrow(/RateCardConflict/);
   });
+  it('applies a conditional unpriced rule only when its dimensions match', () => {
+    const limited = {
+      ...card,
+      unpriced: [
+        { meter: input, reason: 'tier unavailable', match: { tier: 'long' } },
+      ],
+    };
+    const activity = {
+      occurredAt: instant('2026-02-01T00:00:00Z'),
+      dimensions: { model: 'model-a', tier: 'short' },
+      measurements: [
+        { meter: input, value: Decimal.parse('1') },
+        { meter: output, value: Decimal.parse('1') },
+      ],
+    };
+    expect(price(activity, limited).kind).toBe('priced');
+    const result = price(
+      { ...activity, dimensions: { ...activity.dimensions, tier: 'long' } },
+      limited,
+    );
+    expect(result.kind).toBe('unknown');
+    if (result.kind === 'unknown')
+      expect(result.reason).toContain('tier unavailable');
+  });
+  it('treats an unpriced rule as part of immutable card identity', () => {
+    const first = {
+      ...card,
+      unpriced: [
+        { meter: meterId('vendor-a:unsupported'), reason: 'no published rate' },
+      ],
+    };
+    const changed = {
+      ...first,
+      unpriced: [
+        { meter: meterId('vendor-a:unsupported'), reason: 'missing details' },
+      ],
+    };
+    expect(() => {
+      validateRateCards([first, changed]);
+    }).toThrow(/RateCardConflict/);
+  });
+
+  it('rejects an unconditional unpriced rule that also has a rate', () => {
+    expect(() => {
+      validateRateCard({
+        ...card,
+        unpriced: [{ meter: input, reason: 'not offered' }],
+      });
+    }).toThrow();
+  });
   it('rejects changes to the same card identity', () => {
     expect(() => {
       validateRateCards([card, { ...card, currency: 'EUR' }]);
