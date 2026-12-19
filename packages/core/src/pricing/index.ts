@@ -503,14 +503,22 @@ export function price(
         reason: `No rate for ${activity.measurements.map((q) => q.meter).join(', ')} with ${dimensionText}`,
       };
   }
-  for (const { child, parent, requires } of card.subsets ?? []) {
+  for (const { child, parent, requires, disjointGroup } of card.subsets ?? []) {
     const part = activity.measurements.find((q) => q.meter === child);
     const total = activity.measurements.find((q) => q.meter === parent);
     if (
       part &&
       requires &&
       !activity.measurements.some((q) => q.meter === requires) &&
-      (!total || part.value.compare(total.value) !== 0)
+      (!total ||
+        part.value.compare(total.value) !== 0 ||
+        !disjointGroup ||
+        !card.subsets?.some(
+          (sibling) =>
+            sibling.parent === parent &&
+            sibling.child === requires &&
+            sibling.disjointGroup === disjointGroup,
+        ))
     )
       return {
         kind: 'unknown',

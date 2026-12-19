@@ -44,6 +44,33 @@ const card: RateCard = {
 };
 
 describe('pricing.md section 3', () => {
+  it('does not waive an unrelated missing prerequisite when a subset equals its parent', () => {
+    const child = meterId('vendor-a:part');
+    const companion = meterId('vendor-a:companion');
+    const activity = {
+      occurredAt: instant('2026-02-01T00:00:00Z'),
+      dimensions: { model: 'model-a' },
+      measurements: [
+        { meter: input, value: Decimal.parse('10') },
+        { meter: output, value: Decimal.parse('0') },
+        { meter: child, value: Decimal.parse('10') },
+      ],
+    };
+    const constrained = {
+      ...card,
+      entries: [
+        ...card.entries,
+        {
+          meter: companion,
+          match: {},
+          unitPrice: Decimal.parse('1'),
+          per: Decimal.parse('1'),
+        },
+      ],
+      subsets: [{ child, parent: input, requires: companion }],
+    };
+    expect(price(activity, constrained).kind).toBe('unknown');
+  });
   it('renders dimension keys in lexical order including numeric-looking keys', () => {
     const occurredAt = instant('2026-02-01T00:00:00Z');
     const dimensions = { '2': 'two', '10': 'ten', model: 'unknown' };
