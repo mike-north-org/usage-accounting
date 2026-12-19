@@ -49,13 +49,14 @@ export interface Report {
     };
   };
 }
-/** Index each output partition by its exact value; undefined denotes absence. */
-const bucketIndexes = new WeakMap<
+/** Per-report indexes use undefined for absence and never escape aggregation. */
+type BucketIndexes = Map<
   BreakdownBucket[],
   Map<string | undefined, BreakdownBucket>
->();
+>;
 /** Partition a line without conflating a missing key with a present value. */
 function addBucket(
+  bucketIndexes: BucketIndexes,
   buckets: BreakdownBucket[],
   key: string,
   line: LineView,
@@ -162,6 +163,7 @@ export async function aggregate(
   asOf: Instant,
   breakdown: readonly string[] = [],
 ): Promise<Report> {
+  const bucketIndexes: BucketIndexes = new Map();
   const objects = new Map<CostObjectId, Report['objects'][number]>();
   const suspense: Report['suspense'] = {
     ...empty(),
@@ -173,7 +175,7 @@ export async function aggregate(
     if (line.destination.kind === 'suspense') {
       add(suspense, line);
       for (const part of suspense.breakdown ?? [])
-        addBucket(part.buckets, part.key, line);
+        addBucket(bucketIndexes, part.buckets, part.key, line);
       if (
         !suspense.oldestOccurredAt ||
         line.facts.occurredAt < suspense.oldestOccurredAt
@@ -210,8 +212,8 @@ export async function aggregate(
       if (direct) add(object.direct, line);
       add(object.rolledUp, line);
       for (const part of object.breakdown ?? []) {
-        if (direct) addBucket(part.direct, part.key, line);
-        addBucket(part.rolledUp, part.key, line);
+        if (direct) addBucket(bucketIndexes, part.direct, part.key, line);
+        addBucket(bucketIndexes, part.rolledUp, part.key, line);
       }
       direct = false;
       cursor = await directory.parentAt(cursor, version);

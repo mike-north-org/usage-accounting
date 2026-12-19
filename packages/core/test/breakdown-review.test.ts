@@ -127,6 +127,36 @@ it('does not scan existing buckets for each new value', async () => {
   }
 });
 
+// Returned bucket arrays must not keep an internal index reachable after reporting.
+it('does not associate returned buckets with a persistent weak index', async () => {
+  const indexed = new WeakSet<object>();
+  // Preserve the native method to invoke with the spy's receiver.
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const original = WeakMap.prototype.set;
+  const spy = vi.spyOn(WeakMap.prototype, 'set').mockImplementation(function (
+    this: WeakMap<WeakKey, unknown>,
+    key: WeakKey,
+    value: unknown,
+  ) {
+    if (Array.isArray(key) && value instanceof Map) indexed.add(key);
+    return original.call(this, key, value);
+  });
+  try {
+    const report = await aggregate(
+      [line(0, { run: 'a' }), line(1, { run: 'b' })],
+      new FixtureDirectory(),
+      0,
+      now,
+      ['run'],
+    );
+    const buckets = report.suspense.breakdown?.[0]?.buckets;
+    expect(buckets).toBeDefined();
+    expect(indexed.has(buckets as object)).toBe(false);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
 it('rejects malformed breakdowns with a stable code', async () => {
   const ledger = new MemoryLedger(ledgerId('ledger-a'));
   const books = createBooks({
