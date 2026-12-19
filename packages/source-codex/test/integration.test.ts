@@ -487,7 +487,7 @@ it('records unknown model when no valid context names a model', async () => {
   expect(line?.facts.measurements[0]?.value.toString()).toBe('200');
 });
 
-it('chooses the earliest timestamp for identical cumulative copies', async () => {
+it('chooses the latest timestamp for identical cumulative copies', async () => {
   const f = booksFixture();
   const make = (ordinal: number, time: string) => {
     const row = JSON.parse(event(ordinal, 10)) as {
@@ -520,7 +520,7 @@ it('chooses the earliest timestamp for identical cumulative copies', async () =>
     sink,
   );
   expect(ids).toHaveLength(1);
-  expect(ids[0]?.facts.occurredAt).toBe('2024-01-01T00:00:00.000Z');
+  expect(ids[0]?.facts.occurredAt).toBe('2024-01-01T00:01:00.000Z');
 });
 
 it('converges equal-count timestamps across file order and row order', async () => {
@@ -555,7 +555,7 @@ it('converges equal-count timestamps across file order and row order', async () 
   const facts = await Promise.all(
     fixtures.map(async (f) => (await f.source.line(id))?.facts),
   );
-  expect(facts[0]?.occurredAt).toBe('2024-01-01T00:00:00.000Z');
+  expect(facts[0]?.occurredAt).toBe('2024-01-01T00:01:00.000Z');
   for (const item of facts.slice(1)) expect(item).toEqual(facts[0]);
 });
 
@@ -725,7 +725,7 @@ it('counts a malformed usage candidate even when a valid copy shares its ordinal
   ).toBe('200');
 });
 
-it('ranks same-ordinal snapshots by quantity before event timestamp', async () => {
+it('retains latest timestamp independently of quantity', async () => {
   const f = booksFixture();
   const early = event(2, 15).replace('00:00:00Z', '00:00:01Z');
   const late = event(2, 10).replace('00:00:00Z', '00:00:02Z');
@@ -736,7 +736,7 @@ it('ranks same-ordinal snapshots by quantity before event timestamp', async () =
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('200');
   expect((await f.source.line(responseId(2)))?.facts.occurredAt).toBe(
-    '2024-01-01T00:00:01.000Z',
+    '2024-01-01T00:00:02.000Z',
   );
 });
 
@@ -1651,6 +1651,90 @@ it('lets a composer price initial session facts and corrections', async () => {
     throw new Error('expected priced facts');
   expect(line.facts.cost.amounts[0]?.amount.toString()).toBe('300');
   expect(line.facts.evidenceRank).toBe(0);
+});
+
+/** Synthetic usage fields varied by the session merge regressions. */
+type TestUsageRow = {
+  timestamp: string;
+  payload: {
+    info: {
+      total_token_usage: { input_tokens: number; output_tokens: number };
+    };
+  };
+};
+
+it('uses the latest timestamp for crossed counters in every scan order', async () => {
+  const row = (input: number, output: number, minute: string) => {
+    const value = JSON.parse(event(2, 0)) as TestUsageRow;
+    value.timestamp = `2024-01-01T00:0${minute}:00Z`;
+    value.payload.info.total_token_usage.input_tokens = input;
+    value.payload.info.total_token_usage.output_tokens = output;
+    return JSON.stringify(value);
+  };
+  const rows = [row(100, 0, '2'), row(90, 20, '3'), row(100, 10, '1')];
+  const results = [];
+  for (const order of [
+    [0, 1, 2],
+    [0, 2, 1],
+  ]) {
+    const fixture = booksFixture();
+    for (const i of order) {
+      const item = rows[i];
+      if (!item) throw new Error('missing test row');
+      await readLines([...header, item], fixture.source);
+    }
+    const line = await fixture.source.line(responseId(2));
+    if (!line) throw new Error('missing session');
+    const facts = line.facts;
+    results.push({ time: facts.occurredAt, quantities: facts.measurements });
+  }
+  expect(results[0]).toEqual(results[1]);
+  expect(results[0]?.time).toBe('2024-01-01T00:03:00.000Z');
+});
+
+it('offers unknown cost and funding when correcting a priced line', async () => {
+  const fixture = booksFixture();
+  const price = (facts: import('@usage-accounting/core').ActivityFacts) => ({
+    ...facts,
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse(
+            String(
+              facts.measurements.reduce(
+                (sum, m) => sum + Number(m.value.toString()),
+                0,
+              ) * 2,
+            ),
+          ),
+          currency: 'USD',
+          basis: 'estimate' as const,
+        },
+      ],
+    },
+  });
+  const sink = {
+    line: fixture.source.line,
+    record: (input: import('@usage-accounting/core').RecordInput) =>
+      fixture.source.record({ ...input, facts: price(input.facts) }),
+    correct: (input: import('@usage-accounting/core').CorrectInput) => {
+      expect(input.facts.cost.kind).toBe('unknown');
+      expect(input.facts.funding.kind).toBe('unknown');
+      return fixture.source.correct({ ...input, facts: price(input.facts) });
+    },
+  };
+  const a = JSON.parse(event(1, 0)) as TestUsageRow;
+  const b = JSON.parse(event(1, 0)) as TestUsageRow;
+  a.payload.info.total_token_usage.input_tokens = 100;
+  b.payload.info.total_token_usage.input_tokens = 90;
+  b.payload.info.total_token_usage.output_tokens = 20;
+  await readLines([...header, JSON.stringify(a)], sink);
+  await readLines([...header, JSON.stringify(b)], sink);
+  const cost = (await fixture.source.line(responseId(2)))?.facts.cost;
+  expect(cost?.kind === 'priced' && cost.amounts[0]?.amount.toString()).toBe(
+    '240',
+  );
 });
 
 it.each([

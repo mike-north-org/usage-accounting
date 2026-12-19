@@ -258,7 +258,7 @@ function compareRank(
     if (a !== b) return a > b ? 1 : -1;
   }
   if (left.timestamp !== right.timestamp)
-    return left.timestamp < right.timestamp ? 1 : -1;
+    return left.timestamp > right.timestamp ? 1 : -1;
   if (left.metadata !== right.metadata)
     return left.metadata > right.metadata ? 1 : -1;
   if (left.fingerprint !== right.fingerprint)
@@ -581,6 +581,10 @@ function mergeCumulative(
   ];
   return {
     ...base,
+    occurredAt:
+      left.occurredAt > right.occurredAt ? left.occurredAt : right.occurredAt,
+    cost: { kind: 'unknown', reason: 'not priced by source' },
+    funding: { kind: 'unknown', reason: 'not observed' },
     measurements: meters.map((meter, index) => ({
       meter,
       value: Decimal.parse(String(values[index] ?? 0)),

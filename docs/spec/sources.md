@@ -172,7 +172,10 @@ The v0.1 reader records one activity per session, using the componentwise
 maximum of each supported counter across valid `total_token_usage` rows. It
 does not infer individual responses or turns; there is no per-turn granularity.
 A later observation can raise individual counters but cannot lower them.
-Malformed observations are skipped. Metadata is selected deterministically;
+Malformed observations are skipped. The activity time is the latest valid
+usage-row timestamp, independently of counter values and scan order. Every
+correction carries unknown cost and funding for the composer to determine.
+Other metadata is selected deterministically;
 conflicting posting inputs are counted and named for the composer as specified
 in section 1.
 The vendor dimension is the session's `model_provider` string; a missing or
