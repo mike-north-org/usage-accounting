@@ -248,18 +248,7 @@ export async function readObservations(
           lineId: current.id,
           revision,
           correctionKey,
-          facts: {
-            ...facts,
-            measurements: [
-              ...current.facts.measurements.filter(
-                (m) => m.meter !== names.wallSeconds,
-              ),
-              ...facts.measurements,
-            ],
-            dimensions: { ...current.facts.dimensions, ...facts.dimensions },
-            cost: current.facts.cost,
-            funding: current.facts.funding,
-          },
+          facts,
         });
         summary.recorded++;
         break;

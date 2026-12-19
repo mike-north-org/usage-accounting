@@ -146,7 +146,76 @@ it('does not report hint conflicts when stored hint object keys are reordered', 
   });
 });
 
-it('accepts and preserves composer-derived measurements on recording and correction', async () => {
+it('rederives billing facts from fresh source facts on correction', async () => {
+  const source = fixture();
+  const meter = meterId('ci:billable-minutes');
+  const price = (facts: Parameters<typeof source.record>[0]['facts']) => {
+    if (facts.measurements.some((m) => m.meter === meter))
+      throw new Error('ConversionConflict');
+    expect(facts.cost.kind).toBe('unknown');
+    expect(facts.funding.kind).toBe('unknown');
+    expect(Object.keys(facts.dimensions).sort()).toEqual([
+      'os',
+      'runner-class',
+      'runner-vendor',
+    ]);
+    const seconds = facts.measurements
+      .find((m) => m.meter === meterId('ci:wall-seconds'))
+      ?.value.toString();
+    if (seconds === undefined) throw new Error('missing wall time');
+    const minutes = Math.ceil(Number(seconds) / 60);
+    return {
+      ...facts,
+      dimensions: { ...facts.dimensions, 'pricing-card': 'card-a' },
+      measurements: [
+        ...facts.measurements,
+        { meter, value: Decimal.parse(String(minutes)) },
+      ],
+      cost: {
+        kind: 'priced' as const,
+        amounts: [
+          {
+            amount: Decimal.parse(String(minutes)),
+            currency: 'USD',
+            basis: 'estimate' as const,
+          },
+        ],
+      },
+    };
+  };
+  const sink = {
+    ...source,
+    record: (
+      input: Parameters<typeof source.record>[0],
+      options?: Parameters<typeof source.record>[1],
+    ) => source.record({ ...input, facts: price(input.facts) }, options),
+    correct: (input: Parameters<typeof source.correct>[0]) =>
+      source.correct({ ...input, facts: price(input.facts) }),
+  };
+  await readObservations(
+    [{ job: { ...job, completed_at: '2026-01-01T00:00:59Z' }, context }],
+    sink,
+  );
+  expect(
+    await readObservations(
+      [{ job: { ...job, completed_at: '2026-01-01T00:01:01Z' }, context }],
+      sink,
+    ),
+  ).toMatchObject({ recorded: 1 });
+  const line = await source.line(activityId('github-actions:303/202/1'));
+  expect(line?.revision).toBe(1);
+  expect(
+    line?.facts.measurements.find((m) => m.meter === meter)?.value.toString(),
+  ).toBe('2');
+  expect(line?.facts.cost).toEqual({
+    kind: 'priced',
+    amounts: [
+      { amount: Decimal.parse('2'), currency: 'USD', basis: 'estimate' },
+    ],
+  });
+});
+
+it('accepts composer-derived measurements on recording and correction', async () => {
   const source = fixture();
   const derived = {
     meter: meterId('ci:billable-minutes'),
