@@ -22,6 +22,12 @@ export default defineConfig({
           include: ['packages/source-github-actions/test/**/*.test.ts'],
         },
       },
+      {
+        test: {
+          name: 'source-codex',
+          include: ['packages/source-codex/test/**/*.test.ts'],
+        },
+      },
       { test: { name: 'scripts', include: ['scripts/test/**/*.test.ts'] } },
     ],
   },

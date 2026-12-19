@@ -156,21 +156,57 @@ payload has `type`, `info` and `rate_limits`. The observed `info` contains
 `last_token_usage`, `total_token_usage`, `last_usage_includes_reasoning` and
 `model_context_window`. Usage objects contain `input_tokens`,
 `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`,
-`reasoning_output_tokens` and `total_tokens`. The reader must establish native
-event identity, model and session context before recording. A position or
-ordinal alone is not a globally scoped native identity. Cumulative totals are
+`reasoning_output_tokens` and `total_tokens`. The reader establishes session
+identity before recording; model evidence may be unavailable. Cumulative totals are
 not independent per-event measurements and must not simply be summed. Unsupported
 or insufficient records are counted as skips. No endpoint is inferred from the
 local format.
 
-The canonical namespace is `codex`. When a usage event has both a
-native session ID and a stable provider event ID, the local part is
-`<session-id>/<event-id>` with each component UTF-8 percent-encoded, including
-literal percent signs and slashes. The evidence source is `codex:session-log`
-and its reference is the same encoded pair. A usage event lacking either native
-identifier must be counted as `missing-native-id`; an ordinal or file offset is
-not a substitute. The observed token-count shape above has not yet established
-such an event ID, so those records are skipped until a stable native ID is known.
+An inspection of a local log produced by Codex CLI `0.158.0-alpha.2.1`
+found `turn_id` in `turn_context`, `task_started`, and `task_complete`, but
+not in the `token_count` payload. That observation alone does not establish
+how token-count events relate to turns, especially across incomplete or
+overlapping logs, nor whether `last_token_usage` is a complete turn total.
+No transcript content from that log is included here.
+The v0.1 reader records one activity per session, using the componentwise
+maximum of each supported counter across valid `total_token_usage` rows. It
+does not infer individual responses or turns; there is no per-turn granularity.
+A later observation can raise individual counters but cannot lower them.
+Malformed observations are skipped. Metadata is selected deterministically;
+conflicting posting inputs are counted and named for the composer as specified
+in section 1.
+The vendor dimension is the session's `model_provider` string; a missing or
+blank provider is skipped. This is the configured provider identifier and may
+identify a gateway rather than the underlying model vendor.
+If valid contexts name exactly one model, the session uses that model;
+otherwise the model dimension is omitted and pricing remains unknown.
+In the inspected file, ordinals began at zero and increased by one for every
+record. The reader requires a header ordinal of zero; gaps do not affect usage.
+`readRoot` treats each file as a separate rollout. It does not merge files or
+infer that separate files are fragments of the same rollout. Malformed headers
+are skipped without rejecting otherwise usable observations.
+The pure `parseLines` function interprets one complete rollout and returns
+sanitized observations and skip reasons. Ledger reconciliation is performed
+separately by the reader.
+When present, cumulative `cache_write_input_tokens` is emitted as the
+**Proposed, pending confirmation** shared meter
+`model-usage:cache-creation-input-tokens`; cache-write-only usage is not zero.
+When that optional counter is never observed, it is omitted; a later omission
+does not erase a previously observed value.
+
+The provisional canonical namespace is `codex`; the local part is
+`<session-id>`. The header's native `session_id` takes precedence; legacy
+headers without it use the thread `id`. The resolved session ID is a bounded ASCII identifier
+matching `[A-Za-z0-9][A-Za-z0-9._:-]*`, with colons percent-encoded as `%3A`.
+Neither event ordinal nor turn ID forms part of identity. The evidence source
+is `codex:session-log`. Its versioned reference records the activity ID, the
+cumulative tuple and a fingerprint of posting inputs; unsupported references
+are skipped before a write. The immutable original hints remain on the line and
+are used to detect conflicts. Version 5 evidence identifies session observations;
+earlier evidence formats are not compared as session evidence.
+
+Input tokens exclude cached input: the reader subtracts cached input from the
+reported input and skips records where cached input exceeds input.
 
 ## 4. GitHub Actions workflow jobs
 

@@ -202,7 +202,7 @@ _Validation._ Property test: for any interleaving of corrections from several wr
 
 ## 8. The effective view
 
-The **effective view** of a line at a cut is its id and aliases (as recorded in its revision-0 record), its effective facts (6.2) and its effective destination (7). Reports are computed from effective views only.
+The **effective view** of a line at a cut is its id, aliases and original hints (as recorded in its revision-0 record), its effective facts (6.2) and its effective destination (7). Original hints are immutable posting metadata and are not part of the replaceable facts. Reports are computed from effective views only.
 
 ## 9. Draft: not yet implementable
 
