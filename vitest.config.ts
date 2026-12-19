@@ -9,6 +9,12 @@ export default defineConfig({
           include: ['packages/vendor-anthropic/test/**/*.test.ts'],
         },
       },
+      {
+        test: {
+          name: 'vendor-github',
+          include: ['packages/vendor-github/test/**/*.test.ts'],
+        },
+      },
       { test: { name: 'core', include: ['packages/core/test/**/*.test.ts'] } },
       {
         test: {

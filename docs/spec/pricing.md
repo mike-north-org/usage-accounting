@@ -67,6 +67,8 @@ interface Conversion {
   /** Applied to the source quantity first. */
   round?: { scale: number; mode: RoundingMode };
   factor: Decimal; // multiply after rounding
+  divisor?: Decimal; // positive denominator; requires roundResult
+  roundResult?: { scale: number; mode: RoundingMode }; // round after multiplying
   match?: Readonly<Record<string, string>>; // dimensions the conversion applies to
 }
 ```
