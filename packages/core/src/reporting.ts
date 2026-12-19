@@ -49,6 +49,11 @@ export interface Report {
     };
   };
 }
+/** Index each output partition by its exact value; undefined denotes absence. */
+const bucketIndexes = new WeakMap<
+  BreakdownBucket[],
+  Map<string | undefined, BreakdownBucket>
+>();
 /** Partition a line without conflating a missing key with a present value. */
 function addBucket(
   buckets: BreakdownBucket[],
@@ -57,17 +62,20 @@ function addBucket(
 ): void {
   const present = Object.hasOwn(line.facts.dimensions, key);
   const value = line.facts.dimensions[key] ?? '';
-  let bucket = buckets.find((b) =>
-    present
-      ? b.value.kind === 'present' && b.value.value === value
-      : b.value.kind === 'absent',
-  );
+  let index = bucketIndexes.get(buckets);
+  if (!index) {
+    index = new Map();
+    bucketIndexes.set(buckets, index);
+  }
+  const bucketKey = present ? value : undefined;
+  let bucket = index.get(bucketKey);
   if (!bucket) {
     bucket = {
       value: present ? { kind: 'present', value } : { kind: 'absent' },
       totals: empty(),
     };
     buckets.push(bucket);
+    index.set(bucketKey, bucket);
   }
   add(bucket.totals, line);
 }

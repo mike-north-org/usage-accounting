@@ -692,16 +692,30 @@ export function createBooks(options: {
     } catch {
       throw new AccountingError('InvalidInstant');
     }
-    const breakdown = reportOptions.breakdown ?? [];
-    if (
-      !Array.isArray(breakdown) ||
-      breakdown.some(
-        (key) => typeof key !== 'string' || key.normalize('NFC') !== key,
-      ) ||
-      new Set(breakdown).size !== breakdown.length
-    )
-      throw new TypeError('Invalid breakdown');
-    const keys: string[] = Array.from(breakdown as readonly string[]).sort();
+    const keys: string[] = [];
+    try {
+      const raw: unknown = Object.hasOwn(reportOptions, 'breakdown')
+        ? reportOptions.breakdown
+        : [];
+      if (!Array.isArray(raw)) throw new Error();
+      const length = raw.length;
+      const seen = new Set<string>();
+      for (let i = 0; i < length; i++) {
+        if (!Object.hasOwn(raw, i)) throw new Error();
+        const key: unknown = raw[i];
+        if (
+          typeof key !== 'string' ||
+          key.normalize('NFC') !== key ||
+          seen.has(key)
+        )
+          throw new Error();
+        seen.add(key);
+        keys.push(key);
+      }
+    } catch {
+      throw new AccountingError('InvalidReportOptions');
+    }
+    keys.sort();
     at = captureCut(at);
     return aggregate(
       await lines(at),
