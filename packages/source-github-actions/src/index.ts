@@ -138,7 +138,7 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
       data &&
       typeof data === 'object' &&
       'version' in data &&
-      data.version === 1 &&
+      data.version === 2 &&
       'job' in data &&
       typeof data.job === 'string' &&
       /^[1-9][0-9]*$/.test(data.job) &&
@@ -146,7 +146,7 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
       typeof data.attempt === 'string' &&
       /^[1-9][0-9]*$/.test(data.attempt) &&
       id.endsWith(`/${data.job}/${data.attempt}`) &&
-      JSON.stringify({ version: 1, job: data.job, attempt: data.attempt }) ===
+      JSON.stringify({ version: 2, job: data.job, attempt: data.attempt }) ===
         ref
     ) {
       const key = observationKey({ facts } as RecordInput);
@@ -376,19 +376,18 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
     return { kind: 'skip', reason: 'invalid-identity' };
   const native = `${String(context.repositoryId)}/${String(job.id)}/${String(context.attempt)}`;
   const at = instant(job.started_at as string);
-  const labels = Array.isArray(job.labels)
-    ? job.labels
-        .filter((x): x is string => typeof x === 'string' && safe(x))
-        .sort()
+  if (
+    Array.isArray(job.labels) &&
+    (job.labels as unknown[]).some((label) => typeof label !== 'string')
+  )
+    return { kind: 'skip', reason: 'invalid-labels' };
+  const observedLabels: string[] = Array.isArray(job.labels)
+    ? (job.labels as string[])
     : [];
+  const labelSet = [...new Set(observedLabels)].sort();
+  const labels = labelSet.filter(safe);
   const digest = createHash('sha256')
-    .update(
-      JSON.stringify(
-        Array.isArray(job.labels)
-          ? [...(job.labels as unknown[])].map(String).sort()
-          : null,
-      ),
-    )
+    .update(JSON.stringify(Array.isArray(job.labels) ? labelSet : null))
     .digest('hex');
   // https://docs.github.com/en/actions/reference/runners/github-hosted-runners checked 2026-12-19.
   // https://docs.github.com/en/actions/reference/runners/larger-runners checked 2026-12-19.
@@ -457,7 +456,7 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
       ? 'buildjet'
       : matchedClasses.length === 1 &&
           Array.isArray(job.labels) &&
-          job.labels.length === labels.length &&
+          labelSet.length === labels.length &&
           labels.every((label) => Object.hasOwn(standard, label))
         ? 'github-hosted'
         : 'unknown';
@@ -558,7 +557,7 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
           {
             source: sourceId('github-actions:workflow-jobs'),
             ref: JSON.stringify({
-              version: 1,
+              version: 2,
               job: String(job.id),
               attempt: String(context.attempt),
             }),

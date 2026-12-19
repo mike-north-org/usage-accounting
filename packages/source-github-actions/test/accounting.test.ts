@@ -16,6 +16,13 @@ import {
   MemoryIdentityIndex,
   MemoryLedger,
 } from '@usage-accounting/core/testing';
+import { derive, price } from '@usage-accounting/core/pricing';
+import {
+  billableMinutes,
+  card,
+  conversion,
+  meters as githubMeters,
+} from '../../vendor-github/src/index.js';
 import {
   parseJob,
   readObservations,
@@ -68,6 +75,152 @@ const job = {
   completed_at: '2026-01-01T00:00:01Z',
   labels: ['ubuntu-latest'],
 };
+
+it('writes version two and counts version one evidence as unsupported', async () => {
+  const source = fixture();
+  const parsed = parseJob(job, context);
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  expect(JSON.parse(parsed.input.facts.evidence[0]?.ref ?? '{}')).toMatchObject(
+    { version: 2 },
+  );
+  await source.record({
+    ...parsed.input,
+    facts: {
+      ...parsed.input.facts,
+      evidence: [
+        {
+          source: sourceId('github-actions:workflow-jobs'),
+          ref: JSON.stringify({ version: 1, job: '202', attempt: '1' }),
+        },
+      ],
+    },
+  });
+  expect(await readObservations([{ job, context }], source)).toMatchObject({
+    skipped: { 'unsupported-evidence': 1 },
+  });
+});
+
+it('skips malformed labels while processing the next job', async () => {
+  const source = fixture();
+  const result = await readObservations(
+    [
+      { job: { ...job, labels: [{ toString: null }] }, context },
+      { job: { ...job, id: 203 }, context },
+    ],
+    source,
+  );
+  expect(result).toMatchObject({
+    recorded: 1,
+    skipped: { 'invalid-labels': 1 },
+  });
+  expect(
+    await source.line(activityId('github-actions:303/203/1')),
+  ).toBeDefined();
+});
+
+it('treats label duplicates and ordering as the same set', async () => {
+  const source = fixture();
+  await readObservations(
+    [
+      { job, context },
+      { job: { ...job, labels: ['ubuntu-latest', 'ubuntu-latest'] }, context },
+    ],
+    source,
+  );
+  expect(
+    (await source.line(activityId('github-actions:303/202/1')))?.facts
+      .dimensions['runner-class'],
+  ).toBe('actions_linux');
+});
+
+it('keeps the same label set stable regardless of order and duplicates', async () => {
+  const source = fixture();
+  const first = ['ubuntu-latest', 'ubuntu-24.04'];
+  const second = ['ubuntu-24.04', 'ubuntu-latest', 'ubuntu-24.04'];
+  const pricedJob = {
+    ...job,
+    started_at: '2026-12-19T00:00:00Z',
+    completed_at: '2026-12-19T00:03:12Z',
+  };
+  const privateContext = {
+    ...context,
+    repositoryVisibility: 'private' as const,
+  };
+  await readObservations(
+    [
+      { job: { ...pricedJob, labels: first }, context: privateContext },
+      { job: { ...pricedJob, labels: second }, context: privateContext },
+    ],
+    source,
+  );
+  const line = await source.line(activityId('github-actions:303/202/1'));
+  expect(line?.facts.dimensions['runner-class']).toBe('actions_linux');
+  expect(line?.revision).toBe(0);
+  if (!line) throw new Error('expected line');
+  const registry = new MeterRegistry();
+  for (const meter of githubMeters) registry.register(meter);
+  const measurements = derive(
+    line.facts.measurements,
+    line.facts.dimensions,
+    [conversion],
+    registry,
+  );
+  expect(
+    measurements
+      .find((item) => item.meter === billableMinutes)
+      ?.value.toString(),
+  ).toBe('4');
+  const cost = price({ ...line.facts, measurements }, card);
+  expect(cost.kind).toBe('priced');
+  if (cost.kind === 'priced')
+    expect(cost.amounts[0]?.amount.toString()).toBe('0.024');
+});
+
+it('continues an API import after a job with a non-string label', async () => {
+  const source = fixture();
+  const responses = [
+    new Response(
+      JSON.stringify({
+        total_count: 1,
+        workflow_runs: [
+          { id: 101, run_attempt: 1, repository: { id: 303, private: true } },
+        ],
+      }),
+    ),
+    new Response(
+      JSON.stringify({
+        total_count: 2,
+        jobs: [
+          { ...job, labels: [{ toString: null }] },
+          { ...job, id: 203 },
+        ],
+      }),
+    ),
+  ];
+  const fetch: typeof globalThis.fetch = () => {
+    const response = responses.shift();
+    if (!response) throw new Error('unexpected fetch');
+    return Promise.resolve(response);
+  };
+  const result = await readRepository(
+    {
+      owner: context.owner,
+      repository: context.repository,
+      token: 'test-token',
+      from: '2026-01-01T00:00:00Z',
+      to: '2026-01-02T00:00:00Z',
+      fetch,
+    },
+    source,
+  );
+  expect(result).toMatchObject({
+    kind: 'complete',
+    summary: { recorded: 1, skipped: { 'invalid-labels': 1 } },
+  });
+  expect(
+    await source.line(activityId('github-actions:303/203/1')),
+  ).toBeDefined();
+});
 
 it('keeps visibility unknown after contradictory replays', async () => {
   const source = fixture();
@@ -493,7 +646,7 @@ it('skips unsupported evidence and continues with later jobs', async () => {
   });
 });
 
-it('treats an invalid version-one ordering tuple as unsupported evidence', async () => {
+it('treats malformed current evidence as unsupported', async () => {
   const source = fixture();
   const parsed = parseJob(job, context);
   if (parsed.kind !== 'record') throw new Error('expected record');
@@ -504,7 +657,7 @@ it('treats an invalid version-one ordering tuple as unsupported evidence', async
       evidence: [
         {
           source: sourceId('github-actions:workflow-jobs'),
-          ref: '{"version":1,"key":"invalid"}',
+          ref: '{"version":2,"key":"invalid"}',
         },
       ],
     },
@@ -525,7 +678,7 @@ it('rejects evidence for a different job even when its format is valid', async (
       evidence: [
         {
           source: sourceId('github-actions:workflow-jobs'),
-          ref: '{"version":1,"job":"203","attempt":"1"}',
+          ref: '{"version":2,"job":"203","attempt":"1"}',
         },
       ],
     },
