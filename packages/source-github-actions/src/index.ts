@@ -8,11 +8,12 @@ import {
 } from '@usage-accounting/core';
 import type {
   MeterRegistry,
+  ActivityFacts,
   RecordInput,
   SourceContext,
 } from '@usage-accounting/core';
 import { createHash } from 'node:crypto';
-import { listJobs } from './http.js';
+import { listJobs, validRepository } from './http.js';
 import type { ListOptions, ListResult } from './http.js';
 
 export type { ListOptions } from './http.js';
@@ -23,10 +24,10 @@ export async function readRepository(
   source: RecordSink,
 ): Promise<
   | { kind: 'complete'; summary: ReadSummary }
-  | Extract<ListResult, { kind: 'rate-limited' }>
+  | Exclude<ListResult, { kind: 'complete' }>
 > {
   const result = await listJobs(options);
-  if (result.kind === 'rate-limited') return result;
+  if (result.kind !== 'complete') return result;
   return {
     kind: 'complete',
     summary: await readObservations(result.jobs, source),
@@ -38,9 +39,11 @@ import { dimensions, meters, names } from '@usage-accounting/vocabulary-ci';
 export interface JobContext {
   owner: string;
   repository: string;
+  repositoryId: number;
   runId: number;
   attempt: number;
   pullRequests?: number[];
+  workflowId?: number;
 }
 
 /** A native job is either usable evidence or a visible coverage gap. */
@@ -81,19 +84,44 @@ function observationKey(input: RecordInput): string {
   ]);
 }
 
+/** Later event time wins, then larger exact duration, then canonical dimensions. */
+function compareFacts(a: ActivityFacts, b: ActivityFacts): number {
+  if (a.occurredAt !== b.occurredAt)
+    return a.occurredAt > b.occurredAt ? 1 : -1;
+  const leftDuration = a.measurements[0]?.value;
+  const rightDuration = b.measurements[0]?.value;
+  if (!leftDuration || !rightDuration) throw new Error('Missing wall time');
+  const duration = leftDuration.compare(rightDuration);
+  if (duration !== 0) return duration;
+  const left = JSON.stringify(a.dimensions);
+  const right = JSON.stringify(b.dimensions);
+  return left === right ? 0 : left > right ? 1 : -1;
+}
+
 /** Extract only evidence written by this reader version. */
-function readKey(ref: string | undefined): string | undefined {
+function readKey(facts: ActivityFacts, id: string): string | undefined {
   try {
+    const ref = facts.evidence[0]?.ref;
     const data: unknown = JSON.parse(ref ?? '');
+    if (facts.evidence[0]?.source !== sourceId('github-actions:workflow-jobs'))
+      return undefined;
     if (
       data &&
       typeof data === 'object' &&
       'version' in data &&
       data.version === 1 &&
-      'key' in data &&
-      typeof data.key === 'string'
+      'job' in data &&
+      typeof data.job === 'string' &&
+      /^[1-9][0-9]*$/.test(data.job) &&
+      'attempt' in data &&
+      typeof data.attempt === 'string' &&
+      /^[1-9][0-9]*$/.test(data.attempt) &&
+      id.endsWith(`/${data.job}/${data.attempt}`) &&
+      JSON.stringify({ version: 1, job: data.job, attempt: data.attempt }) ===
+        ref
     ) {
-      const tuple: unknown = JSON.parse(data.key);
+      const key = observationKey({ facts } as RecordInput);
+      const tuple: unknown = JSON.parse(key);
       if (
         !Array.isArray(tuple) ||
         tuple.length !== 3 ||
@@ -107,7 +135,7 @@ function readKey(ref: string | undefined): string | undefined {
         !tuple[2] ||
         typeof tuple[2] !== 'object' ||
         Array.isArray(tuple[2]) ||
-        JSON.stringify(tuple) !== data.key
+        JSON.stringify(tuple) !== key
       )
         return undefined;
       instant(tuple[0]);
@@ -120,7 +148,7 @@ function readKey(ref: string | undefined): string | undefined {
         )
       )
         return undefined;
-      return data.key;
+      return key;
     }
   } catch {
     /* Unknown evidence cannot be reconciled safely. */
@@ -151,38 +179,50 @@ export async function readObservations(
     }
     const input = parsed.input;
     const existing = await source.line(input.id);
-    if (existing && readKey(existing.facts.evidence[0]?.ref) === undefined) {
+    if (existing && readKey(existing.facts, input.id) === undefined) {
       summary.skipped['unsupported-evidence'] =
         (summary.skipped['unsupported-evidence'] ?? 0) + 1;
       continue;
     }
     const key = observationKey(input);
-    const alias = postingAlias(input);
-    const facts = {
-      ...input.facts,
-      evidence: [
-        {
-          source: sourceId('github-actions:workflow-jobs'),
-          ref: JSON.stringify({ version: 1, key }),
-        },
-      ],
-    };
-    const outcome = await source.record({ ...input, aliases: [alias], facts });
+    const facts = input.facts;
+    let outcome: Awaited<ReturnType<RecordSink['record']>>;
+    try {
+      outcome = await source.record(
+        { id: input.id, hints: input.hints, facts },
+        { acceptIntent: (intent) => readKey(intent, input.id) !== undefined },
+      );
+    } catch (error) {
+      if (
+        !(error instanceof AccountingError) ||
+        error.code !== 'RejectedIntent'
+      )
+        throw error;
+      summary.skipped['unsupported-evidence'] =
+        (summary.skipped['unsupported-evidence'] ?? 0) + 1;
+      continue;
+    }
     if (outcome.status === 'ambiguous')
       throw new Error('Ambiguous activity identity');
     let current = outcome.line;
     let conflict = false;
     for (;;) {
-      const previous = readKey(current.facts.evidence[0]?.ref);
-      if (previous === undefined)
-        throw new Error('Unsupported observation evidence');
-      if (!conflict && !current.aliases.includes(alias)) {
+      const previous = readKey(current.facts, input.id);
+      if (previous === undefined) {
+        summary.skipped['unsupported-evidence'] =
+          (summary.skipped['unsupported-evidence'] ?? 0) + 1;
+        break;
+      }
+      if (
+        !conflict &&
+        JSON.stringify(current.hints) !== JSON.stringify(input.hints)
+      ) {
         conflict = true;
         summary.conflictingHints++;
         if (!summary.conflictingActivities.includes(current.id))
           summary.conflictingActivities.push(current.id);
       }
-      if (key <= previous) {
+      if (compareFacts(facts, current.facts) <= 0) {
         if (outcome.status === 'created') summary.recorded++;
         else summary.superseded++;
         break;
@@ -262,8 +302,9 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
   if (start === undefined || end === undefined || end < start)
     return { kind: 'skip', reason: 'invalid-timestamp' };
   if (
-    !safe(context.owner) ||
-    !safe(context.repository) ||
+    !validRepository(context.owner, context.repository) ||
+    !Number.isSafeInteger(context.repositoryId) ||
+    context.repositoryId <= 0 ||
     !Number.isSafeInteger(context.runId) ||
     context.runId <= 0 ||
     !Number.isSafeInteger(context.attempt) ||
@@ -273,18 +314,32 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
     job.run_id !== context.runId
   )
     return { kind: 'skip', reason: 'invalid-identity' };
-  const repo = `${context.owner.toLowerCase()}/${context.repository.toLowerCase()}`;
-  const native = `${repo}/${String(job.id)}/${String(context.attempt)}`;
+  const native = `${String(context.repositoryId)}/${String(job.id)}/${String(context.attempt)}`;
   const at = instant(job.started_at as string);
   const labels = Array.isArray(job.labels)
     ? job.labels
         .filter((x): x is string => typeof x === 'string' && safe(x))
         .sort()
     : [];
-  const thirdParty = labels.find((label) => /^buildjet-/i.test(label));
+  const thirdParty = labels.find((label) =>
+    ['buildjet-2vcpu-ubuntu-2204'].includes(label),
+  );
   const runnerClass =
     thirdParty ??
-    labels.find((label) => /^(ubuntu|windows|macos)-/i.test(label)) ??
+    labels.find((label) =>
+      [
+        'ubuntu-latest',
+        'ubuntu-24.04',
+        'ubuntu-22.04',
+        'windows-latest',
+        'windows-2022',
+        'windows-2025',
+        'macos-latest',
+        'macos-15',
+        'macos-14',
+        'xcode-27',
+      ].includes(label),
+    ) ??
     'unknown';
   const vendor = thirdParty
     ? 'buildjet'
@@ -300,7 +355,9 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
       ? 'linux'
       : /^windows-/i.test(runnerClass) || labels.includes('Windows')
         ? 'windows'
-        : /^macos-/i.test(runnerClass) || labels.includes('macOS')
+        : /^macos-/i.test(runnerClass) ||
+            runnerClass === 'xcode-27' ||
+            labels.includes('macOS')
           ? 'macos'
           : 'unknown';
   const metadata: Array<{ kind: string; value: string; at: typeof at }> = [];
@@ -325,14 +382,10 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
       value: job.head_sha.toLowerCase(),
       at,
     });
-  if (
-    typeof job.workflow_name === 'string' &&
-    job.workflow_name.length <= 100 &&
-    /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(job.workflow_name)
-  )
+  if (Number.isSafeInteger(context.workflowId) && (context.workflowId ?? 0) > 0)
     metadata.push({
       kind: 'github-actions:workflow',
-      value: job.workflow_name,
+      value: String(context.workflowId),
       at,
     });
   for (const number of [...new Set(context.pullRequests ?? [])].sort(
@@ -347,7 +400,11 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
   const input: RecordInput = {
     id: activityId(`github-actions:${native}`),
     hints: [
-      { kind: 'github-actions:repository', value: repo, at },
+      {
+        kind: 'github-actions:repository',
+        value: String(context.repositoryId),
+        at,
+      },
       { kind: 'github-actions:run', value: String(context.runId), at },
       ...metadata,
     ],
@@ -379,7 +436,11 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
         evidence: [
           {
             source: sourceId('github-actions:workflow-jobs'),
-            ref: JSON.stringify({ version: 1, key: observationKey(input) }),
+            ref: JSON.stringify({
+              version: 1,
+              job: String(job.id),
+              attempt: String(context.attempt),
+            }),
           },
         ],
       },

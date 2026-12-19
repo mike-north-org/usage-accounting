@@ -1,5 +1,5 @@
 /** Effective facts must converge across repeats and observation order. */
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
   createBooks,
@@ -23,10 +23,9 @@ import {
 } from '../src/index.js';
 
 /** Isolated in-memory books give each ordering the same initial state. */
-function fixture() {
+function fixtureBooks(ledger = new MemoryLedger(ledgerId('ledger-a'))) {
   const meters = new MeterRegistry();
   registerMeters(meters);
-  const ledger = new MemoryLedger(ledgerId('ledger-a'));
   const books = createBooks({
     ledgers: [ledger],
     index: new MemoryIdentityIndex(),
@@ -35,15 +34,22 @@ function fixture() {
     meters,
     clock: { now: () => instant('2026-01-02T00:00:00Z') },
   });
-  return books.source({
+  const source = books.source({
     sources: [sourceId('github-actions:workflow-jobs')],
     namespaces: ['github-actions'],
   });
+  return { books, source };
+}
+
+/** Most examples require only the scoped source. */
+function fixture(ledger = new MemoryLedger(ledgerId('ledger-a'))) {
+  return fixtureBooks(ledger).source;
 }
 
 const context = {
   owner: 'example-owner',
   repository: 'example-repo',
+  repositoryId: 303,
   runId: 101,
   attempt: 1,
 };
@@ -68,6 +74,46 @@ it('accepts a public parser input recorded before a replay', async () => {
   });
 });
 
+it('leaves an unsupported pending intent untouched and continues', async () => {
+  const ledger = new MemoryLedger(ledgerId('ledger-a'));
+  const source = fixture(ledger);
+  const parsed = parseJob(job, context);
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  const append = ledger.appendIfAbsent.bind(ledger);
+  vi.spyOn(ledger, 'appendIfAbsent')
+    .mockRejectedValueOnce(new Error('append failed'))
+    .mockImplementation(append);
+  await expect(
+    source.record({
+      ...parsed.input,
+      facts: {
+        ...parsed.input.facts,
+        evidence: [
+          {
+            source: sourceId('github-actions:workflow-jobs'),
+            ref: '{"version":99}',
+          },
+        ],
+      },
+    }),
+  ).rejects.toThrow('append failed');
+  expect(
+    await readObservations(
+      [
+        { job, context },
+        { job: { ...job, id: 203 }, context },
+      ],
+      source,
+    ),
+  ).toMatchObject({ recorded: 1, skipped: { 'unsupported-evidence': 1 } });
+  expect(
+    await source.line(activityId('github-actions:303/202/1')),
+  ).toBeUndefined();
+  expect(
+    await source.line(activityId('github-actions:303/203/1')),
+  ).toBeDefined();
+});
+
 it('reports conflicting hints and preserves the first posting', async () => {
   const source = fixture();
   const first = { job: { ...job, head_branch: 'branch-a' }, context };
@@ -75,7 +121,7 @@ it('reports conflicting hints and preserves the first posting', async () => {
   const result = await readObservations([first, second], source);
   expect(result).toMatchObject({
     conflictingHints: 1,
-    conflictingActivities: ['github-actions:example-owner/example-repo/202/1'],
+    conflictingActivities: ['github-actions:303/202/1'],
   });
 });
 
@@ -93,8 +139,10 @@ it('allows the composer to price both creations and corrections', async () => {
   };
   const sink = {
     ...source,
-    record: (input: Parameters<typeof source.record>[0]) =>
-      source.record({ ...input, facts: { ...input.facts, cost } }),
+    record: (
+      input: Parameters<typeof source.record>[0],
+      options?: Parameters<typeof source.record>[1],
+    ) => source.record({ ...input, facts: { ...input.facts, cost } }, options),
     correct: (input: Parameters<typeof source.correct>[0]) =>
       source.correct({ ...input, facts: { ...input.facts, cost } }),
   };
@@ -106,19 +154,61 @@ it('allows the composer to price both creations and corrections', async () => {
     sink,
   );
   expect(
-    (
-      await source.line(
-        activityId('github-actions:example-owner/example-repo/202/1'),
-      )
-    )?.facts.cost,
+    (await source.line(activityId('github-actions:303/202/1')))?.facts.cost,
   ).toEqual(cost);
   expect(
-    (
-      await source.line(
-        activityId('github-actions:example-owner/example-repo/202/1'),
-      )
-    )?.revision,
+    (await source.line(activityId('github-actions:303/202/1')))?.revision,
   ).toBe(1);
+});
+
+it('uses the corrected observation time to select a synthetic price card', async () => {
+  const source = fixture();
+  const price = (facts: Parameters<typeof source.record>[0]['facts']) => ({
+    ...facts,
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse(
+            facts.occurredAt < instant('2026-01-01T01:00:00Z') ? '1' : '2',
+          ),
+          currency: 'USD',
+          basis: 'estimate' as const,
+        },
+      ],
+    },
+  });
+  const sink = {
+    ...source,
+    record: (
+      input: Parameters<typeof source.record>[0],
+      options?: Parameters<typeof source.record>[1],
+    ) => source.record({ ...input, facts: price(input.facts) }, options),
+    correct: (input: Parameters<typeof source.correct>[0]) =>
+      source.correct({ ...input, facts: price(input.facts) }),
+  };
+  await readObservations(
+    [
+      { job, context },
+      {
+        job: {
+          ...job,
+          started_at: '2026-01-01T01:00:00Z',
+          completed_at: '2026-01-01T01:00:01Z',
+        },
+        context,
+      },
+    ],
+    sink,
+  );
+  const line = await source.line(activityId('github-actions:303/202/1'));
+  expect(line?.revision).toBe(1);
+  expect(line?.facts.cost).toEqual({
+    kind: 'priced',
+    amounts: [
+      { amount: Decimal.parse('2'), currency: 'USD', basis: 'estimate' },
+    ],
+  });
 });
 
 it('skips unsupported evidence and continues with later jobs', async () => {
@@ -171,8 +261,52 @@ it('treats an invalid version-one ordering tuple as unsupported evidence', async
   });
 });
 
+it('rejects evidence for a different job even when its format is valid', async () => {
+  const source = fixture();
+  const parsed = parseJob(job, context);
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  await source.record({
+    ...parsed.input,
+    facts: {
+      ...parsed.input.facts,
+      evidence: [
+        {
+          source: sourceId('github-actions:workflow-jobs'),
+          ref: '{"version":1,"job":"203","attempt":"1"}',
+        },
+      ],
+    },
+  });
+  expect(await readObservations([{ job, context }], source)).toMatchObject({
+    skipped: { 'unsupported-evidence': 1 },
+  });
+});
+
+it('keeps distinct native evidence stable across a correction', async () => {
+  const source = fixture();
+  await readObservations(
+    [
+      { job, context },
+      { job: { ...job, id: 203 }, context },
+    ],
+    source,
+  );
+  const first = await source.line(activityId('github-actions:303/202/1'));
+  const twin = await source.line(activityId('github-actions:303/203/1'));
+  expect(first?.facts.evidence[0]?.ref).not.toBe(twin?.facts.evidence[0]?.ref);
+  await readObservations(
+    [{ job: { ...job, completed_at: '2026-01-01T00:00:09Z' }, context }],
+    source,
+  );
+  const corrected = await source.line(activityId('github-actions:303/202/1'));
+  expect(corrected?.facts.evidence[0]?.ref).toBe(first?.facts.evidence[0]?.ref);
+});
+
 it('converges for corrected copies and replay in either order', async () => {
-  const first = { job, context };
+  const first = {
+    job: { ...job, completed_at: '2026-01-01T00:00:09Z' },
+    context,
+  };
   const second = {
     job: { ...job, completed_at: '2026-01-01T00:00:10Z' },
     context,
@@ -181,8 +315,74 @@ it('converges for corrected copies and replay in either order', async () => {
   const b = fixture();
   await readObservations([first, second, first], a);
   await readObservations([second, first], b);
-  const id = activityId('github-actions:example-owner/example-repo/202/1');
+  const id = activityId('github-actions:303/202/1');
   expect((await a.line(id))?.facts).toEqual((await b.line(id))?.facts);
+  expect((await a.line(id))?.facts.measurements[0]?.value.toString()).toBe(
+    '10',
+  );
+});
+
+it('reports ten seconds in both orders and overlapping chunks', async () => {
+  const a = fixtureBooks();
+  const b = fixtureBooks();
+  const nine = {
+    job: { ...job, completed_at: '2026-01-01T00:00:09Z' },
+    context,
+  };
+  const ten = {
+    job: { ...job, completed_at: '2026-01-01T00:00:10Z' },
+    context,
+  };
+  await readObservations([nine, ten], a.source);
+  await readObservations([ten], b.source);
+  await readObservations([nine, ten], b.source);
+  const asOf = instant('2026-01-02T01:00:00Z');
+  const left = await a.books.report(await a.books.cut(), { asOf });
+  const right = await b.books.report(await b.books.cut(), { asOf });
+  expect(left).toEqual(right);
+  expect(left.suspense.lines).toBe(1);
+  expect(
+    left.suspense.quantities
+      .find((entry) => entry.meter === 'ci:wall-seconds')
+      ?.value.toString(),
+  ).toBe('10');
+});
+
+it('reads and records a dot-prefixed repository through the API', async () => {
+  const source = fixture();
+  const pages = [
+    JSON.stringify({
+      total_count: 1,
+      workflow_runs: [{ id: 101, run_attempt: 1, repository: { id: 303 } }],
+    }),
+    JSON.stringify({ total_count: 1, jobs: [job] }),
+  ];
+  const fetch: typeof globalThis.fetch = (url) => {
+    if (
+      typeof url !== 'string' ||
+      !url.includes('/example-owner/.github/actions/runs')
+    )
+      throw new Error('unexpected URL');
+    const body = pages.shift();
+    if (!body) throw new Error('unexpected request');
+    return Promise.resolve(new Response(body));
+  };
+  expect(
+    await readRepository(
+      {
+        owner: 'example-owner',
+        repository: '.github',
+        from: '2026-01-01T00:00:00Z',
+        to: '2026-01-02T00:00:00Z',
+        token: 'test-token',
+        fetch,
+      },
+      source,
+    ),
+  ).toMatchObject({ kind: 'complete', summary: { recorded: 1 } });
+  expect(
+    await source.line(activityId('github-actions:303/202/1')),
+  ).toBeDefined();
 });
 
 it('counts skipped jobs without creating an activity', async () => {
@@ -194,9 +394,7 @@ it('counts skipped jobs without creating an activity', async () => {
     ),
   ).toMatchObject({ skipped: { incomplete: 1 } });
   expect(
-    await source.line(
-      activityId('github-actions:example-owner/example-repo/202/1'),
-    ),
+    await source.line(activityId('github-actions:303/202/1')),
   ).toBeUndefined();
 });
 
@@ -206,10 +404,17 @@ it('passes API jobs to the supplied accounting sink', async () => {
     new Response(
       JSON.stringify({
         total_count: 1,
-        workflow_runs: [{ id: 101, run_attempt: 1, pull_requests: [] }],
+        workflow_runs: [
+          {
+            id: 101,
+            run_attempt: 1,
+            repository: { id: 303 },
+            pull_requests: [],
+          },
+        ],
       }),
     ),
-    new Response(JSON.stringify({ jobs: [job] })),
+    new Response(JSON.stringify({ total_count: 1, jobs: [job] })),
   ];
   const fetch: typeof globalThis.fetch = () => {
     const response = responses.shift();
@@ -229,9 +434,7 @@ it('passes API jobs to the supplied accounting sink', async () => {
   );
   expect(result).toMatchObject({ kind: 'complete', summary: { recorded: 1 } });
   expect(
-    await source.line(
-      activityId('github-actions:example-owner/example-repo/202/1'),
-    ),
+    await source.line(activityId('github-actions:303/202/1')),
   ).toBeDefined();
 });
 
@@ -263,12 +466,8 @@ it('records both attempts from documented response fixtures', async () => {
     source,
   );
   expect(result).toMatchObject({ kind: 'complete', summary: { recorded: 2 } });
-  const first = await source.line(
-    activityId('github-actions:example-owner/example-repo/202/1'),
-  );
-  const second = await source.line(
-    activityId('github-actions:example-owner/example-repo/202/2'),
-  );
+  const first = await source.line(activityId('github-actions:303/202/1'));
+  const second = await source.line(activityId('github-actions:303/202/2'));
   expect(first?.facts.measurements[0]?.value.toString()).toBe('59');
   expect(second).toBeDefined();
 });

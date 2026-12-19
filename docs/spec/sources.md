@@ -187,7 +187,7 @@ price or a declaration of billability.
 
 The provisional namespace is `github-actions`, and the source ID is
 `github-actions:workflow-jobs`. A completed job's local activity ID contains
-the lowercased owner and repository, API job ID, and run attempt. The shared CI name
+the numeric repository ID, API job ID, and run attempt. The shared CI name
 `ci:wall-seconds` (unit `seconds`, scale 0) is **Proposed, pending
 confirmation**. It is the exact difference of the two whole-second timestamps, so
 no measurement is ever rounded; minutes and billable minutes are a vendor's
@@ -197,20 +197,30 @@ carry the corresponding request or response identifiers; runner labels are
 dimensions only when they are suitable identifiers. Runner names and job names
 are not ledger fields.
 
-The interval selects runs by creation time, inclusive. Each run's documented
+The interval selects runs by creation time, inclusive, with explicit canonical UTC
+bounds. Each run's documented
 attempt endpoint is read for attempts 1 through `run_attempt`; the job endpoint
 supplies each native record. A filtered run search with 1,000 or more results
 fails visibly because the API caps search results; the caller must narrow the
 interval. Rate limiting is returned to the caller and no retries are attempted.
 The caller supplies fetch and credentials. Pagination links must stay on the API
-origin, and cycles are errors. No pricing or assignment is performed.
+origin, and cycles are errors. A malformed continuation or a disagreement
+between declared totals and received records yields an incomplete result. No
+pricing or assignment is performed.
 
 Completed jobs with valid whole-second timestamps, including cancelled jobs,
 are observations; skipped and incomplete jobs are counted as skips. The
-reader orders conflicting facts by their canonical event-time, measurement and
-dimension tuple, records the highest, and reports conflicting posting hints for
-composer reassignment. Workflow names and branch names are used only when they
-pass restricted identifier validation. The recognised `buildjet-` label prefix
-identifies historical BuildJet runners; otherwise a `self-hosted` label denotes
-self-hosted, known GitHub image labels denote GitHub-hosted, and unidentified
-runners remain unknown. Labels are evidence, not proof of billing status.
+reader orders conflicting facts by event time, then numeric wall seconds, then
+the canonical dimension tuple, all ascending with the highest winning. For
+example, at the same event time and dimensions, 10 seconds wins over 9 seconds.
+Conflicting posting hints are reported for composer reassignment. Workflow
+attribution uses the numeric workflow ID, never its display name. Evidence
+references retain the native job ID and attempt across corrections.
+
+Recognised labels are exact values: `ubuntu-latest`, `ubuntu-24.04`,
+`ubuntu-22.04`, `windows-latest`, `windows-2022`, `windows-2025`,
+`macos-latest`, `macos-15`, `macos-14`, `xcode-27`, and the historical
+`buildjet-2vcpu-ubuntu-2204`. An exact `self-hosted` label identifies
+self-hosted runners unless the recognised third-party label is present.
+Unidentified runners remain unknown. Labels are evidence, not proof of
+billing status.

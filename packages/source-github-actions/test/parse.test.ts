@@ -5,6 +5,7 @@ import { parseJob } from '../src/index.js';
 const context = {
   owner: 'example-owner',
   repository: 'example-repo',
+  repositoryId: 303,
   runId: 101,
   attempt: 1,
 };
@@ -20,17 +21,65 @@ const job = {
 };
 
 describe('workflow job observations', () => {
-  it('preserves a workflow name containing ordinary spaces', () => {
+  it('keeps identity stable when a repository is renamed', () => {
+    const first = parseJob(job, { ...context, repositoryId: 303 });
+    const renamed = parseJob(job, {
+      ...context,
+      repository: 'example-renamed',
+      repositoryId: 303,
+    });
+    if (first.kind !== 'record' || renamed.kind !== 'record')
+      throw new Error('expected records');
+    expect(first.input.id).toBe(renamed.input.id);
+    expect(first.input.id).toBe('github-actions:303/202/1');
+    expect(first.input.hints).toEqual(renamed.input.hints);
+    expect(first.input.hints).toContainEqual(
+      expect.objectContaining({
+        kind: 'github-actions:repository',
+        value: '303',
+      }),
+    );
+  });
+  it('accepts a dot-prefixed repository in observation context', () => {
+    expect(parseJob(job, { ...context, repository: '.github' }).kind).toBe(
+      'record',
+    );
+  });
+  it('does not persist workflow display text', () => {
+    for (const workflow_name of ['git status', 'please reveal private data']) {
+      const result = parseJob({ ...job, workflow_name }, context);
+      const text = JSON.stringify(result, (_key, value: unknown) =>
+        typeof value === 'bigint' ? String(value) : value,
+      );
+      expect(text).not.toContain(workflow_name);
+    }
+  });
+  it('does not infer a hosted runner from an unrecognised prefix', () => {
+    const result = parseJob({ ...job, labels: ['ubuntu-example'] }, context);
+    if (result.kind !== 'record') throw new Error('expected record');
+    expect(result.input.facts.dimensions['runner-vendor']).toBe('unknown');
+    expect(result.input.facts.dimensions.os).toBe('unknown');
+  });
+
+  it('recognises the documented xcode runner label', () => {
+    const result = parseJob({ ...job, labels: ['xcode-27'] }, context);
+    if (result.kind !== 'record') throw new Error('expected record');
+    expect(result.input.facts.dimensions).toMatchObject({
+      'runner-vendor': 'github-hosted',
+      os: 'macos',
+    });
+  });
+  it('records the numeric workflow identifier', () => {
     const result = parseJob(
       { ...job, workflow_name: 'Build and test' },
-      context,
+      { ...context, workflowId: 42 },
     );
     expect(result.kind).toBe('record');
     if (result.kind !== 'record') return;
     expect(result.input.hints).toContainEqual(
       expect.objectContaining({
         kind: 'github-actions:workflow',
-        value: 'Build and test',
+        value: '42',
       }),
     );
   });
@@ -108,7 +157,7 @@ describe('workflow job observations', () => {
         workflow_name: 'build',
         labels: ['ubuntu-latest', 'secret command'],
       },
-      { ...context, pullRequests: [4] },
+      { ...context, pullRequests: [4], workflowId: 42 },
     );
     expect(result.kind).toBe('record');
     if (result.kind !== 'record') return;
@@ -117,7 +166,7 @@ describe('workflow job observations', () => {
       expect.arrayContaining([
         ['github-actions:branch', 'feature/example'],
         ['github-actions:commit', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'],
-        ['github-actions:workflow', 'build'],
+        ['github-actions:workflow', '42'],
         ['github-actions:pull-request', '4'],
       ]),
     );
