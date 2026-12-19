@@ -7,6 +7,8 @@ import {
   copyFileSync,
   writeFileSync,
   rmSync,
+  symlinkSync,
+  readFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
@@ -98,6 +100,46 @@ it('discovers nested transcript roots and attributes pull requests', () => {
       tasks: [{ planning: { lines: 1 }, execution: { lines: 2 } }],
       suspense: { lines: 1 },
     });
+    const transcript = readFileSync(
+      join(dir, 'logs', 'nested', 'sample.jsonl'),
+      'utf8',
+    )
+      .replace('claude-sonnet-4-5', 'claude-haiku-5-5')
+      .replace('"input_tokens":1200', '"input_tokens":200000');
+    writeFileSync(join(dir, 'logs', 'nested', 'sample.jsonl'), transcript);
+    const long: unknown = JSON.parse(
+      execFileSync(
+        'node',
+        ['examples/total-cost/compose.ts', join(dir, 'config.json'), '--json'],
+        { cwd: root, encoding: 'utf8' },
+      ),
+    );
+    expect(long).toMatchObject({
+      tasks: [{ planning: { money: [{ exact: '0.10075' }] } }],
+    });
+    writeFileSync(
+      join(dir, 'logs', 'nested', 'sample.jsonl'),
+      transcript.replace(
+        '"output_tokens":300',
+        '"server_tool_use":{"web_search_requests":2,"web_fetch_requests":1},"output_tokens":300',
+      ),
+    );
+    const toolsReport = JSON.parse(
+      execFileSync(
+        'node',
+        ['examples/total-cost/compose.ts', join(dir, 'config.json'), '--json'],
+        { cwd: root, encoding: 'utf8' },
+      ),
+    ) as { tasks: { breakdown: { key: string; buckets: unknown[] }[] }[] };
+    expect(
+      toolsReport.tasks[0]?.breakdown.find((part) => part.key === 'tool')
+        ?.buckets,
+    ).toContainEqual(
+      expect.objectContaining({
+        value: { kind: 'present', value: 'web-search' },
+        money: [expect.objectContaining({ exact: '0.02' })],
+      }),
+    );
     writeFileSync(
       join(dir, 'jobs.json'),
       JSON.stringify([
@@ -166,6 +208,105 @@ it('discovers nested transcript roots and attributes pull requests', () => {
       'runner-vendor',
       'runner-class',
     ]);
+    symlinkSync(join(dir, 'logs'), join(dir, 'linked'));
+    writeFileSync(
+      join(dir, 'jobs.json'),
+      JSON.stringify([
+        { job: {}, runId: 1, attempt: 1, pullRequests: { number: 7 } },
+        {
+          job: {
+            id: 202,
+            run_id: 101,
+            status: 'completed',
+            conclusion: 'success',
+            started_at: '2026-12-20T00:00:00Z',
+            completed_at: '2026-12-20T00:01:00Z',
+            head_branch: 'feature/example',
+            labels: ['ubuntu-latest'],
+          },
+          runId: 101,
+          attempt: 1,
+          pullRequests: [7],
+        },
+      ]),
+    );
+    writeFileSync(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        asOf: '2027-01-01T00:00:00Z',
+        repository: {
+          owner: 'example-owner',
+          repository: 'example-repo',
+          repositoryId: 303,
+        },
+        transcriptRoots: ['linked'],
+        jobs: 'jobs.json',
+        tasks: [
+          {
+            id: 'task-a',
+            branches: [],
+            pullRequests: [7],
+            planningSessions: [],
+          },
+        ],
+      }),
+    );
+    const skipped: unknown = JSON.parse(
+      execFileSync(
+        'node',
+        ['examples/total-cost/compose.ts', join(dir, 'config.json'), '--json'],
+        { cwd: root, encoding: 'utf8' },
+      ),
+    );
+    expect(skipped).toMatchObject({
+      tasks: [{ total: { lines: 1 } }],
+      suspense: { lines: 0 },
+      reads: [
+        { skipped: { symlink: 1 } },
+        { skipped: { 'malformed-envelope': 1 } },
+      ],
+    });
+    writeFileSync(
+      join(dir, 'config.json'),
+      JSON.stringify({
+        asOf: '2027-01-01T00:00:00Z',
+        repository: {
+          owner: 'example-owner',
+          repository: 'example-repo',
+          repositoryId: 303,
+        },
+        transcriptRoots: ['logs'],
+        jobs: 'jobs.json',
+        tasks: [
+          {
+            id: 'task-a',
+            branches: ['feature/example'],
+            pullRequests: [],
+            planningSessions: ['session-plan'],
+          },
+          {
+            id: 'task-a/planning',
+            branches: ['feature/example'],
+            pullRequests: [7],
+            planningSessions: [],
+          },
+        ],
+      }),
+    );
+    const shared: unknown = JSON.parse(
+      execFileSync(
+        'node',
+        ['examples/total-cost/compose.ts', join(dir, 'config.json'), '--json'],
+        { cwd: root, encoding: 'utf8' },
+      ),
+    );
+    expect(shared).toMatchObject({
+      tasks: [
+        { planning: { lines: 1 }, execution: { lines: 0 } },
+        { total: { lines: 0 } },
+      ],
+      suspense: { lines: 3 },
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

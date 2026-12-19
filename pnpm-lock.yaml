@@ -239,6 +239,9 @@ importers:
       '@usage-accounting/vendor-anthropic':
         specifier: workspace:*
         version: link:../../packages/vendor-anthropic
+      '@usage-accounting/vendor-github':
+        specifier: workspace:*
+        version: link:../../packages/vendor-github
 
   packages/core:
     devDependencies:
