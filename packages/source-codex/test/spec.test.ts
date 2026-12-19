@@ -9,7 +9,7 @@ it('states one Codex identity rule', async () => {
   );
   const section =
     text.split('## 3. Codex local sessions')[1]?.split('## 4.')[0] ?? '';
-  expect(section).toContain('<session-id>/response-<ordinal>');
+  expect(section).toContain('<session-id>/response-<digest>');
   expect(section).not.toContain('<session-id>/<event-id>');
   expect(section).toContain('colons percent-encoded');
 });

@@ -1,5 +1,6 @@
 /** Codex turn accounting preserves per-turn usage and excludes content. */
 import { expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import { registerMeters } from '../src/index.js';
 import { readLines as readNativeLines } from './whole-file.js';
 import {
@@ -14,16 +15,25 @@ import type {
 } from '@usage-accounting/core';
 
 /** Reader-owned evidence for mocked earlier observations. */
-function supportedEvidence(ordinal: number) {
+function responseId(totals: number[]) {
+  const digest = createHash('sha256')
+    .update(JSON.stringify([totals, false]))
+    .digest('hex');
+  return `codex:session-a/response-${digest}`;
+}
+function supportedEvidence(_ordinal: number) {
+  if (_ordinal < 0) throw new Error('invalid synthetic ordinal');
   return {
-    evidenceRank: ordinal,
+    evidenceRank: 0,
+    measurements: [],
+    dimensions: {},
+    occurredAt: '2024-01-01T00:01:00.000Z',
     evidence: [
       {
         source: 'codex:session-log',
         ref: JSON.stringify({
-          version: 3,
-          id: 'codex:session-a/response-2',
-          ordinal,
+          version: 4,
+          id: responseId([200, 0, 0, 0, 0]),
           fingerprint: 'a'.repeat(64),
         }),
       },
@@ -44,6 +54,24 @@ function readLines(
         ordinal?: number;
         payload?: Record<string, unknown>;
       };
+      const payload = row.payload;
+      const info = payload?.info;
+      if (
+        row.type === 'event_msg' &&
+        payload?.type === 'token_count' &&
+        info &&
+        typeof info === 'object' &&
+        !Array.isArray(info)
+      ) {
+        const usage = info as Record<string, unknown>;
+        if (usage.total_token_usage === undefined)
+          usage.total_token_usage = {
+            input_tokens: (row.ordinal ?? ordinal) * 100,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          };
+      }
       return JSON.stringify({
         ...row,
         ordinal: row.ordinal ?? ordinal,
@@ -151,12 +179,12 @@ it('records a billed turn with per-turn counts and counts non-usage records', as
     skipped: { 'context-record': 3 },
   });
   const input = record.mock.calls[1]?.[0] as RecordInput;
-  expect(input.id).toBe('codex:session-a/response-4');
+  expect(input.id).toBe(responseId([100, 30, 50, 20, 0]));
   expect(
     input.facts.measurements.map((m: { value: { toString(): string } }) =>
       m.value.toString(),
     ),
-  ).toEqual(['10', '3', '5', '2']);
+  ).toEqual(['7', '3', '5', '2']);
   expect(
     JSON.stringify(input, (_key, value: unknown) =>
       typeof value === 'bigint' ? String(value) : value,
@@ -223,11 +251,14 @@ it('corrects a turn using the later per-turn observation', async () => {
       timestamp: '2024-01-01T00:00:00Z',
       payload: { turn_id: 'turn-a', model: 'model-a' },
     }),
-    event(2, 10, 10),
+    event(2, 200, 10),
     event(3, 15, 5),
   ];
   await readLines(lines.slice(0, 3), { record, correct });
-  await readLines([...lines.slice(0, 2), event(2, 15, 5)], { record, correct });
+  await readLines([...lines.slice(0, 2), event(2, 200, 5)], {
+    record,
+    correct,
+  });
   expect(correct).toHaveBeenCalledOnce();
   expect(
     (
@@ -235,7 +266,7 @@ it('corrects a turn using the later per-turn observation', async () => {
     ).facts.measurements[0]?.value.toString(),
   ).toBe('5');
   expect((correct.mock.calls[0]?.[0] as CorrectInput).facts.evidenceRank).toBe(
-    2,
+    0,
   );
 });
 
@@ -538,6 +569,12 @@ it('records later usage despite an ordinal gap', async () => {
     payload: {
       type: 'token_count',
       info: {
+        total_token_usage: {
+          input_tokens: ordinal * 100,
+          cached_input_tokens: 0,
+          output_tokens: 0,
+          reasoning_output_tokens: 0,
+        },
         last_token_usage: {
           input_tokens: input,
           cached_input_tokens: 0,
@@ -595,6 +632,12 @@ it('rejects a session with no verifiable starting ordinal', async () => {
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 300,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: 100,
             cached_input_tokens: 0,
@@ -660,10 +703,10 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
     { record },
   );
   const input = record.mock.calls[0]?.[0] as RecordInput;
-  expect(input.id).toBe('codex:session-a/response-2');
+  expect(input.id).toBe(responseId([200, 0, 0, 0, 0]));
   expect(JSON.parse(input.facts.evidence[0]?.ref ?? '{}')).toMatchObject({
-    version: 3,
-    id: 'codex:session-a/response-2',
+    version: 4,
+    id: responseId([200, 0, 0, 0, 0]),
   });
   expect(input.hints.map((hint) => hint.kind)).toEqual([
     'codex:session',
@@ -725,7 +768,7 @@ it.each([
   ['session-a', ''],
   ['  ', 'turn-a'],
   ['session-a', '  '],
-])('skips missing native identity components', async (session, turn) => {
+])('handles missing session or turn metadata', async (session, turn) => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
     {
@@ -757,6 +800,14 @@ it.each([
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
+  if (session.trim()) {
+    expect(record).toHaveBeenCalledOnce();
+    expect(
+      (record.mock.calls[0]?.[0] as RecordInput).facts.dimensions.model,
+    ).toBeUndefined();
+    expect(summary.skipped['malformed-context']).toBe(1);
+    return;
+  }
   expect(record).not.toHaveBeenCalled();
   expect(
     summary.skipped[
@@ -863,6 +914,12 @@ it('skips a turn whose vendor is not observed', async () => {
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 200,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
@@ -1037,7 +1094,7 @@ it('records independent responses after a model change', async () => {
   expect(summary.skipped['model-changed']).toBeUndefined();
 });
 
-it('skips non-ASCII model identifiers', async () => {
+it('records without a model when the model identifier is non-ASCII', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
     {
@@ -1069,11 +1126,14 @@ it('skips non-ASCII model identifiers', async () => {
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).not.toHaveBeenCalled();
+  expect(record).toHaveBeenCalledOnce();
+  expect(
+    (record.mock.calls[0]?.[0] as RecordInput).facts.dimensions.model,
+  ).toBeUndefined();
   expect(summary.skipped['unsafe-identifier']).toBe(1);
 });
 
-it('skips a model field containing free text', async () => {
+it('records without a model when the model field contains free text', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
     {
@@ -1105,7 +1165,10 @@ it('skips a model field containing free text', async () => {
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).not.toHaveBeenCalled();
+  expect(record).toHaveBeenCalledOnce();
+  expect(
+    (record.mock.calls[0]?.[0] as RecordInput).facts.dimensions.model,
+  ).toBeUndefined();
   expect(summary.skipped['unsafe-identifier']).toBe(1);
 });
 
@@ -1416,7 +1479,12 @@ it.each(['session', 'turn', 'provider', 'project', 'branch', 'commit'])(
       rows.map((row) => JSON.stringify(row)),
       { record },
     );
-    expect(record).not.toHaveBeenCalled();
+    if (field === 'turn') {
+      expect(record).toHaveBeenCalledOnce();
+      expect(
+        (record.mock.calls[0]?.[0] as RecordInput).facts.dimensions.model,
+      ).toBeUndefined();
+    } else expect(record).not.toHaveBeenCalled();
     expect(summary.skipped['unsafe-identifier']).toBe(1);
   },
 );
@@ -1505,7 +1573,7 @@ it('rechecks the effective line after a concurrent correction', async () => {
 });
 
 it.each(['', '  '])(
-  'skips observations without a usable model dimension',
+  'records observations without a usable model dimension',
   async (model) => {
     const record = vi.fn().mockResolvedValue({ status: 'created' });
     const rows = [
@@ -1538,7 +1606,10 @@ it.each(['', '  '])(
       rows.map((row) => JSON.stringify(row)),
       { record },
     );
-    expect(record).not.toHaveBeenCalled();
+    expect(record).toHaveBeenCalledOnce();
+    expect(
+      (record.mock.calls[0]?.[0] as RecordInput).facts.dimensions.model,
+    ).toBeUndefined();
     expect(summary.skipped['malformed-context']).toBe(1);
   },
 );

@@ -2,6 +2,22 @@
 import { expect, it } from 'vitest';
 import { parseLines } from '../src/index.js';
 
+it('does not emit records when valid headers name conflicting sessions', () => {
+  const first = JSON.stringify({
+    type: 'session_meta',
+    ordinal: 0,
+    payload: { id: 'session-a', model_provider: 'vendor-a' },
+  });
+  const second = JSON.stringify({
+    type: 'session_meta',
+    ordinal: 0,
+    payload: { id: 'session-b', model_provider: 'vendor-a' },
+  });
+  expect(parseLines([first, second]).observations).toEqual([
+    { kind: 'skip', reason: 'conflicting-sessions' },
+  ]);
+});
+
 it('accepts an ordinal with a large cancelling exponent', () => {
   const plain = '{"type":"future","ordinal":3}';
   const expanded = `{"type":"future","ordinal":3${'0'.repeat(10001)}e-10001}`;
@@ -30,6 +46,12 @@ it('canonicalizes the same rollout regardless of record arrival order', () => {
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 2,
@@ -64,6 +86,12 @@ it('canonicalizes a malformed and valid copy of one ordinal independent of order
     payload: {
       type: 'token_count',
       info: {
+        total_token_usage: {
+          input_tokens: 100,
+          cached_input_tokens: 0,
+          output_tokens: 0,
+          reasoning_output_tokens: 0,
+        },
         last_token_usage: {
           input_tokens: 10,
           cached_input_tokens: 0,
@@ -108,6 +136,12 @@ it('deduplicates semantically identical valid records before folding state', () 
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 0,
@@ -143,6 +177,12 @@ it('chooses the same observation from conflicting valid copies before folding', 
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: n,
             cached_input_tokens: 0,
@@ -181,6 +221,12 @@ it('counts an unsupported same-ordinal candidate without changing a valid turn',
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: 100,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 0,

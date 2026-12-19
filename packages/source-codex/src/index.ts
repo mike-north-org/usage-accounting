@@ -81,7 +81,9 @@ function decodeWire(line: string):
         context?: { source?: string },
       ) {
         if (
-          (key === 'ordinal' || fields.some((field) => field === key)) &&
+          (key === 'ordinal' ||
+            key === 'total_tokens' ||
+            fields.some((field) => field === key)) &&
           typeof item === 'number' &&
           (typeof context?.source !== 'string' ||
             !exactNonnegativeInteger(context.source) ||
@@ -108,12 +110,19 @@ function decodeWire(line: string):
     row.type === 'event_msg' && payload?.type === 'token_count'
       ? obj(obj(payload.info)?.last_token_usage)
       : undefined;
+  const cumulative =
+    row.type === 'event_msg' && payload?.type === 'token_count'
+      ? obj(obj(payload.info)?.total_token_usage)
+      : undefined;
   return {
     kind: 'row',
     row: row as Record<string, unknown> & { ordinal: number },
     invalidUsage:
-      usage !== undefined &&
-      fields.some((field) => invalid.get(usage)?.has(field)),
+      (usage !== undefined &&
+        fields.some((field) => invalid.get(usage)?.has(field))) ||
+      (cumulative !== undefined &&
+        (fields.some((field) => invalid.get(cumulative)?.has(field)) ||
+          invalid.get(cumulative)?.has('total_tokens') === true)),
   };
 }
 
@@ -205,23 +214,43 @@ function counts(value: unknown): number[] | undefined {
   );
 }
 
+/** Canonical identity includes each supported cumulative counter and its presence. */
+function cumulativeKey(value: unknown): string | undefined {
+  const row = obj(value);
+  const tuple = counts(row);
+  if (!row || !tuple) return undefined;
+  if (
+    row.total_tokens !== undefined &&
+    (typeof row.total_tokens !== 'number' ||
+      !Number.isSafeInteger(row.total_tokens) ||
+      row.total_tokens < 0)
+  )
+    return undefined;
+  const components: unknown[] = [
+    tuple,
+    row.cache_write_input_tokens !== undefined,
+  ];
+  if (row.total_tokens !== undefined) components.push(row.total_tokens);
+  return JSON.stringify(components);
+}
+
 /** Rank accounting quantities consistently in native and stored evidence. */
 function compareRank(
   left: {
     ordinal: number;
+    timestamp: string;
     quantities: readonly bigint[];
     metadata: string;
     fingerprint: string;
   },
   right: {
     ordinal: number;
+    timestamp: string;
     quantities: readonly bigint[];
     metadata: string;
     fingerprint: string;
   },
 ): number {
-  if (left.ordinal !== right.ordinal)
-    return left.ordinal > right.ordinal ? 1 : -1;
   for (
     let i = 0;
     i < Math.max(left.quantities.length, right.quantities.length);
@@ -231,6 +260,8 @@ function compareRank(
     const b = right.quantities[i] ?? -1n;
     if (a !== b) return a > b ? 1 : -1;
   }
+  if (left.timestamp !== right.timestamp)
+    return left.timestamp < right.timestamp ? 1 : -1;
   if (left.metadata !== right.metadata)
     return left.metadata > right.metadata ? 1 : -1;
   if (left.fingerprint !== right.fingerprint)
@@ -319,15 +350,24 @@ function compareNativeRows(
   const lc = nativeCounts(left);
   const rc = nativeCounts(right);
   if (lc && rc) {
+    const timestamp = (row: Record<string, unknown>) => {
+      try {
+        return typeof row.timestamp === 'string' ? instant(row.timestamp) : '';
+      } catch {
+        return '';
+      }
+    };
     return compareRank(
       {
         ordinal: 0,
+        timestamp: timestamp(left),
         quantities: lc,
         metadata: '',
         fingerprint: '',
       },
       {
         ordinal: 0,
+        timestamp: timestamp(right),
         quantities: rc,
         metadata: '',
         fingerprint: '',
@@ -399,6 +439,7 @@ function factsRank(facts: ActivityFacts, evidence: { fingerprint: string }) {
   );
   return {
     ordinal: facts.evidenceRank,
+    timestamp: facts.occurredAt,
     quantities,
     fingerprint: evidence.fingerprint,
     metadata: JSON.stringify({
@@ -415,14 +456,7 @@ function compareEvidence(
   right: ActivityFacts,
   re: { fingerprint: string },
 ): number {
-  const partial = (facts: ActivityFacts) => ({
-    ordinal: facts.evidenceRank,
-    quantities: [],
-    metadata: '',
-    fingerprint: '',
-  });
-  const first = compareRank(partial(left), partial(right));
-  return first || compareRank(factsRank(left, le), factsRank(right, re));
+  return compareRank(factsRank(left, le), factsRank(right, re));
 }
 
 /** Interpret only evidence owned by this reader and bound to the same activity. */
@@ -439,10 +473,9 @@ function readEvidence(
     const item = obj(JSON.parse(facts.evidence[0].ref) as unknown);
     if (
       !item ||
-      item.version !== 3 ||
-      Object.keys(item).sort().join(',') !== 'fingerprint,id,ordinal,version' ||
+      item.version !== 4 ||
+      Object.keys(item).sort().join(',') !== 'fingerprint,id,version' ||
       item.id !== id ||
-      item.ordinal !== facts.evidenceRank ||
       typeof item.fingerprint !== 'string' ||
       !/^[a-f0-9]{64}$/.test(item.fingerprint)
     )
@@ -505,13 +538,29 @@ export function parseLines(lines: Iterable<string>): {
       Number(b.invalidUsage) - Number(a.invalidUsage)
     );
   });
+  const sessions = new Set<string>();
+  for (const item of ordered) {
+    if (
+      item.kind === 'row' &&
+      item.row.type === 'session_meta' &&
+      usableHeader(item.row)
+    ) {
+      const id = obj(item.row.payload)?.id;
+      if (typeof id === 'string') sessions.add(id);
+    }
+  }
+  if (sessions.size > 1)
+    return {
+      state,
+      observations: [{ kind: 'skip', reason: 'conflicting-sessions' }],
+    };
   const validOrdinals = new Set(
     ordered.flatMap((item) =>
       item.kind === 'row' && !item.invalidUsage ? [item.row.ordinal] : [],
     ),
   );
   const winners = new Map<
-    number,
+    string,
     Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>
   >();
   const invalidCandidates = new Set<
@@ -521,14 +570,24 @@ export function parseLines(lines: Iterable<string>): {
     Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>
   >();
   const groups = new Map<
-    number,
+    string,
     Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>[]
   >();
+  // An ordinal orders context; it is not an identity for usage observations.
+  const groupKey = (row: Record<string, unknown> & { ordinal: number }) => {
+    const payload = obj(row.payload);
+    const usage = obj(obj(payload?.info)?.total_token_usage);
+    const key = cumulativeKey(usage);
+    return row.type === 'event_msg' && payload?.type === 'token_count' && key
+      ? JSON.stringify([row.ordinal, key])
+      : String(row.ordinal);
+  };
   for (const item of ordered) {
     if (item.kind !== 'row' || item.invalidUsage) continue;
-    const group = groups.get(item.row.ordinal) ?? [];
+    const key = groupKey(item.row);
+    const group = groups.get(key) ?? [];
     group.push(item);
-    groups.set(item.row.ordinal, group);
+    groups.set(key, group);
   }
   const seen = new Map<number, Record<string, unknown>[]>();
   for (const decoded of ordered) {
@@ -540,8 +599,9 @@ export function parseLines(lines: Iterable<string>): {
       skip('malformed-record');
       continue;
     }
-    if (!decoded.invalidUsage && !winners.has(decoded.row.ordinal)) {
-      const group = groups.get(decoded.row.ordinal) ?? [];
+    const key = groupKey(decoded.row);
+    if (!decoded.invalidUsage && !winners.has(key)) {
+      const group = groups.get(key) ?? [];
       const usable = group.filter((item) => {
         const payload = obj(item.row.payload);
         if (item.row.type !== 'event_msg' || payload?.type !== 'token_count')
@@ -563,9 +623,9 @@ export function parseLines(lines: Iterable<string>): {
       const winner = pool.reduce((a, b) =>
         compareNativeRows(a.row, b.row) >= 0 ? a : b,
       );
-      winners.set(decoded.row.ordinal, winner);
+      winners.set(key, winner);
     }
-    if (!decoded.invalidUsage && winners.get(decoded.row.ordinal) !== decoded) {
+    if (!decoded.invalidUsage && winners.get(key) !== decoded) {
       const payload = obj(decoded.row.payload);
       if (invalidTimes.has(decoded)) {
         skip('malformed-record');
@@ -651,10 +711,12 @@ export function parseLines(lines: Iterable<string>): {
         !payload.model.trim() ||
         !validTime
       ) {
+        turn = undefined;
         skip('malformed-context');
         continue;
       }
       if (!identifier(payload.turn_id) || !identifier(payload.model)) {
+        turn = undefined;
         skip('unsafe-identifier');
         continue;
       }
@@ -667,11 +729,12 @@ export function parseLines(lines: Iterable<string>): {
     }
     if (row.type === 'event_msg' && payload?.type === 'task_started') {
       if (!identifier(payload.turn_id)) {
+        turn = undefined;
         skip('malformed-context');
         continue;
       }
       if (payload.turn_id !== turn?.turn_id) {
-        if (turn) turn = { model: turn.model };
+        turn = undefined;
       }
       skip('context-record');
       continue;
@@ -681,10 +744,11 @@ export function parseLines(lines: Iterable<string>): {
       (payload?.type === 'task_complete' || payload?.type === 'turn_aborted')
     ) {
       if (!identifier(payload.turn_id)) {
+        turn = undefined;
         skip('malformed-context');
         continue;
       }
-      if (turn) turn = { model: turn.model };
+      turn = undefined;
       skip('context-record');
       continue;
     }
@@ -693,13 +757,21 @@ export function parseLines(lines: Iterable<string>): {
       continue;
     }
     const usageObject = obj(obj(payload.info)?.last_token_usage);
+    const cumulativeObject = obj(obj(payload.info)?.total_token_usage);
     if (decoded.invalidUsage) {
       skip('malformed-record');
       continue;
     }
     const total = counts(usageObject);
+    const cumulative = counts(cumulativeObject);
+    const cumulativeIdentity = cumulativeKey(cumulativeObject);
     const hasCache = usageObject?.cache_write_input_tokens !== undefined;
-    if (!total || (total[1] ?? 0) > (total[0] ?? 0)) {
+    if (
+      !total ||
+      !cumulative ||
+      !cumulativeIdentity ||
+      (total[1] ?? 0) > (total[0] ?? 0)
+    ) {
       skip('invalid-usage');
       continue;
     }
@@ -711,8 +783,6 @@ export function parseLines(lines: Iterable<string>): {
       session.id.trim().length === 0 ||
       typeof session.model_provider !== 'string' ||
       session.model_provider.trim().length === 0 ||
-      typeof turn?.model !== 'string' ||
-      turn.model.trim().length === 0 ||
       typeof row.timestamp !== 'string' ||
       typeof row.ordinal !== 'number' ||
       !Number.isSafeInteger(row.ordinal) ||
@@ -725,7 +795,6 @@ export function parseLines(lines: Iterable<string>): {
     if (
       !identifier(session.id) ||
       !identifier(session.model_provider) ||
-      !identifier(turn.model) ||
       (session.cwd !== undefined && !projectPath(session.cwd)) ||
       (git?.branch !== undefined && !branchName(git.branch)) ||
       (git?.commit_hash !== undefined &&
@@ -738,8 +807,11 @@ export function parseLines(lines: Iterable<string>): {
     let id: ReturnType<typeof activityId>;
     let at: ReturnType<typeof instant>;
     try {
+      const digest = createHash('sha256')
+        .update(cumulativeIdentity)
+        .digest('hex');
       id = activityId(
-        `codex:${encodeURIComponent(session.id)}/response-${String(row.ordinal)}`,
+        `codex:${encodeURIComponent(session.id)}/response-${digest}`,
       );
       instant(row.timestamp);
       at = instant(row.timestamp);
@@ -758,7 +830,16 @@ export function parseLines(lines: Iterable<string>): {
     ).flatMap(([key, value]) =>
       typeof value === 'string' ? [{ kind: `codex:${key}`, value, at }] : [],
     );
-    const ref = `${encodeURIComponent(session.id)}/response-${String(row.ordinal)}`;
+    const ref: string = id;
+    const responseTurn = identifier(payload.turn_id)
+      ? payload.turn_id
+      : undefined;
+    const responseModel =
+      identifier(turn?.model) &&
+      identifier(turn.turn_id) &&
+      (responseTurn === undefined || responseTurn === turn.turn_id)
+        ? turn.model
+        : undefined;
     const facts = {
       occurredAt: at,
       evidence: [{ source: sourceId('codex:session-log'), ref }],
@@ -770,24 +851,27 @@ export function parseLines(lines: Iterable<string>): {
         ...(hasCache ? [names.cacheWrite] : []),
       ].map((meter, i) => ({
         meter,
-        value: Decimal.parse(String(total[i] ?? 0)),
+        value: Decimal.parse(
+          String(i === 0 ? (total[0] ?? 0) - (total[1] ?? 0) : (total[i] ?? 0)),
+        ),
       })),
       dimensions: {
         [dimensions.vendor]: session.model_provider.normalize('NFC'),
-        [dimensions.model]: turn.model.normalize('NFC'),
+        ...(responseModel
+          ? { [dimensions.model]: responseModel.normalize('NFC') }
+          : {}),
       },
       cost: { kind: 'unknown' as const, reason: 'not priced by source' },
       funding: { kind: 'unknown' as const, reason: 'not observed' },
-      evidenceRank: row.ordinal,
+      evidenceRank: 0,
     };
     const fingerprint = hintFingerprint(hints);
     facts.evidence = [
       {
         source: sourceId('codex:session-log'),
         ref: JSON.stringify({
-          version: 3,
+          version: 4,
           id,
-          ordinal: row.ordinal,
           fingerprint,
         }),
       },
@@ -971,26 +1055,6 @@ async function readFile(
   try {
     const rows: string[] = [];
     for await (const line of lines) rows.push(line);
-    const sessions = new Set<string>();
-    for (const line of rows) {
-      const decoded = decodeWire(line);
-      if (
-        decoded.kind === 'row' &&
-        decoded.row.type === 'session_meta' &&
-        usableHeader(decoded.row)
-      ) {
-        const id = obj(decoded.row.payload)?.id;
-        if (typeof id === 'string') sessions.add(id);
-      }
-    }
-    if (sessions.size > 1)
-      return {
-        recorded: 0,
-        superseded: 0,
-        conflictingHints: 0,
-        conflictingActivities: [],
-        skipped: { 'conflicting-sessions': 1 },
-      };
     return await readLines(rows, source);
   } finally {
     lines.close();

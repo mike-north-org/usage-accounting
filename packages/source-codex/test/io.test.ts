@@ -84,6 +84,12 @@ it('propagates accounting failures', async () => {
         payload: {
           type: 'token_count',
           info: {
+            total_token_usage: {
+              input_tokens: 100,
+              cached_input_tokens: 0,
+              output_tokens: 0,
+              reasoning_output_tokens: 0,
+            },
             last_token_usage: {
               input_tokens: 1,
               cached_input_tokens: 0,

@@ -57,6 +57,12 @@ function event(ordinal: number, input: number) {
     payload: {
       type: 'token_count',
       info: {
+        total_token_usage: {
+          input_tokens: ordinal * 100,
+          cached_input_tokens: 0,
+          output_tokens: 0,
+          reasoning_output_tokens: 0,
+        },
         last_token_usage: {
           input_tokens: input,
           cached_input_tokens: 0,
@@ -66,6 +72,17 @@ function event(ordinal: number, input: number) {
       },
     },
   });
+}
+/** Activity identity for the synthetic cumulative totals emitted by event(). */
+function responseTupleId(totals: number[], session = 'session-a') {
+  const tuple = [totals, false];
+  const digest = createHash('sha256')
+    .update(JSON.stringify(tuple))
+    .digest('hex');
+  return activityId(`codex:${encodeURIComponent(session)}/response-${digest}`);
+}
+function responseId(ordinal: number, session = 'session-a') {
+  return responseTupleId([ordinal * 100, 0, 0, 0, 0], session);
 }
 const header = [
   JSON.stringify({
@@ -81,7 +98,236 @@ const header = [
   }),
 ];
 
-it('does not change response facts or hints when a malformed boundary is inserted', async () => {
+it('distinguishes cumulative tuples with different total token counts', async () => {
+  const f = booksFixture();
+  const row = (ordinal: number, total: number) => {
+    const value = JSON.parse(event(ordinal, 10)) as {
+      payload: { info: { total_token_usage: Record<string, number> } };
+    };
+    value.payload.info.total_token_usage.input_tokens = 100;
+    value.payload.info.total_token_usage.total_tokens = total;
+    return JSON.stringify(value);
+  };
+  await readLines([...header, row(2, 100), row(3, 101)], f.source);
+  const report = await f.books.report(await f.books.cut(), {
+    asOf: instant('2024-01-01T01:00:00Z'),
+  });
+  expect(report.suspense.lines).toBe(2);
+});
+
+it.each([false, true])(
+  'keeps model unknown after a new turn with missing or malformed context',
+  async (malformed) => {
+    const f = booksFixture();
+    const start = JSON.stringify({
+      type: 'event_msg',
+      ordinal: 3,
+      payload: { type: 'task_started', turn_id: 'turn-b' },
+    });
+    const bad = JSON.stringify({
+      type: 'turn_context',
+      ordinal: 4,
+      timestamp: 'bad',
+      payload: { turn_id: 'turn-b', model: 'model-b' },
+    });
+    const response = JSON.parse(event(5, 7)) as {
+      payload: { turn_id: string };
+    };
+    response.payload.turn_id = 'turn-b';
+    await readLines(
+      [
+        ...header,
+        event(2, 10),
+        start,
+        ...(malformed ? [bad] : []),
+        JSON.stringify(response),
+      ],
+      f.source,
+    );
+    expect((await f.source.line(responseId(2)))?.facts.dimensions.model).toBe(
+      'model-a',
+    );
+    expect(
+      (await f.source.line(responseId(5)))?.facts.dimensions.model,
+    ).toBeUndefined();
+  },
+);
+
+it('records distinct cumulative tuples even when their ordinals coincide', async () => {
+  const f = booksFixture();
+  const row = (total: number) => {
+    const value = JSON.parse(event(2, 10)) as {
+      payload: { info: { total_token_usage: { input_tokens: number } } };
+    };
+    value.payload.info.total_token_usage.input_tokens = total;
+    return JSON.stringify(value);
+  };
+  await readLines([...header, row(10), row(20)], f.source);
+  const report = await f.books.report(await f.books.cut(), {
+    asOf: instant('2024-01-01T01:00:00Z'),
+  });
+  expect(report.suspense.lines).toBe(2);
+  expect(
+    report.suspense.quantities
+      .find((q) => q.meter === 'model-usage:input-tokens')
+      ?.value.toString(),
+  ).toBe('20');
+});
+
+it('chooses the earliest timestamp for identical cumulative copies', async () => {
+  const f = booksFixture();
+  const make = (ordinal: number, time: string) => {
+    const row = JSON.parse(event(ordinal, 10)) as {
+      timestamp: string;
+      payload: { info: Record<string, unknown> };
+    };
+    row.timestamp = time;
+    row.payload.info.total_token_usage = {
+      input_tokens: 10,
+      cached_input_tokens: 0,
+      output_tokens: 0,
+      reasoning_output_tokens: 0,
+    };
+    return JSON.stringify(row);
+  };
+  const ids: import('@usage-accounting/core').RecordInput[] = [];
+  const sink = {
+    ...f.source,
+    record: (input: import('@usage-accounting/core').RecordInput) => {
+      ids.push(input);
+      return f.source.record(input);
+    },
+  };
+  await readLines(
+    [
+      ...header,
+      make(2, '2024-01-01T00:00:00Z'),
+      make(3, '2024-01-01T00:01:00Z'),
+    ],
+    sink,
+  );
+  expect(ids).toHaveLength(1);
+  expect(ids[0]?.facts.occurredAt).toBe('2024-01-01T00:00:00.000Z');
+});
+
+it('converges equal-count timestamps across file order and row order', async () => {
+  const row = (ordinal: number, timestamp: string) => {
+    const decoded = JSON.parse(event(ordinal, 10)) as {
+      timestamp: string;
+      payload: { info: Record<string, unknown> };
+    };
+    decoded.timestamp = timestamp;
+    decoded.payload.info.total_token_usage = {
+      input_tokens: 100,
+      cached_input_tokens: 0,
+      output_tokens: 0,
+      reasoning_output_tokens: 0,
+    };
+    return JSON.stringify(decoded);
+  };
+  const early = row(2, '2024-01-01T00:00:00Z');
+  const late = row(3, '2024-01-01T00:01:00Z');
+  const a = booksFixture();
+  const b = booksFixture();
+  const c = booksFixture();
+  const d = booksFixture();
+  const fixtures = [a, b, c, d];
+  await readLines([...header, early, late], a.source);
+  await readLines([...header, late, early], b.source);
+  await readLines([...header, early], c.source);
+  await readLines([...header, late], c.source);
+  await readLines([...header, late], d.source);
+  await readLines([...header, early], d.source);
+  const id = responseTupleId([100, 0, 0, 0, 0]);
+  const facts = await Promise.all(
+    fixtures.map(async (f) => (await f.source.line(id))?.facts),
+  );
+  expect(facts[0]?.occurredAt).toBe('2024-01-01T00:00:00.000Z');
+  for (const item of facts.slice(1)) expect(item).toEqual(facts[0]);
+});
+
+it('does not use the previous turn model for a response with a different turn id', async () => {
+  const f = booksFixture();
+  const row = JSON.parse(event(4, 10)) as {
+    payload: { turn_id: string; info: Record<string, unknown> };
+  };
+  row.payload.turn_id = 'turn-b';
+  row.payload.info.total_token_usage = {
+    input_tokens: 10,
+    cached_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+  };
+  const calls: import('@usage-accounting/core').RecordInput[] = [];
+  await readLines([...header, JSON.stringify(row)], {
+    ...f.source,
+    record: (input) => {
+      calls.push(input);
+      return f.source.record(input);
+    },
+  });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.facts.dimensions.model).toBeUndefined();
+});
+
+it('deduplicates a quota refresh while retaining equal-sized distinct responses', async () => {
+  const f = booksFixture();
+  const snapshot = (ordinal: number, cumulative: number) => {
+    const row = JSON.parse(event(ordinal, 10)) as {
+      payload: { info: Record<string, unknown> };
+    };
+    row.payload.info.total_token_usage = {
+      input_tokens: cumulative,
+      cached_input_tokens: 0,
+      output_tokens: 0,
+      reasoning_output_tokens: 0,
+    };
+    return JSON.stringify(row);
+  };
+  await readLines(
+    [...header, snapshot(2, 10), snapshot(3, 10), snapshot(4, 20)],
+    f.source,
+  );
+  const report = await f.books.report(await f.books.cut(), {
+    asOf: instant('2024-01-01T01:00:00Z'),
+  });
+  expect(report.suspense.lines).toBe(2);
+  expect(
+    report.suspense.quantities
+      .find((q) => q.meter === 'model-usage:input-tokens')
+      ?.value.toString(),
+  ).toBe('20');
+});
+
+it('records input excluding cached input and rejects cached input exceeding total', async () => {
+  const f = booksFixture();
+  const valid = event(2, 10).replaceAll(
+    '"cached_input_tokens":0',
+    '"cached_input_tokens":4',
+  );
+  const invalid = event(3, 5).replaceAll(
+    '"cached_input_tokens":0',
+    '"cached_input_tokens":6',
+  );
+  const result = await readLines([...header, valid, invalid], f.source);
+  const report = await f.books.report(await f.books.cut(), {
+    asOf: instant('2024-01-01T01:00:00Z'),
+  });
+  expect(report.suspense.lines).toBe(1);
+  expect(
+    report.suspense.quantities
+      .find((q) => q.meter === 'model-usage:input-tokens')
+      ?.value.toString(),
+  ).toBe('6');
+  expect(
+    report.suspense.quantities
+      .find((q) => q.meter === 'model-usage:cache-read-input-tokens')
+      ?.value.toString(),
+  ).toBe('4');
+  expect(result.skipped['invalid-usage']).toBe(1);
+});
+
+it('omits the model after a malformed boundary instead of guessing', async () => {
   const clean = booksFixture();
   const broken = booksFixture();
   const bad = JSON.stringify({
@@ -95,9 +341,13 @@ it('does not change response facts or hints when a malformed boundary is inserte
     [...header, event(2, 10), bad, event(4, 25)],
     broken.source,
   );
-  const id = activityId('codex:session-a/response-4');
+  const id = responseId(4);
   expect(result.skipped['malformed-context']).toBe(1);
-  expect(await broken.source.line(id)).toEqual(await clean.source.line(id));
+  const observed = await broken.source.line(id);
+  expect(observed?.facts.dimensions.model).toBeUndefined();
+  expect(observed?.facts.measurements).toEqual(
+    (await clean.source.line(id))?.facts.measurements,
+  );
 });
 
 it('uses each response model after a model change within one turn', async () => {
@@ -109,14 +359,12 @@ it('uses each response model after a model change within one turn', async () => 
     payload: { turn_id: 'turn-a', model: 'model-b' },
   });
   await readLines([...header, event(2, 10), context, event(4, 7)], f.source);
-  expect(
-    (await f.source.line(activityId('codex:session-a/response-2')))?.facts
-      .dimensions.model,
-  ).toBe('model-a');
-  expect(
-    (await f.source.line(activityId('codex:session-a/response-4')))?.facts
-      .dimensions.model,
-  ).toBe('model-b');
+  expect((await f.source.line(responseId(2)))?.facts.dimensions.model).toBe(
+    'model-a',
+  );
+  expect((await f.source.line(responseId(4)))?.facts.dimensions.model).toBe(
+    'model-b',
+  );
 });
 
 it('keeps responses distinct across a malformed turn boundary', async () => {
@@ -134,16 +382,16 @@ it('keeps responses distinct across a malformed turn boundary', async () => {
   expect(result.skipped['malformed-context']).toBe(1);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-2'))
+      await f.source.line(responseId(2))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('10');
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-4'))
+      await f.source.line(responseId(4))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('25');
   expect(
-    (await f.source.line(activityId('codex:session-a/response-4')))?.hints.some(
+    (await f.source.line(responseId(4)))?.hints.some(
       (h) => h.kind === 'codex:turn',
     ),
   ).toBe(false);
@@ -196,12 +444,12 @@ it('counts a malformed timestamp beside valid evidence without changing either t
   expect(result.skipped['malformed-record']).toBe(1);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-3'))
+      await f.source.line(responseId(3))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('15');
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-5'))
+      await f.source.line(responseId(5))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('7');
 });
@@ -217,7 +465,7 @@ it('counts a malformed header beside a valid header and keeps the turn', async (
   expect(summary.skipped['unsafe-identifier']).toBe(1);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-2'))
+      await f.source.line(responseId(2))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('10');
 });
@@ -228,12 +476,12 @@ it('keeps zero and positive responses distinct in either order', async () => {
   await readLines([...header, event(2, 5)], fixture.source);
   expect(
     (
-      await fixture.source.line(activityId('codex:session-a/response-3'))
+      await fixture.source.line(responseId(3))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('0');
   expect(
     (
-      await fixture.source.line(activityId('codex:session-a/response-2'))
+      await fixture.source.line(responseId(2))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('5');
 });
@@ -265,9 +513,9 @@ it('records per-turn usage independently of cumulative totals and ordinal gaps',
   await readLines([...header, usage], f.source);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-7'))
+      await f.source.line(responseTupleId([999, 99, 90, 10, 0]))
     )?.facts.measurements.map((m) => m.value.toString()),
-  ).toEqual(['12', '2', '3', '1']);
+  ).toEqual(['10', '2', '3', '1']);
 });
 
 it('does not merge separate file fragments into one rollout', async () => {
@@ -277,9 +525,7 @@ it('does not merge separate file fragments into one rollout', async () => {
     await writeFile(join(root, 'a.jsonl'), header.join('\n'));
     await writeFile(join(root, 'b.jsonl'), event(2, 10));
     await readRoot(root, f.source);
-    expect(
-      await f.source.line(activityId('codex:session-a/response-2')),
-    ).toBeUndefined();
+    expect(await f.source.line(responseId(2))).toBeUndefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -298,7 +544,7 @@ it('counts a malformed usage candidate even when a valid copy shares its ordinal
   expect(result.skipped['invalid-usage']).toBe(1);
   expect(
     (
-      await fixture.source.line(activityId('codex:session-a/response-2'))
+      await fixture.source.line(responseId(2))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('10');
 });
@@ -310,7 +556,7 @@ it('ranks same-ordinal snapshots by quantity before event timestamp', async () =
   await readLines([...header, early, late], f.source);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-2'))
+      await f.source.line(responseId(2))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('15');
 });
@@ -326,18 +572,20 @@ it('counts an object discriminant without aborting other rows', async () => {
   expect(result.skipped['unsupported-type']).toBe(1);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-2'))
+      await f.source.line(responseId(2))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('10');
 });
 
 it('selects the larger independently valid per-turn snapshot', async () => {
   const f = booksFixture();
-  const snapshot = (ordinal: number, input: number, cached: number) =>
-    event(ordinal, input).replace(
-      '"cached_input_tokens":0',
-      `"cached_input_tokens":${String(cached)}`,
-    );
+  const snapshot = (ordinal: number, input: number, cached: number) => {
+    const row = JSON.parse(event(ordinal, input)) as {
+      payload: { info: { last_token_usage: { cached_input_tokens: number } } };
+    };
+    row.payload.info.last_token_usage.cached_input_tokens = cached;
+    return JSON.stringify(row);
+  };
   const context = JSON.stringify({
     type: 'turn_context',
     ordinal: 4,
@@ -358,14 +606,14 @@ it('selects the larger independently valid per-turn snapshot', async () => {
   expect(result.skipped['invalid-usage']).toBeUndefined();
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-3'))
+      await f.source.line(responseId(3))
     )?.facts.measurements[0]?.value.toString(),
-  ).toBe('20');
+  ).toBe('19');
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-5'))
+      await f.source.line(responseId(5))
     )?.facts.measurements[0]?.value.toString(),
-  ).toBe('25');
+  ).toBe('21');
 });
 
 it('keeps a turn unchanged when an earlier turn is repaired', async () => {
@@ -390,7 +638,7 @@ it('keeps a turn unchanged when an earlier turn is repaired', async () => {
   );
   expect(
     (
-      await fixture.source.line(activityId('codex:session-a/response-5'))
+      await fixture.source.line(responseId(5))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('15');
 });
@@ -414,7 +662,7 @@ it('skips malformed modeled usage without changing later turns', async () => {
   expect(result.skipped['invalid-usage']).toBe(1);
   expect(
     (
-      await fixture.source.line(activityId('codex:session-a/response-5'))
+      await fixture.source.line(responseId(5))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('25');
 });
@@ -438,10 +686,8 @@ it('treats a long zero-padded ordinal as the same integer', async () => {
     ),
     padded.source,
   );
-  expect(
-    (await padded.source.line(activityId('codex:session-a/response-4')))?.facts,
-  ).toEqual(
-    (await plain.source.line(activityId('codex:session-a/response-4')))?.facts,
+  expect((await padded.source.line(responseId(4)))?.facts).toEqual(
+    (await plain.source.line(responseId(4)))?.facts,
   );
 });
 
@@ -495,7 +741,7 @@ it('keeps later per-turn usage independent of earlier observations in either fil
     for (const rows of pair) await readLines(rows, f.source);
     expect(
       (
-        await f.source.line(activityId('codex:session-a/response-5'))
+        await f.source.line(responseId(5))
       )?.facts.measurements[0]?.value.toString(),
     ).toBe('25');
   }
@@ -520,7 +766,7 @@ it('uses percent-encoded colons for native session and turn identifiers', async 
   await readLines(rows, f.source);
   expect(
     (
-      await f.source.line(activityId('codex:session%3Aa/response-2'))
+      await f.source.line(responseId(2, 'session:a'))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('10');
 });
@@ -542,7 +788,7 @@ it('ignores unrelated numeric fields and recovers after an invalid usage snapsho
   expect(result.skipped['malformed-record']).toBe(1);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-5'))
+      await f.source.line(responseId(5))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('15');
 });
@@ -616,13 +862,11 @@ it('preserves books and skip counts across whole-file JSON formatting', async ()
           const asOf = instant('2024-01-01T01:00:00Z');
           const report = await a.books.report(await a.books.cut(), { asOf });
           expect(report.suspense.lines).toBe(amounts.length);
-          const ids = amounts.map(
-            (_, index) => `response-${String(2 + 2 * index)}`,
-          );
+          const ids = amounts.map((_, index) => responseId(2 + 2 * index));
           for (const [index, id] of ids.entries())
             expect(
               (
-                await a.source.line(activityId(`codex:session-a/${id}`))
+                await a.source.line(id)
               )?.facts.measurements[0]?.value.toString(),
             ).toBe(String(amounts[index]));
           for (const fixture of [c, d]) {
@@ -630,12 +874,8 @@ it('preserves books and skip counts across whole-file JSON formatting', async ()
               await fixture.books.report(await fixture.books.cut(), { asOf }),
             ).toEqual(report);
             for (const id of ids)
-              expect(
-                (await fixture.source.line(activityId(`codex:session-a/${id}`)))
-                  ?.facts,
-              ).toEqual(
-                (await a.source.line(activityId(`codex:session-a/${id}`)))
-                  ?.facts,
+              expect((await fixture.source.line(id))?.facts).toEqual(
+                (await a.source.line(id))?.facts,
               );
           }
         } finally {
@@ -672,7 +912,7 @@ it.each([
   expect(result.skipped['malformed-context']).toBe(1);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-5'))
+      await f.source.line(responseId(5))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('15');
 });
@@ -724,11 +964,8 @@ it('converges concurrent same-rank corrections with different winning evidence',
   ]);
   const expected = booksFixture();
   for (const path of paths) await readLines(rows(path.path), expected.source);
-  expect(
-    (await f.source.line(activityId('codex:session-a/response-2')))?.facts,
-  ).toEqual(
-    (await expected.source.line(activityId('codex:session-a/response-2')))
-      ?.facts,
+  expect((await f.source.line(responseId(2)))?.facts).toEqual(
+    (await expected.source.line(responseId(2)))?.facts,
   );
 });
 
@@ -758,12 +995,12 @@ it('keeps distinct sessions separate when discovering rollout files', async () =
     await readRoot(root, f.source);
     expect(
       (
-        await f.source.line(activityId('codex:session-a/response-2'))
+        await f.source.line(responseId(2))
       )?.facts.measurements[0]?.value.toString(),
     ).toBe('10');
     expect(
       (
-        await f.source.line(activityId('codex:session-b/response-2'))
+        await f.source.line(responseId(2, 'session-b'))
       )?.facts.measurements[0]?.value.toString(),
     ).toBe('20');
   } finally {
@@ -791,9 +1028,7 @@ it('does not guess the session of a detached file without identity or overlap', 
     await writeFile(join(root, 'detached.jsonl'), detached.join('\n'));
     const result = await readRoot(root, f.source);
     expect(result.skipped['missing-session']).toBe(1);
-    expect(
-      await f.source.line(activityId('codex:session-a/response-4')),
-    ).toBeUndefined();
+    expect(await f.source.line(responseId(4))).toBeUndefined();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -836,9 +1071,7 @@ it('uses stable attribution time when a later observation is encountered first',
     await b.books.report(await b.books.cut(), { asOf }),
   );
   for (const fixture of [a, b]) {
-    const line = await fixture.source.line(
-      activityId('codex:session-a/response-2'),
-    );
+    const line = await fixture.source.line(responseId(2));
     expect(line?.facts.occurredAt).toBe('2024-01-01T00:00:00.000Z');
     expect(line?.destination).toEqual({ kind: 'suspense' });
   }
@@ -871,7 +1104,7 @@ it('writes both responses for a multi-response turn', async () => {
   expect(record).toHaveBeenCalledTimes(2);
   expect(
     (
-      await fixture.source.line(activityId('codex:session-a/response-3'))
+      await fixture.source.line(responseId(3))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('15');
 });
@@ -880,9 +1113,7 @@ it('prefers a larger token count when same-rank observations differ', async () =
   const fixture = booksFixture();
   await readLines([...header, event(2, 9)], fixture.source);
   await readLines([...header, event(2, 10)], fixture.source);
-  const line = await fixture.source.line(
-    activityId('codex:session-a/response-2'),
-  );
+  const line = await fixture.source.line(responseId(2));
   expect(line?.facts.measurements[0]?.value.toString()).toBe('10');
 });
 
@@ -890,13 +1121,9 @@ it('does not append another correction when a complete rollout is replayed', asy
   const fixture = booksFixture();
   const full = [...header, event(2, 10), event(3, 15)];
   await readLines(full, fixture.source);
-  const before = await fixture.source.line(
-    activityId('codex:session-a/response-3'),
-  );
+  const before = await fixture.source.line(responseId(3));
   await readLines(full, fixture.source);
-  const after = await fixture.source.line(
-    activityId('codex:session-a/response-3'),
-  );
+  const after = await fixture.source.line(responseId(3));
   expect(before?.facts.measurements[0]?.value.toString()).toBe('15');
   expect(after?.revision).toBe(before?.revision);
 });
@@ -911,9 +1138,7 @@ it('converges on the larger observation in either arrival order', async () => {
   await readLines(complete, b.source);
   await readLines(early, b.source);
   for (const fixture of [a, b]) {
-    const line = await fixture.source.line(
-      activityId('codex:session-a/response-2'),
-    );
+    const line = await fixture.source.line(responseId(2));
     expect(line?.facts.measurements[0]?.value.toString()).toBe('20');
     expect(line?.destination).toEqual({ kind: 'suspense' });
   }
@@ -952,12 +1177,10 @@ it('names conflicting metadata while preserving the first destination', async ()
   const conflictB = await readLines(absent, b.source);
   for (const conflict of [conflictA, conflictB]) {
     expect(conflict.conflictingHints).toBe(1);
-    expect(conflict.conflictingActivities).toEqual([
-      'codex:session-a/response-2',
-    ]);
+    expect(conflict.conflictingActivities).toEqual([responseId(2)]);
   }
-  const lineA = await a.source.line(activityId('codex:session-a/response-2'));
-  const lineB = await b.source.line(activityId('codex:session-a/response-2'));
+  const lineA = await a.source.line(responseId(2));
+  const lineB = await b.source.line(responseId(2));
   expect(lineA?.destination).toEqual({ kind: 'suspense' });
   expect(lineB?.destination).toEqual({
     kind: 'cost-object',
@@ -985,8 +1208,8 @@ it('converges complete effective facts despite conflicting first posting hints',
   await readLines(high, a.source);
   await readLines(high, b.source);
   await readLines(low, b.source);
-  const first = await a.source.line(activityId('codex:session-a/response-2'));
-  const second = await b.source.line(activityId('codex:session-a/response-2'));
+  const first = await a.source.line(responseId(2));
+  const second = await b.source.line(responseId(2));
   expect(first?.destination).toEqual({ kind: 'suspense' });
   expect(second?.destination).toEqual({ kind: 'suspense' });
   expect(first?.facts).toEqual(second?.facts);
@@ -1011,10 +1234,8 @@ it('converges evidence when equal-count copies have different posting inputs', a
   await readLines(second, a.source);
   await readLines(second, b.source);
   await readLines(first, b.source);
-  expect(
-    (await a.source.line(activityId('codex:session-a/response-2')))?.facts,
-  ).toEqual(
-    (await b.source.line(activityId('codex:session-a/response-2')))?.facts,
+  expect((await a.source.line(responseId(2)))?.facts).toEqual(
+    (await b.source.line(responseId(2)))?.facts,
   );
 });
 
@@ -1096,6 +1317,12 @@ it('records cache writes without a predecessor counter', async () => {
     payload: {
       type: 'token_count',
       info: {
+        total_token_usage: {
+          input_tokens: 400,
+          cached_input_tokens: 0,
+          output_tokens: 0,
+          reasoning_output_tokens: 0,
+        },
         last_token_usage: {
           input_tokens: 25,
           cached_input_tokens: 0,
@@ -1111,7 +1338,7 @@ it('records cache writes without a predecessor counter', async () => {
     f.source,
   );
   expect(result.skipped['unknown-cache-baseline']).toBeUndefined();
-  const b = await f.source.line(activityId('codex:session-a/response-4'));
+  const b = await f.source.line(responseId(4));
   expect(b?.facts.measurements[0]?.value.toString()).toBe('25');
   expect(
     b?.facts.measurements.some(
@@ -1120,7 +1347,7 @@ it('records cache writes without a predecessor counter', async () => {
   ).toBe(true);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-2'))
+      await f.source.line(responseId(2))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('10');
 });
@@ -1141,6 +1368,12 @@ it('records optional cache writes independently on each turn', async () => {
       payload: {
         type: 'token_count',
         info: {
+          total_token_usage: {
+            input_tokens: ordinal * 100,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
           last_token_usage: {
             input_tokens: input,
             cached_input_tokens: 0,
@@ -1156,7 +1389,7 @@ it('records optional cache writes independently on each turn', async () => {
     [...header, usage(2, 10, 4), usage(3, 15)],
     a.source,
   );
-  const aLine = await a.source.line(activityId('codex:session-a/response-3'));
+  const aLine = await a.source.line(responseId(3));
   expect(aLine?.facts.measurements[0]?.value.toString()).toBe('15');
   expect(
     aLine?.facts.measurements.some(
@@ -1178,29 +1411,27 @@ it('records optional cache writes independently on each turn', async () => {
   );
   expect(result.skipped['unknown-cache-baseline']).toBeUndefined();
   for (const [id, value] of [
-    ['response-2', '10'],
-    ['response-4', '25'],
-    ['response-6', '35'],
+    [2, '10'],
+    [4, '25'],
+    [6, '35'],
   ] as const) {
     expect(
       (
-        await b.source.line(activityId(`codex:session-a/${id}`))
+        await b.source.line(responseId(id))
       )?.facts.measurements[0]?.value.toString(),
     ).toBe(value);
   }
-  for (const id of ['response-4', 'response-6'])
+  for (const id of [4, 6])
     expect(
-      (
-        await b.source.line(activityId(`codex:session-a/${id}`))
-      )?.facts.measurements.some(
+      (await b.source.line(responseId(id)))?.facts.measurements.some(
         (q) => q.meter === 'model-usage:cache-creation-input-tokens',
       ),
-    ).toBe(id === 'response-4');
+    ).toBe(id === 4);
 });
 
 it('skips unsupported stored evidence without attaching aliases and continues to later turns', async () => {
   const f = booksFixture();
-  const id = activityId('codex:session-a/response-2');
+  const id = responseId(2);
   const facts = {
     occurredAt: instant('2024-01-01T00:00:00Z'),
     evidence: [
@@ -1235,14 +1466,14 @@ it('skips unsupported stored evidence without attaching aliases and continues to
   expect(await f.source.line(id)).toEqual(before);
   expect(
     (
-      await f.source.line(activityId('codex:session-a/response-4'))
+      await f.source.line(responseId(4))
     )?.facts.measurements[0]?.value.toString(),
   ).toBe('25');
 });
 
 it('does not attach aliases when unsupported evidence wins a concurrent claim', async () => {
   const f = booksFixture();
-  const id = activityId('codex:session-a/response-2');
+  const id = responseId(2);
   const facts = {
     occurredAt: instant('2024-01-01T00:00:00Z'),
     evidence: [
@@ -1301,23 +1532,19 @@ it('lets a composer price initial facts and replacement facts before writing', a
       fixture.source.correct({ ...input, facts: price(input.facts) }),
   };
   await readLines([...header, event(2, 10)], sink);
-  const initial = await fixture.source.line(
-    activityId('codex:session-a/response-2'),
-  );
-  expect(initial?.facts.evidenceRank).toBe(2);
+  const initial = await fixture.source.line(responseId(2));
+  expect(initial?.facts.evidenceRank).toBe(0);
   expect(initial?.facts.cost.kind).toBe('priced');
   if (initial?.facts.cost.kind !== 'priced')
     throw new Error('expected initial price');
   expect(initial.facts.cost.amounts[0]?.amount.toString()).toBe('10');
   await readLines([...header, event(2, 10), event(3, 15)], sink);
-  const line = await fixture.source.line(
-    activityId('codex:session-a/response-3'),
-  );
+  const line = await fixture.source.line(responseId(3));
   expect(line?.facts.cost.kind).toBe('priced');
   if (line?.facts.cost.kind !== 'priced')
     throw new Error('expected priced facts');
   expect(line.facts.cost.amounts[0]?.amount.toString()).toBe('15');
-  expect(line.facts.evidenceRank).toBe(3);
+  expect(line.facts.evidenceRank).toBe(0);
 });
 
 it.each([
@@ -1341,7 +1568,7 @@ it.each([
     expect(result.skipped['malformed-context']).toBe(1);
     expect(
       (
-        await f.source.line(activityId('codex:session-a/response-5'))
+        await f.source.line(responseId(5))
       )?.facts.measurements[0]?.value.toString(),
     ).toBe('15');
   },
