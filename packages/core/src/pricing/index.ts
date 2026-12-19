@@ -1,4 +1,5 @@
 /** Generic dimensional rate cards and conversions between derived meters. */
+/* eslint-disable @typescript-eslint/no-unnecessary-condition -- Public inputs are untrusted at runtime. */
 import {
   AccountingError,
   Decimal,
@@ -16,6 +17,105 @@ import type {
   Quantity,
   RateCardId,
 } from '../index.js';
+import { minorUnits } from './iso4217.js';
+
+/** Capture detached, frozen plain input data before validation or computation. */
+function snapshot<T>(value: T, active = new WeakSet<object>()): T {
+  if (value instanceof Decimal) return Decimal.parse(value.toString()) as T;
+  if (!value || typeof value !== 'object') return value;
+  if (active.has(value))
+    throw new AccountingError('InvalidActivity', { rule: 'cyclic data' });
+  active.add(value);
+  if (Array.isArray(value)) {
+    if (Reflect.ownKeys(value).length !== value.length + 1)
+      throw new AccountingError('InvalidActivity', { rule: 'array shape' });
+    const result: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+      if (!descriptor || !descriptor.enumerable || !('value' in descriptor))
+        throw new AccountingError('InvalidActivity', { rule: 'array shape' });
+      result.push(snapshot(descriptor.value as unknown, active));
+    }
+    active.delete(value);
+    return Object.freeze(result) as T;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null)
+    throw new AccountingError('InvalidActivity', { rule: 'plain data' });
+  const fields: [string, unknown][] = [];
+  for (const key of Reflect.ownKeys(value)) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (
+      typeof key !== 'string' ||
+      !descriptor ||
+      !descriptor.enumerable ||
+      !('value' in descriptor) ||
+      descriptor.value === undefined
+    )
+      throw new AccountingError('InvalidActivity', { rule: 'object shape' });
+    fields.push([key, snapshot(descriptor.value as unknown, active)]);
+  }
+  active.delete(value);
+  return Object.freeze(Object.fromEntries(fields)) as T;
+}
+
+/** Reject unsupported rounding policies instead of silently truncating. */
+function roundingMode(mode: RoundingMode): RoundingMode {
+  if (!['half-even', 'half-up', 'ceil', 'floor', 'down'].includes(mode))
+    throw new RangeError('Invalid rounding mode');
+  return mode;
+}
+
+/** Reject missing, extra, or malformed fields in captured data. */
+function shape(
+  value: unknown,
+  required: readonly string[],
+  optional: readonly string[] = [],
+): void {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    Array.isArray(value) ||
+    required.some((k) => !Object.hasOwn(value, k)) ||
+    Object.keys(value).some(
+      (k) => !required.includes(k) && !optional.includes(k),
+    )
+  )
+    throw new AccountingError('InvalidActivity', { rule: 'object shape' });
+}
+
+/** Validate dimension keys and values without changing their meaning. */
+function checkDimensions(value: Readonly<Record<string, string>>): void {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new AccountingError('InvalidActivity', { rule: 'dimensions' });
+  for (const [key, item] of Object.entries(value))
+    if (
+      typeof item !== 'string' ||
+      key.normalize('NFC') !== key ||
+      item.normalize('NFC') !== item
+    )
+      throw new AccountingError('InvalidActivity', { rule: 'dimensions' });
+}
+
+/** Check unique nonnegative measured quantities. */
+function checkMeasurements(quantities: readonly Quantity[]): void {
+  if (!Array.isArray(quantities))
+    throw new AccountingError('InvalidActivity', { rule: 'measurements' });
+  const seen = new Set<MeterId>();
+  for (const quantity of quantities as readonly Quantity[]) {
+    shape(quantity, ['meter', 'value']);
+    meterId(quantity.meter);
+    if (!(quantity.value instanceof Decimal))
+      throw new AccountingError('InvalidActivity', { rule: 'measurement' });
+    if (quantity.value.coefficient < 0n)
+      throw new AccountingError('NegativeQuantity', { meter: quantity.meter });
+    if (seen.has(quantity.meter))
+      throw new AccountingError('InvalidActivity', {
+        rule: 'duplicate measurement',
+      });
+    seen.add(quantity.meter);
+  }
+}
 
 /** A dimensional price for a meter. */
 export interface RateEntry {
@@ -47,15 +147,96 @@ function matches(
   );
 }
 
+/** Capture and normalize caller-owned card data before inspecting its rules. */
+function parseCard(input: RateCard): RateCard {
+  shape(
+    input,
+    [
+      'id',
+      'version',
+      'effectiveFrom',
+      'currency',
+      'basis',
+      'entries',
+      'required',
+    ],
+    ['effectiveTo'],
+  );
+  const {
+    id,
+    version,
+    effectiveFrom,
+    effectiveTo,
+    currency,
+    basis,
+    entries,
+    required,
+  } = input;
+  if (
+    typeof version !== 'string' ||
+    typeof currency !== 'string' ||
+    currency.normalize('NFC') !== currency ||
+    !Array.isArray(entries) ||
+    !Array.isArray(required) ||
+    Object.keys(entries).length !== entries.length ||
+    Object.keys(required).length !== required.length
+  )
+    throw new AccountingError('InvalidRateCard');
+  const parsedEntries = (entries as readonly RateEntry[]).map((entry) => {
+    shape(entry, ['meter', 'match', 'unitPrice', 'per']);
+    const { meter, match, unitPrice, per } = entry;
+    if (!match || typeof match !== 'object' || Array.isArray(match))
+      throw new AccountingError('InvalidRateCard');
+    const dimensions: Record<string, string> = Object.create(null) as Record<
+      string,
+      string
+    >;
+    for (const [key, value] of Object.entries(match)) {
+      if (
+        typeof value !== 'string' ||
+        key.normalize('NFC') !== key ||
+        value.normalize('NFC') !== value
+      )
+        throw new AccountingError('InvalidRateCard');
+      dimensions[key] = value;
+    }
+    return Object.freeze({
+      meter: meterId(meter),
+      match: Object.freeze(dimensions),
+      unitPrice,
+      per,
+    });
+  });
+  const parsed = Object.freeze({
+    id: rateCardId(id),
+    version,
+    effectiveFrom: instant(effectiveFrom),
+    ...(effectiveTo === undefined ? {} : { effectiveTo: instant(effectiveTo) }),
+    currency,
+    basis,
+    entries: Object.freeze(parsedEntries),
+    required: Object.freeze(required.map(meterId)),
+  });
+  checkCard(parsed);
+  return parsed;
+}
+
 /** Reject invalid or ambiguously overlapping pricing rules. */
 export function validateRateCard(card: RateCard): void {
+  parseCard(snapshot(card));
+}
+
+/** Check invariants over a detached canonical card. */
+function checkCard(card: RateCard): void {
   rateCardId(card.id);
   instant(card.effectiveFrom);
   if (card.effectiveTo) instant(card.effectiveTo);
   if (
-    !card.version ||
+    typeof card.version !== 'string' ||
     (card.effectiveTo && card.effectiveTo <= card.effectiveFrom) ||
-    !/^(?:[A-Z]{3}|[a-z0-9][a-z0-9.-]*:[^\s]+)$/.test(card.currency) ||
+    !/^(?:[A-Z]{3}|[a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*:[^\s\p{Cc}]+)$/u.test(
+      card.currency,
+    ) ||
     !['list', 'estimate'].includes(card.basis)
   )
     throw new AccountingError('InvalidRateCard');
@@ -108,9 +289,10 @@ function canonical(value: unknown): string {
 
 /** Enforce card validity and immutable identity across a collection. */
 export function validateRateCards(cards: readonly RateCard[]): void {
+  cards = snapshot(cards);
   const seen = new Map<string, string>();
-  for (const card of cards) {
-    validateRateCard(card);
+  for (const input of cards) {
+    const card = parseCard(input);
     const key = JSON.stringify([card.id, card.version]);
     const content = canonical(card);
     const prior = seen.get(key);
@@ -128,6 +310,9 @@ export function selectCard(
   cards: readonly RateCard[],
   occurredAt: Instant,
 ): RateCard | undefined {
+  cards = snapshot(cards).map(parseCard);
+  validateRateCards(cards);
+  occurredAt = instant(occurredAt);
   const applicable = cards
     .filter(
       (c) =>
@@ -141,12 +326,12 @@ export function selectCard(
           ? -1
           : 0,
     );
-  if (
-    applicable[0] &&
-    applicable[1] &&
-    applicable[0].effectiveFrom === applicable[1].effectiveFrom
-  )
-    throw new AccountingError('AmbiguousRate');
+  const starts = new Set<string>();
+  for (const candidate of applicable) {
+    if (starts.has(candidate.effectiveFrom))
+      throw new AccountingError('AmbiguousRate');
+    starts.add(candidate.effectiveFrom);
+  }
   return applicable[0];
 }
 
@@ -155,6 +340,15 @@ export function price(
   activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
   card: RateCard,
 ): Cost {
+  card = parseCard(snapshot(card));
+  activity = snapshot(activity);
+  shape(activity, ['measurements', 'dimensions', 'occurredAt']);
+  checkDimensions(activity.dimensions);
+  checkMeasurements(activity.measurements);
+  activity = Object.freeze({
+    ...activity,
+    occurredAt: instant(activity.occurredAt),
+  });
   if (
     activity.occurredAt < card.effectiveFrom ||
     (card.effectiveTo && activity.occurredAt >= card.effectiveTo)
@@ -195,7 +389,10 @@ export function price(
   if (!billed.length || missing.length || unmatched.length)
     return {
       kind: 'unknown',
-      reason: `Unpriced meters: ${[...new Set([...missing, ...unmatched, ...(!billed.length ? card.entries.map((e) => e.meter) : [])])].join(', ')}`,
+      reason:
+        card.entries.length === 0
+          ? 'Rate card bills no meters'
+          : `Unpriced meters: ${[...new Set([...missing, ...unmatched, ...(!billed.length ? card.entries.map((e) => e.meter) : [])])].join(', ')}`,
     };
   return {
     kind: 'priced',
@@ -216,14 +413,21 @@ export function formatAmount(
   currency: string,
   options: { minorUnits?: number; mode?: RoundingMode } = {},
 ): string {
+  amount = snapshot(amount);
+  options = snapshot(options);
+  if (!(amount instanceof Decimal) || typeof currency !== 'string')
+    throw new RangeError('Invalid amount or currency');
+  shape(options, [], ['minorUnits', 'mode']);
   let scale = options.minorUnits;
+  const mode = roundingMode(
+    Object.hasOwn(options, 'mode')
+      ? (options.mode as RoundingMode)
+      : 'half-even',
+  );
   if (scale === undefined) {
-    if (!Intl.supportedValuesOf('currency').includes(currency))
-      throw new RangeError('Unknown currency minor units');
-    scale = new Intl.NumberFormat('en', {
-      style: 'currency',
-      currency,
-    }).resolvedOptions().maximumFractionDigits;
+    scale = Object.hasOwn(minorUnits, currency)
+      ? minorUnits[currency]
+      : undefined;
   }
   if (scale === undefined || !Number.isSafeInteger(scale) || scale < 0)
     throw new RangeError('Invalid minor units');
@@ -231,7 +435,7 @@ export function formatAmount(
     amount,
     Decimal.parse('1'),
     scale,
-    options.mode ?? 'half-even',
+    mode,
   ).toString();
   if (!scale) return rounded;
   const [whole = '0', fraction = ''] = rounded.split('.');
@@ -257,8 +461,40 @@ export function derive(
   conversions: readonly Conversion[],
   meters: Pick<MeterRegistry, 'get'>,
 ): readonly Quantity[] {
+  measurements = snapshot(measurements);
+  dimensions = snapshot(dimensions);
+  conversions = snapshot(conversions);
+  checkMeasurements(measurements);
+  checkDimensions(dimensions);
+  if (!Array.isArray(conversions))
+    throw new AccountingError('InvalidActivity', { rule: 'conversions' });
+  for (const conversion of conversions as readonly Conversion[]) {
+    shape(conversion, ['from', 'to', 'factor'], ['round', 'match']);
+    meterId(conversion.from);
+    meterId(conversion.to);
+    if (!(conversion.factor instanceof Decimal))
+      throw new AccountingError('InvalidActivity', {
+        rule: 'conversion factor',
+      });
+    if (Object.hasOwn(conversion, 'match'))
+      checkDimensions(conversion.match as Readonly<Record<string, string>>);
+    if (Object.hasOwn(conversion, 'round')) {
+      shape(conversion.round, ['scale', 'mode']);
+      if (!conversion.round)
+        throw new AccountingError('InvalidActivity', {
+          rule: 'conversion rounding',
+        });
+      roundingMode(conversion.round.mode);
+      if (
+        !Number.isSafeInteger(conversion.round.scale) ||
+        conversion.round.scale < 0
+      )
+        throw new RangeError('Invalid rounding scale');
+    }
+  }
   const result = [...measurements];
-  for (const conversion of conversions) {
+  for (const conversion of conversions as readonly Conversion[]) {
+    if (conversion.round) roundingMode(conversion.round.mode);
     const source = measurements.find((q) => q.meter === conversion.from);
     if (
       !source ||

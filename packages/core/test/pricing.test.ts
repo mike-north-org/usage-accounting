@@ -159,7 +159,7 @@ describe('pricing.md section 2', () => {
       version: '2',
       effectiveFrom: instant('2026-02-01T00:00:00Z'),
     };
-    expect(selectCard([card, later], instant('2026-02-01T00:00:00Z'))).toBe(
+    expect(selectCard([card, later], instant('2026-02-01T00:00:00Z'))).toEqual(
       later,
     );
     expect(() =>

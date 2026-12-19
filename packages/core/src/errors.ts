@@ -30,7 +30,7 @@ export type AccountingErrorCode =
 /** An accounting failure with a stable code and structured context. */
 export class AccountingError extends Error {
   constructor(
-    readonly code: AccountingErrorCode,
+    readonly code: string,
     readonly details: Readonly<Record<string, unknown>> = {},
   ) {
     super(code);
