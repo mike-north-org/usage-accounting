@@ -1,5 +1,6 @@
 /** Exercise replay and corrections through the real in-memory accounting ports. */
 import { expect, it } from 'vitest';
+import { vi } from 'vitest';
 import {
   createBooks,
   activityId,
@@ -8,6 +9,7 @@ import {
   instant,
   ledgerId,
   MeterRegistry,
+  meterId,
   sourceId,
 } from '@usage-accounting/core';
 import {
@@ -15,7 +17,7 @@ import {
   MemoryIdentityIndex,
   MemoryLedger,
 } from '@usage-accounting/core/testing';
-import { readLines, registerMeters } from '../src/index.js';
+import { createStreamReader, readLines, registerMeters } from '../src/index.js';
 
 /** A fresh accounting system for comparing effective reports. */
 function booksFixture() {
@@ -96,6 +98,85 @@ it('reconciles overlapping rollout snapshots in either order and on replay', asy
   ).toBe('15');
 });
 
+it('does not resubmit an already processed overlapping ordinal', async () => {
+  const fixture = booksFixture();
+  const record = vi.fn((input: import('@usage-accounting/core').RecordInput) =>
+    fixture.source.record(input),
+  );
+  const reader = createStreamReader('stream-a', { ...fixture.source, record });
+  const rows = [
+    ...header,
+    event(2, 10),
+    JSON.stringify({
+      type: 'turn_context',
+      ordinal: 3,
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-b', model: 'model-a' },
+    }),
+    event(4, 25),
+  ];
+  await reader.read(rows.slice(0, 3));
+  await reader.read(rows.slice(2));
+  expect(record).toHaveBeenCalledTimes(2);
+});
+
+it('counts malformed fragment records while retaining valid fragments', async () => {
+  const f = booksFixture();
+  const reader = createStreamReader('stream-a', f.source);
+  const summary = await reader.read(['{', ...header, event(2, 10)]);
+  expect(summary.skipped['malformed-json']).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('10');
+});
+
+it('reconciles overlapping chunks in either order to the unsplit turn totals', async () => {
+  const rows = [
+    ...header,
+    event(2, 10),
+    JSON.stringify({
+      type: 'turn_context',
+      ordinal: 3,
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-b', model: 'model-a' },
+    }),
+    event(4, 25),
+  ];
+  const full = booksFixture();
+  await readLines(rows, full.source);
+  const asOf = instant('2024-01-01T01:00:00Z');
+  const expected = await full.books.report(await full.books.cut(), { asOf });
+  expect(expected.suspense.lines).toBe(2);
+  expect(
+    expected.suspense.quantities
+      .find((q) => q.meter === 'model-usage:input-tokens')
+      ?.value.toString(),
+  ).toBe('25');
+  for (const chunks of [
+    [rows.slice(0, 3), rows.slice(2)],
+    [rows.slice(2), rows.slice(0, 3)],
+  ]) {
+    const fixture = booksFixture();
+    const reader = createStreamReader('stream-a', fixture.source);
+    for (const chunk of chunks) await reader.read(chunk);
+    expect(
+      await fixture.books.report(await fixture.books.cut(), { asOf }),
+    ).toEqual(expected);
+    expect(
+      (
+        await fixture.source.line(activityId('codex:session-a/turn-a'))
+      )?.facts.measurements[0]?.value.toString(),
+    ).toBe('10');
+    expect(
+      (
+        await fixture.source.line(activityId('codex:session-a/turn-b'))
+      )?.facts.measurements[0]?.value.toString(),
+    ).toBe('15');
+  }
+});
+
 it('uses stable attribution time when a later observation is encountered first', async () => {
   const a = booksFixture();
   const b = booksFixture();
@@ -132,6 +213,13 @@ it('uses stable attribution time when a later observation is encountered first',
   expect(await a.books.report(await a.books.cut(), { asOf })).toEqual(
     await b.books.report(await b.books.cut(), { asOf }),
   );
+  for (const fixture of [a, b]) {
+    const line = await fixture.source.line(
+      activityId('codex:session-a/turn-a'),
+    );
+    expect(line?.facts.occurredAt).toBe('2024-01-01T00:00:00.000Z');
+    expect(line?.destination).toEqual({ kind: 'suspense' });
+  }
 });
 
 it('handles conflicting copies of the same ranked observation independently of arrival order', async () => {
@@ -297,6 +385,84 @@ it('reports per-turn deltas once for distinct turns and a rollout replay', async
   });
 });
 
+it('skips unsupported stored evidence without attaching aliases and continues to later turns', async () => {
+  const f = booksFixture();
+  const id = activityId('codex:session-a/turn-a');
+  const facts = {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence: [
+      { source: sourceId('codex:session-log'), ref: 'unknown-format' },
+    ],
+    measurements: [
+      {
+        meter: meterId('model-usage:input-tokens'),
+        value: Decimal.parse('10'),
+      },
+    ],
+    dimensions: { vendor: 'vendor-a', model: 'model-a' },
+    cost: { kind: 'unknown' as const, reason: 'not priced by source' },
+    funding: { kind: 'unknown' as const, reason: 'not observed' },
+    evidenceRank: 1,
+  };
+  await f.source.record({ id, hints: [], facts });
+  const before = await f.source.line(id);
+  const rows = [
+    ...header,
+    event(2, 10),
+    JSON.stringify({
+      type: 'turn_context',
+      ordinal: 3,
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-b', model: 'model-a' },
+    }),
+    event(4, 25),
+  ];
+  const summary = await readLines(rows, f.source);
+  expect(summary.skipped['unsupported-evidence']).toBe(1);
+  expect(await f.source.line(id)).toEqual(before);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-b'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+});
+
+it('does not attach aliases when unsupported evidence wins a concurrent claim', async () => {
+  const f = booksFixture();
+  const id = activityId('codex:session-a/turn-a');
+  const facts = {
+    occurredAt: instant('2024-01-01T00:00:00Z'),
+    evidence: [
+      { source: sourceId('codex:session-log'), ref: 'unknown-format' },
+    ],
+    measurements: [
+      {
+        meter: meterId('model-usage:input-tokens'),
+        value: Decimal.parse('10'),
+      },
+    ],
+    dimensions: { vendor: 'vendor-a', model: 'model-a' },
+    cost: { kind: 'unknown' as const, reason: 'not priced by source' },
+    funding: { kind: 'unknown' as const, reason: 'not observed' },
+    evidenceRank: 1,
+  };
+  const sink = {
+    line: f.source.line,
+    correct: (input: import('@usage-accounting/core').CorrectInput) =>
+      f.source.correct(input),
+    record: async (input: import('@usage-accounting/core').RecordInput) => {
+      await f.source.record({ id, hints: [], facts });
+      return f.source.record(input);
+    },
+  };
+  const summary = await readLines([...header, event(2, 10)], sink);
+  const stored = await f.source.line(id);
+  expect(summary.skipped['unsupported-evidence']).toBe(1);
+  expect(stored?.aliases).toEqual([]);
+  expect(stored?.facts.evidence[0]?.ref).toBe('unknown-format');
+  expect(stored?.revision).toBe(0);
+});
+
 it('lets a composer price initial facts and replacement facts before writing', async () => {
   const fixture = booksFixture();
   const price = (
@@ -321,10 +487,20 @@ it('lets a composer price initial facts and replacement facts before writing', a
     correct: (input: import('@usage-accounting/core').CorrectInput) =>
       fixture.source.correct({ ...input, facts: price(input.facts) }),
   };
+  await readLines([...header, event(2, 10)], sink);
+  const initial = await fixture.source.line(
+    activityId('codex:session-a/turn-a'),
+  );
+  expect(initial?.facts.evidenceRank).toBe(2);
+  expect(initial?.facts.cost.kind).toBe('priced');
+  if (initial?.facts.cost.kind !== 'priced')
+    throw new Error('expected initial price');
+  expect(initial.facts.cost.amounts[0]?.amount.toString()).toBe('10');
   await readLines([...header, event(2, 10), event(3, 15)], sink);
   const line = await fixture.source.line(activityId('codex:session-a/turn-a'));
   expect(line?.facts.cost.kind).toBe('priced');
   if (line?.facts.cost.kind !== 'priced')
     throw new Error('expected priced facts');
   expect(line.facts.cost.amounts[0]?.amount.toString()).toBe('15');
+  expect(line.facts.evidenceRank).toBe(3);
 });

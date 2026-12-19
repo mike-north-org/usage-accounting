@@ -32,6 +32,97 @@ export interface ReadSummary {
 }
 /** A composer can wrap every operation to price facts before recording. */
 export type RecordSink = Pick<SourceContext, 'record' | 'correct' | 'line'>;
+
+/** Assemble one caller-identified rollout from overlapping ordinal fragments. */
+export function createStreamReader(streamKey: string, source: RecordSink) {
+  if (!identifier(streamKey)) throw new TypeError('Invalid stream key');
+  const records = new Map<number, string>();
+  let processed = -1;
+  let pending: Promise<unknown> = Promise.resolve();
+  return {
+    /** Supply another fragment; missing earlier ordinals remain buffered. */
+    read(
+      lines: Iterable<string> | AsyncIterable<string>,
+    ): Promise<ReadSummary> {
+      const operation = pending.then(async () => {
+        const fragmentSkipped: Record<string, number> = {};
+        for await (const line of lines) {
+          let ordinal: number | undefined;
+          let invalid = false;
+          let value: unknown;
+          try {
+            value = JSON.parse(
+              line,
+              (key: string, item: unknown, context?: { source?: string }) => {
+                if (
+                  key === 'ordinal' &&
+                  typeof item === 'number' &&
+                  (typeof context?.source !== 'string' ||
+                    !/^(?:0|[1-9][0-9]*)$/.test(context.source))
+                )
+                  invalid = true;
+                return item;
+              },
+            );
+          } catch {
+            fragmentSkipped['malformed-json'] =
+              (fragmentSkipped['malformed-json'] ?? 0) + 1;
+            continue;
+          }
+          const row = obj(value);
+          if (
+            typeof row?.ordinal === 'number' &&
+            Number.isSafeInteger(row.ordinal) &&
+            row.ordinal >= 0
+          )
+            ordinal = row.ordinal;
+          // The reviver checks the original ordinal token during JSON parsing.
+          // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+          if (invalid || ordinal === undefined) {
+            fragmentSkipped['malformed-record'] =
+              (fragmentSkipped['malformed-record'] ?? 0) + 1;
+            continue;
+          }
+          const previous = records.get(ordinal);
+          if (previous !== undefined && previous !== line)
+            throw new Error('Conflicting fragment ordinal');
+          records.set(ordinal, line);
+        }
+        let end = 0;
+        while (records.has(end)) end++;
+        if (end - 1 <= processed)
+          return {
+            recorded: 0,
+            superseded: 0,
+            conflictingHints: 0,
+            conflictingActivities: [],
+            skipped: fragmentSkipped,
+          };
+        const prefix: string[] = [];
+        for (let i = 0; i < end; i++) prefix.push(records.get(i) as string);
+        const sink: RecordSink = {
+          line: (id) => source.line(id),
+          correct: (input) => source.correct(input),
+          async record(input) {
+            if (input.facts.evidenceRank > processed)
+              return source.record(input);
+            const existing = await source.line(input.id);
+            if (!existing)
+              throw new Error('Previously recorded activity is unavailable');
+            return { status: 'existing', line: existing };
+          },
+        };
+        const result = await readLines(prefix, sink);
+        for (const [reason, count] of Object.entries(fragmentSkipped))
+          result.skipped[reason] = (result.skipped[reason] ?? 0) + count;
+        processed = end - 1;
+        return result;
+      });
+      pending = operation.catch(() => undefined);
+      return operation;
+    },
+  };
+}
 /** Install the vocabulary shared with pricing and reporting. */
 export function registerMeters(registry: MeterRegistry): void {
   for (const meter of meters) registry.register(meter);
@@ -53,11 +144,17 @@ function identifier(value: unknown): value is string {
 }
 /** Project hints are absolute paths with unambiguous identifier segments. */
 function projectPath(value: unknown): value is string {
+  if (
+    typeof value !== 'string' ||
+    value.length > 1024 ||
+    !value.startsWith('/')
+  )
+    return false;
+  const segments = value.slice(1).split('/');
+  if (segments.at(-1) === '') segments.pop();
   return (
-    typeof value === 'string' &&
-    value.length <= 1024 &&
-    /^\/(?:[A-Za-z0-9_-][A-Za-z0-9._-]*\/?)+$/.test(value) &&
-    !value.split('/').some((part) => part === '.' || part === '..')
+    segments.length > 0 &&
+    segments.every((segment) => /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(segment))
   );
 }
 /** Branch hints use bounded ref syntax and exclude reserved Git sequences. */
@@ -81,21 +178,27 @@ const fields = [
   'cached_input_tokens',
   'output_tokens',
   'reasoning_output_tokens',
+  'cache_write_input_tokens',
 ] as const;
 /** A cumulative snapshot is usable only when every supported count is exact. */
 function counts(value: unknown): number[] | undefined {
   const row = obj(value);
   if (
     !row ||
-    fields.some(
-      (key) =>
-        typeof row[key] !== 'number' ||
-        !Number.isSafeInteger(row[key]) ||
-        row[key] < 0,
+    fields.some((key) =>
+      key === 'cache_write_input_tokens' && row[key] === undefined
+        ? false
+        : typeof row[key] !== 'number' ||
+          !Number.isSafeInteger(row[key]) ||
+          row[key] < 0,
     )
   )
     return undefined;
-  return fields.map((key) => row[key] as number);
+  return fields.map((key) =>
+    key === 'cache_write_input_tokens' && row[key] === undefined
+      ? 0
+      : (row[key] as number),
+  );
 }
 
 /** Order equally ranked observations by token values, then stable metadata. */
@@ -105,6 +208,7 @@ function compareFacts(left: ActivityFacts, right: ActivityFacts): number {
     names.cacheRead,
     names.output,
     names.reasoning,
+    names.cacheWrite,
   ]) {
     const a = BigInt(
       left.measurements
@@ -128,51 +232,120 @@ function compareFacts(left: ActivityFacts, right: ActivityFacts): number {
   return a === b ? 0 : a > b ? 1 : -1;
 }
 
-/** Interpret an ordered rollout from its session header; failures in the sink propagate. */
-export async function readLines(
-  lines: Iterable<string> | AsyncIterable<string>,
-  source: RecordSink,
-): Promise<ReadSummary> {
-  const candidate: unknown = source;
-  if (
-    !candidate ||
-    typeof candidate !== 'object' ||
-    !('record' in candidate) ||
-    typeof candidate.record !== 'function' ||
-    !('correct' in candidate) ||
-    typeof candidate.correct !== 'function' ||
-    !('line' in candidate) ||
-    typeof candidate.line !== 'function'
-  )
-    throw new TypeError('A correction-capable source is required');
-  const result: ReadSummary = {
-    recorded: 0,
-    superseded: 0,
-    conflictingHints: 0,
-    conflictingActivities: [],
-    skipped: {},
+/** Interpret only evidence owned by this reader and bound to the same activity. */
+function readEvidence(
+  facts: ActivityFacts,
+  id: string,
+): { fingerprint: string } | undefined {
+  try {
+    if (
+      facts.evidence.length !== 1 ||
+      facts.evidence[0]?.source !== 'codex:session-log'
+    )
+      return undefined;
+    const item = obj(JSON.parse(facts.evidence[0].ref) as unknown);
+    if (
+      !item ||
+      Object.keys(item).sort().join(',') !== 'fingerprint,id,ordinal,version' ||
+      item.version !== 1 ||
+      item.id !== id ||
+      item.ordinal !== facts.evidenceRank ||
+      typeof item.fingerprint !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(item.fingerprint)
+    )
+      return undefined;
+    return { fingerprint: item.fingerprint };
+  } catch {
+    return undefined;
+  }
+}
+
+/** State required to interpret a contiguous ordered rollout. */
+export interface ParserState {
+  session: Record<string, unknown> | undefined;
+  turn: Record<string, unknown> | undefined;
+  turnTime: unknown;
+  modelChanged: boolean;
+  last: number[];
+  baseline: number[];
+  lastKnown: boolean;
+  baselineKnown: boolean;
+  expectedOrdinal: number | undefined;
+}
+/** Begin interpreting a rollout without retaining any transcript content. */
+export function createParserState(): ParserState {
+  return {
+    session: undefined,
+    turn: undefined,
+    turnTime: undefined,
+    modelChanged: false,
+    last: [0, 0, 0, 0, 0],
+    baseline: [0, 0, 0, 0, 0],
+    lastKnown: true,
+    baselineKnown: true,
+    expectedOrdinal: undefined,
   };
+}
+/** A sanitized record or an explicit reason the native record was skipped. */
+export type ParsedObservation =
+  | { kind: 'skip'; reason: string }
+  | {
+      kind: 'record';
+      input: import('@usage-accounting/core').RecordInput;
+      fingerprint: string;
+      ref: string;
+    };
+/** Parse ordered lines with explicit state; neither the input state nor a ledger is mutated. */
+export function parseLines(
+  lines: Iterable<string>,
+  state: ParserState,
+): { state: ParserState; observations: ParsedObservation[] } {
+  let {
+    session,
+    turn,
+    turnTime,
+    modelChanged,
+    lastKnown,
+    baselineKnown,
+    expectedOrdinal,
+  } = state;
+  let last = [...state.last];
+  let baseline = [...state.baseline];
+  const observations: ParsedObservation[] = [];
   const skip = (reason: string) => {
-    result.skipped[reason] = (result.skipped[reason] ?? 0) + 1;
+    observations.push({ kind: 'skip', reason });
   };
-  let session: Record<string, unknown> | undefined;
-  let turn: Record<string, unknown> | undefined;
-  let turnTime: unknown;
-  let modelChanged = false;
-  // The baseline is fixed at the preceding turn's last trusted cumulative
-  // snapshot; later snapshots of this turn replace, rather than add to, it.
-  let last = [0, 0, 0, 0];
-  let baseline = last;
-  let lastKnown = true;
-  let baselineKnown = true;
-  let expectedOrdinal: number | undefined;
-  for await (const line of lines) {
+  for (const line of lines) {
     let row: Record<string, unknown> | undefined;
+    let invalidNumber = false;
     try {
-      row = obj(JSON.parse(line) as unknown);
+      row = obj(
+        JSON.parse(
+          line,
+          (key: string, value: unknown, context?: { source?: string }) => {
+            if (
+              (key === 'ordinal' || fields.some((field) => field === key)) &&
+              typeof value === 'number' &&
+              (typeof context?.source !== 'string' ||
+                !/^(?:0|[1-9][0-9]*)$/.test(context.source) ||
+                !Number.isSafeInteger(value))
+            )
+              invalidNumber = true;
+            return value;
+          },
+        ) as unknown,
+      );
     } catch {
       lastKnown = false;
       skip('malformed-json');
+      continue;
+    }
+    // The reviver checks original wire tokens before JavaScript rounds them.
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    if (invalidNumber) {
+      lastKnown = false;
+      baselineKnown = false;
+      skip('malformed-record');
       continue;
     }
     if (!row) {
@@ -194,11 +367,23 @@ export async function readLines(
         expectedOrdinal = row.ordinal + 1;
     }
     if (row.type === 'session_meta') {
-      session = payload;
+      session = payload
+        ? {
+            id: payload.id,
+            model_provider: payload.model_provider,
+            cwd: payload.cwd,
+            git: obj(payload.git)
+              ? {
+                  branch: obj(payload.git)?.branch,
+                  commit_hash: obj(payload.git)?.commit_hash,
+                }
+              : undefined,
+          }
+        : undefined;
       turn = undefined;
       turnTime = undefined;
       modelChanged = false;
-      last = [0, 0, 0, 0];
+      last = [0, 0, 0, 0, 0];
       baseline = last;
       lastKnown = row.ordinal === 0;
       baselineKnown = lastKnown;
@@ -206,20 +391,32 @@ export async function readLines(
       continue;
     }
     if (row.type === 'turn_context') {
-      if (payload?.turn_id !== turn?.turn_id) {
+      if (
+        !payload ||
+        typeof payload.turn_id !== 'string' ||
+        !payload.turn_id ||
+        typeof payload.model !== 'string' ||
+        !payload.model ||
+        typeof row.timestamp !== 'string'
+      ) {
+        lastKnown = false;
+        baselineKnown = false;
+        skip('malformed-context');
+        continue;
+      }
+      if (payload.turn_id !== turn?.turn_id) {
         baseline = last;
         baselineKnown = lastKnown;
         turnTime = row.timestamp;
         modelChanged = false;
       } else if (
-        typeof payload?.model === 'string' &&
-        typeof turn?.model === 'string' &&
+        typeof turn.model === 'string' &&
         payload.model.normalize('NFC') !== turn.model.normalize('NFC')
       ) {
         // The cumulative total has no per-model breakdown within this turn.
         modelChanged = true;
       }
-      turn = payload;
+      turn = { turn_id: payload.turn_id, model: payload.model };
       skip('context-record');
       continue;
     }
@@ -298,7 +495,9 @@ export async function readLines(
       !identifier(turn.model) ||
       (session.cwd !== undefined && !projectPath(session.cwd)) ||
       (git?.branch !== undefined && !branchName(git.branch)) ||
-      (git?.commit_hash !== undefined && !identifier(git.commit_hash))
+      (git?.commit_hash !== undefined &&
+        (typeof git.commit_hash !== 'string' ||
+          !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(git.commit_hash)))
     ) {
       lastKnown = false;
       skip('unsafe-identifier');
@@ -342,6 +541,10 @@ export async function readLines(
         names.cacheRead,
         names.output,
         names.reasoning,
+        ...(obj(obj(payload.info)?.total_token_usage)
+          ?.cache_write_input_tokens !== undefined
+          ? [names.cacheWrite]
+          : []),
       ].map((meter, i) => ({
         meter,
         value: Decimal.parse(String((total[i] ?? 0) - (baseline[i] ?? 0))),
@@ -359,19 +562,101 @@ export async function readLines(
         JSON.stringify(hints.map(({ kind, value, at }) => [kind, value, at])),
       )
       .digest('hex');
-    const alias = activityId(`codex:posting/${ref}/${fingerprint}`);
+    facts.evidence = [
+      {
+        source: sourceId('codex:session-log'),
+        ref: JSON.stringify({
+          version: 1,
+          id,
+          ordinal: row.ordinal,
+          fingerprint,
+        }),
+      },
+    ];
+    observations.push({
+      kind: 'record',
+      input: { id, hints, facts },
+      fingerprint,
+      ref,
+    });
+    last = total;
+    lastKnown = true;
+  }
+  return {
+    state: {
+      session,
+      turn,
+      turnTime,
+      modelChanged,
+      last,
+      baseline,
+      lastKnown,
+      baselineKnown,
+      expectedOrdinal,
+    },
+    observations,
+  };
+}
+/** Interpret ordered evidence and reconcile it through the caller's sink. */
+export async function readLines(
+  lines: Iterable<string> | AsyncIterable<string>,
+  source: RecordSink,
+): Promise<ReadSummary> {
+  const candidate: unknown = source;
+  if (
+    !candidate ||
+    typeof candidate !== 'object' ||
+    !('record' in candidate) ||
+    typeof candidate.record !== 'function' ||
+    !('correct' in candidate) ||
+    typeof candidate.correct !== 'function' ||
+    !('line' in candidate) ||
+    typeof candidate.line !== 'function'
+  )
+    throw new TypeError('A correction-capable source is required');
+  const result: ReadSummary = {
+    recorded: 0,
+    superseded: 0,
+    conflictingHints: 0,
+    conflictingActivities: [],
+    skipped: {},
+  };
+  const skip = (reason: string) => {
+    result.skipped[reason] = (result.skipped[reason] ?? 0) + 1;
+  };
+  let state = createParserState();
+  for await (const line of lines) {
+    const parsed = parseLines([line], state);
+    state = parsed.state;
+    const observation = parsed.observations[0];
+    if (!observation) continue;
+    if (observation.kind === 'skip') {
+      skip(observation.reason);
+      continue;
+    }
+    const { id, hints, facts } = observation.input;
+    const { fingerprint, ref } = observation;
+    const existing = await source.line(id);
+    if (existing && !readEvidence(existing.facts, id)) {
+      skip('unsupported-evidence');
+      continue;
+    }
     const recorded = await source.record({
       id,
-      aliases: [alias],
       hints,
       facts,
     });
     if (recorded.status === 'ambiguous')
       throw new Error('Ambiguous activity identity');
-    if (
-      recorded.status === 'existing' &&
-      !recorded.line.aliases.includes(alias)
-    ) {
+    const previousEvidence =
+      recorded.status === 'existing'
+        ? readEvidence(recorded.line.facts, id)
+        : undefined;
+    if (recorded.status === 'existing' && !previousEvidence) {
+      skip('unsupported-evidence');
+      continue;
+    }
+    if (previousEvidence && previousEvidence.fingerprint !== fingerprint) {
       result.conflictingHints++;
       if (!result.conflictingActivities.includes(recorded.line.id))
         result.conflictingActivities.push(recorded.line.id);
@@ -389,6 +674,11 @@ export async function readLines(
     else {
       let current = recorded.line;
       for (;;) {
+        const evidence = readEvidence(current.facts, id);
+        if (!evidence) {
+          skip('unsupported-evidence');
+          break;
+        }
         if (
           facts.evidenceRank < current.facts.evidenceRank ||
           (facts.evidenceRank === current.facts.evidenceRank &&
@@ -399,11 +689,25 @@ export async function readLines(
         }
         const revision = current.revision + 1;
         try {
+          const correctedFacts = {
+            ...facts,
+            evidence: [
+              {
+                source: sourceId('codex:session-log'),
+                ref: JSON.stringify({
+                  version: 1,
+                  id,
+                  ordinal: facts.evidenceRank,
+                  fingerprint: evidence.fingerprint,
+                }),
+              },
+            ],
+          };
           await source.correct({
             lineId: id,
             revision,
-            correctionKey: `${ref}/${String(row.ordinal)}/${String(revision)}/${order(facts)}`,
-            facts,
+            correctionKey: `${ref}/${String(facts.evidenceRank)}/${String(revision)}/${order(facts)}`,
+            facts: correctedFacts,
           });
           result.recorded++;
           break;
@@ -419,8 +723,6 @@ export async function readLines(
         }
       }
     }
-    last = total;
-    lastKnown = true;
   }
   return result;
 }

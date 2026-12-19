@@ -12,6 +12,24 @@ import type {
   SourceContext,
 } from '@usage-accounting/core';
 
+/** Reader-owned evidence for mocked earlier observations. */
+function supportedEvidence(ordinal: number) {
+  return {
+    evidenceRank: ordinal,
+    evidence: [
+      {
+        source: 'codex:session-log',
+        ref: JSON.stringify({
+          version: 1,
+          id: 'codex:session-a/turn-a',
+          ordinal,
+          fingerprint: 'a'.repeat(64),
+        }),
+      },
+    ],
+  };
+}
+
 /** Give synthetic examples the contiguous native sequence used by rollouts. */
 function readLines(
   lines: string[],
@@ -22,14 +40,12 @@ function readLines(
     lines.map((line, ordinal) => {
       const row = JSON.parse(line) as {
         type: string;
+        ordinal?: number;
         payload?: Record<string, unknown>;
       };
       return JSON.stringify({
         ...row,
-        ordinal,
-        ...(row.type === 'session_meta'
-          ? { payload: { model_provider: 'vendor-a', ...row.payload } }
-          : {}),
+        ordinal: row.ordinal ?? ordinal,
       });
     }),
     { correct: vi.fn(), line: vi.fn(), ...source },
@@ -67,9 +83,13 @@ it('records a billed turn with per-turn counts and counts non-usage records', as
     {
       type: 'session_meta',
       payload: {
+        model_provider: 'vendor-a',
         id: 'session-a',
         cwd: '/work/project-a',
-        git: { branch: 'main', commit_hash: 'abc' },
+        git: {
+          branch: 'main',
+          commit_hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        },
       },
     },
     {
@@ -79,7 +99,7 @@ it('records a billed turn with per-turn counts and counts non-usage records', as
     },
     {
       type: 'event_msg',
-      ordinal: 1,
+      ordinal: 2,
       timestamp: '2024-01-01T00:00:00Z',
       payload: {
         type: 'token_count',
@@ -100,7 +120,7 @@ it('records a billed turn with per-turn counts and counts non-usage records', as
     },
     {
       type: 'event_msg',
-      ordinal: 2,
+      ordinal: 4,
       timestamp: '2024-01-01T00:00:00Z',
       payload: {
         type: 'token_count',
@@ -154,7 +174,7 @@ it('corrects an incomplete turn when cumulative usage grows', async () => {
         id: 'codex:session-a/turn-a',
         aliases: [],
         revision: 0,
-        facts: { evidenceRank: 1 },
+        facts: supportedEvidence(1),
       },
     })
     .mockResolvedValueOnce({
@@ -163,7 +183,7 @@ it('corrects an incomplete turn when cumulative usage grows', async () => {
         id: 'codex:session-a/turn-a',
         aliases: [],
         revision: 0,
-        facts: { evidenceRank: 1 },
+        facts: supportedEvidence(1),
       },
     });
   const correct = vi.fn().mockResolvedValue({});
@@ -191,14 +211,17 @@ it('corrects an incomplete turn when cumulative usage grows', async () => {
       },
     });
   const lines = [
-    JSON.stringify({ type: 'session_meta', payload: { id: 'session-a' } }),
+    JSON.stringify({
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    }),
     JSON.stringify({
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
       payload: { turn_id: 'turn-a', model: 'model-a' },
     }),
-    event(1, 10, 10),
-    event(2, 15, 5),
+    event(2, 10, 10),
+    event(3, 15, 5),
   ];
   await readLines(lines, { record, correct });
   expect(correct).toHaveBeenCalledOnce();
@@ -207,9 +230,9 @@ it('corrects an incomplete turn when cumulative usage grows', async () => {
       correct.mock.calls[0]?.[0] as CorrectInput
     ).facts.measurements[0]?.value.toString(),
   ).toBe('15');
-  expect(
-    (correct.mock.calls[0]?.[0] as CorrectInput).facts.evidenceRank,
-  ).toBeGreaterThan(1);
+  expect((correct.mock.calls[0]?.[0] as CorrectInput).facts.evidenceRank).toBe(
+    3,
+  );
 });
 
 it('keeps the original baseline when context is repeated within a turn', async () => {
@@ -222,7 +245,7 @@ it('keeps the original baseline when context is repeated within a turn', async (
         id: 'codex:session-a/turn-a',
         aliases: [],
         revision: 0,
-        facts: { evidenceRank: 1 },
+        facts: supportedEvidence(1),
       },
     });
   const correct = vi.fn().mockResolvedValue({});
@@ -250,11 +273,14 @@ it('keeps the original baseline when context is repeated within a turn', async (
     });
   await readLines(
     [
-      JSON.stringify({ type: 'session_meta', payload: { id: 'session-a' } }),
+      JSON.stringify({
+        type: 'session_meta',
+        payload: { model_provider: 'vendor-a', id: 'session-a' },
+      }),
       context,
-      event(1, 10),
+      event(2, 10),
       context,
-      event(2, 15),
+      event(4, 15),
     ],
     { record, correct },
   );
@@ -268,7 +294,10 @@ it('keeps the original baseline when context is repeated within a turn', async (
 it('does not attribute a later turn when an earlier usage snapshot is malformed', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const lines = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -330,14 +359,17 @@ it('skips a decreasing cumulative counter instead of correcting to a smaller tot
       },
     });
   const lines = [
-    JSON.stringify({ type: 'session_meta', payload: { id: 'session-a' } }),
+    JSON.stringify({
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    }),
     JSON.stringify({
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
       payload: { turn_id: 'turn-a', model: 'model-a' },
     }),
-    event(1, 10),
-    event(2, 5),
+    event(2, 10),
+    event(3, 5),
   ];
   const summary = await readLines(lines, { record });
   expect(record).toHaveBeenCalledTimes(1);
@@ -347,7 +379,10 @@ it('skips a decreasing cumulative counter instead of correcting to a smaller tot
 it('passes unpriced observations to the caller for the pricing hand-off', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -355,7 +390,7 @@ it('passes unpriced observations to the caller for the pricing hand-off', async 
     },
     {
       type: 'event_msg',
-      ordinal: 1,
+      ordinal: 2,
       timestamp: '2024-01-01T00:00:00Z',
       payload: {
         type: 'token_count',
@@ -396,7 +431,7 @@ it('passes unpriced corrections to the caller for pricing', async () => {
         id: 'codex:session-a/turn-a',
         aliases: [],
         revision: 0,
-        facts: { evidenceRank: 2 },
+        facts: supportedEvidence(2),
       },
     });
   const correct = vi.fn().mockResolvedValue({});
@@ -416,7 +451,10 @@ it('passes unpriced corrections to the caller for pricing', async () => {
     },
   });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -456,19 +494,22 @@ it('does not use an unrecordable observation as the next turn baseline', async (
     },
   });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
       payload: { turn_id: 'turn-a', model: 'model-a' },
     },
-    token('invalid', 1, 50),
+    token('invalid', 2, 50),
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
       payload: { turn_id: 'turn-b', model: 'model-a' },
     },
-    token('2024-01-01T00:00:00Z', 2, 100),
+    token('2024-01-01T00:00:00Z', 4, 100),
   ];
   const summary = await readLines(
     rows.map((row) => JSON.stringify(row)),
@@ -528,7 +569,10 @@ it('skips later usage when an ordinal gap could hide a turn or usage event', asy
 it('rejects a session with no verifiable starting ordinal', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -565,9 +609,13 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
     {
       type: 'session_meta',
       payload: {
+        model_provider: 'vendor-a',
         id: 'session-a',
         cwd: '/work/project-a',
-        git: { branch: 'branch-a', commit_hash: 'commit-a' },
+        git: {
+          branch: 'branch-a',
+          commit_hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        },
         instructions: 'private text',
       },
     },
@@ -602,7 +650,10 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
   );
   const input = record.mock.calls[0]?.[0] as RecordInput;
   expect(input.id).toBe('codex:session-a/turn-b');
-  expect(input.facts.evidence[0]?.ref).toBe('session-a/turn-b');
+  expect(JSON.parse(input.facts.evidence[0]?.ref ?? '{}')).toMatchObject({
+    version: 1,
+    id: 'codex:session-a/turn-b',
+  });
   expect(input.hints.map((hint) => hint.kind)).toEqual([
     'codex:session',
     'codex:project',
@@ -634,7 +685,10 @@ it('does not attribute a usage event after the turn has completed', async () => 
     },
   });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -663,7 +717,10 @@ it.each([
 ])('skips missing native identity components', async (session, turn) => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
-    { type: 'session_meta', payload: { id: session } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: session },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -691,7 +748,13 @@ it.each([
   );
   expect(record).not.toHaveBeenCalled();
   expect(
-    summary.skipped[session === '' ? 'missing-session' : 'missing-context'],
+    summary.skipped[
+      turn === ''
+        ? 'malformed-context'
+        : session === ''
+          ? 'missing-session'
+          : 'missing-context'
+    ],
   ).toBe(1);
 });
 
@@ -718,7 +781,10 @@ it('rejects an impossible cache delta even when both cumulative snapshots look v
     payload: { turn_id: turn, model: 'model-a' },
   });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     context('turn-a'),
     token(10, 0),
     context('turn-b'),
@@ -827,7 +893,10 @@ it('does not create a billed turn from an unchanged cumulative snapshot', async 
     payload: { turn_id: turn, model: 'model-a' },
   });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     context('turn-a'),
     token(),
     context('turn-b'),
@@ -844,7 +913,10 @@ it('does not create a billed turn from an unchanged cumulative snapshot', async 
 it('keeps a turn when reasoning output is the only observed usage', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -891,7 +963,10 @@ it('does not assign usage to the previous turn when a new task has started', asy
     },
   });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -933,7 +1008,10 @@ it('does not attribute accumulated turn usage to a changed model', async () => {
     payload: { turn_id: 'turn-a', model },
   });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     context('model-a'),
     token(10),
     context('model-b'),
@@ -951,7 +1029,10 @@ it('does not attribute accumulated turn usage to a changed model', async () => {
 it('skips non-ASCII model identifiers', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -984,7 +1065,10 @@ it('skips non-ASCII model identifiers', async () => {
 it('skips a model field containing free text', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -1013,6 +1097,275 @@ it('skips a model field containing free text', async () => {
   expect(record).not.toHaveBeenCalled();
   expect(summary.skipped['unsafe-identifier']).toBe(1);
 });
+
+it('rejects a command masquerading as a commit object id', async () => {
+  const record = vi.fn().mockResolvedValue({ status: 'created' });
+  const rows = [
+    {
+      type: 'session_meta',
+      payload: {
+        model_provider: 'vendor-a',
+        id: 'session-a',
+        git: { commit_hash: 'pwd' },
+      },
+    },
+    {
+      type: 'turn_context',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-a', model: 'model-a' },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 1,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
+        },
+      },
+    },
+  ];
+  const result = await readLines(
+    rows.map((row) => JSON.stringify(row)),
+    { record },
+  );
+  expect(record).not.toHaveBeenCalled();
+  expect(result.skipped['unsafe-identifier']).toBe(1);
+});
+
+it('rejects a long invalid path promptly and continues reading later records', async () => {
+  const record = vi.fn().mockResolvedValue({ status: 'created' });
+  const rows = [
+    {
+      type: 'session_meta',
+      payload: {
+        model_provider: 'vendor-a',
+        id: 'session-a',
+        cwd: `/work/${'a'.repeat(70)} bad`,
+      },
+    },
+    {
+      type: 'turn_context',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-a', model: 'model-a' },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 1,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
+        },
+      },
+    },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-b' },
+    },
+    {
+      type: 'turn_context',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-b', model: 'model-a' },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 1,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
+        },
+      },
+    },
+  ];
+  const summary = await readLines(
+    rows.slice(0, 3).map((row) => JSON.stringify(row)),
+    { record },
+  );
+  await readLines(
+    rows.slice(3).map((row) => JSON.stringify(row)),
+    { record },
+  );
+  expect(summary.skipped['unsafe-identifier']).toBe(1);
+  expect(record).toHaveBeenCalledTimes(1);
+}, 1000);
+
+it('records positive cache-write usage on the shared cache-creation meter', async () => {
+  const record = vi.fn().mockResolvedValue({ status: 'created' });
+  const rows = [
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
+    {
+      type: 'turn_context',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-a', model: 'model-a' },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 10,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 4,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
+        },
+      },
+    },
+  ];
+  await readLines(
+    rows.map((row) => JSON.stringify(row)),
+    { record },
+  );
+  const input = record.mock.calls[0]?.[0] as RecordInput;
+  expect(
+    input.facts.measurements
+      .find((q) => q.meter === 'model-usage:cache-creation-input-tokens')
+      ?.value.toString(),
+  ).toBe('4');
+});
+
+it('records cache-write-only usage as a billed turn', async () => {
+  const record = vi.fn().mockResolvedValue({ status: 'created' });
+  const rows = [
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
+    {
+      type: 'turn_context',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-a', model: 'model-a' },
+    },
+    {
+      type: 'event_msg',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 4,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
+        },
+      },
+    },
+  ];
+  const result = await readLines(
+    rows.map((row) => JSON.stringify(row)),
+    { record },
+  );
+  expect(result.recorded).toBe(1);
+  expect(
+    (record.mock.calls[0]?.[0] as RecordInput).facts.measurements
+      .find((q) => q.meter === 'model-usage:cache-creation-input-tokens')
+      ?.value.toString(),
+  ).toBe('4');
+});
+
+it.each([
+  ['2', '1.00000000000000001'],
+  ['2.0000000000000001', '1'],
+])(
+  'rejects fractional wire ordinal or counter before numeric rounding',
+  async (ordinal, count) => {
+    const record = vi.fn();
+    const lines = [
+      JSON.stringify({
+        type: 'session_meta',
+        ordinal: 0,
+        payload: { id: 'session-a', model_provider: 'vendor-a' },
+      }),
+      JSON.stringify({
+        type: 'turn_context',
+        ordinal: 1,
+        timestamp: '2024-01-01T00:00:00Z',
+        payload: { turn_id: 'turn-a', model: 'model-a' },
+      }),
+      `{"type":"event_msg","ordinal":${ordinal},"timestamp":"2024-01-01T00:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":${count},"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}}}`,
+    ];
+    const result = await readNativeLines(lines, {
+      record,
+      correct: vi.fn(),
+      line: vi.fn(),
+    });
+    expect(record).not.toHaveBeenCalled();
+    expect(result.skipped['malformed-record']).toBe(1);
+  },
+);
+
+it.each([null, { turn_id: 'turn-a' }])(
+  'holds a turn after a malformed context transition',
+  async (bad) => {
+    const record = vi.fn().mockResolvedValue({ status: 'created' });
+    const context = (model: string) => ({
+      type: 'turn_context',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-a', model },
+    });
+    const token = (input: number) => ({
+      type: 'event_msg',
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: input,
+            cached_input_tokens: 0,
+            output_tokens: 0,
+            reasoning_output_tokens: 0,
+          },
+        },
+      },
+    });
+    const rows = [
+      {
+        type: 'session_meta',
+        payload: { model_provider: 'vendor-a', id: 'session-a' },
+      },
+      context('model-a'),
+      token(10),
+      { type: 'turn_context', timestamp: '2024-01-01T00:00:00Z', payload: bad },
+      context(bad === null ? 'model-a' : 'model-b'),
+      token(20),
+    ];
+    const result = await readLines(
+      rows.map((row) => JSON.stringify(row)),
+      { record },
+    );
+    expect(record).toHaveBeenCalledTimes(1);
+    expect(result.skipped['malformed-context']).toBe(1);
+    expect(
+      (result.skipped['unknown-baseline'] ?? 0) +
+        (result.skipped['model-changed'] ?? 0),
+    ).toBe(1);
+  },
+);
 
 it.each(['session', 'turn', 'provider', 'project', 'branch', 'commit'])(
   'rejects unsafe %s metadata',
@@ -1063,7 +1416,7 @@ it.each(['session', 'turn', 'provider', 'project', 'branch', 'commit'])(
 it('counts an observation without a session id as missing-session', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
-    { type: 'session_meta', payload: {} },
+    { type: 'session_meta', payload: { model_provider: 'vendor-a' } },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -1098,7 +1451,7 @@ it('rechecks the effective line after a concurrent correction', async () => {
     id: 'codex:session-a/turn-a',
     aliases: [],
     revision: 0,
-    facts: { evidenceRank: 1 },
+    facts: supportedEvidence(1),
   };
   const record = vi.fn().mockResolvedValue({ status: 'existing', line: old });
   const correct = vi
@@ -1109,7 +1462,10 @@ it('rechecks the effective line after a concurrent correction', async () => {
     .mockResolvedValue({});
   const line = vi.fn().mockResolvedValue({ ...old, revision: 1 });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',
@@ -1136,7 +1492,7 @@ it('rechecks the effective line after a concurrent correction', async () => {
     { record, correct, line },
   );
   expect(correct).toHaveBeenCalledTimes(2);
-  expect(line).toHaveBeenCalledOnce();
+  expect(line).toHaveBeenCalledTimes(2);
 });
 
 it.each(['', '  '])(
@@ -1144,7 +1500,10 @@ it.each(['', '  '])(
   async (model) => {
     const record = vi.fn().mockResolvedValue({ status: 'created' });
     const rows = [
-      { type: 'session_meta', payload: { id: 'session-a' } },
+      {
+        type: 'session_meta',
+        payload: { model_provider: 'vendor-a', id: 'session-a' },
+      },
       {
         type: 'turn_context',
         timestamp: '2024-01-01T00:00:00Z',
@@ -1171,7 +1530,9 @@ it.each(['', '  '])(
       { record },
     );
     expect(record).not.toHaveBeenCalled();
-    expect(summary.skipped['missing-context']).toBe(1);
+    expect(
+      summary.skipped[model === '' ? 'malformed-context' : 'missing-context'],
+    ).toBe(1);
   },
 );
 
@@ -1185,7 +1546,10 @@ it.each([
 ])('skips cached input that exceeds total input', async (total) => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const rows = [
-    { type: 'session_meta', payload: { id: 'session-a' } },
+    {
+      type: 'session_meta',
+      payload: { model_provider: 'vendor-a', id: 'session-a' },
+    },
     {
       type: 'turn_context',
       timestamp: '2024-01-01T00:00:00Z',

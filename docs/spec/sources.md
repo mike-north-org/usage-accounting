@@ -163,15 +163,6 @@ not independent per-event measurements and must not simply be summed. Unsupporte
 or insufficient records are counted as skips. No endpoint is inferred from the
 local format.
 
-The canonical namespace is `codex`. When a usage event has both a
-native session ID and a stable provider event ID, the local part is
-`<session-id>/<event-id>` with each component UTF-8 percent-encoded, including
-literal percent signs and slashes. The evidence source is `codex:session-log`
-and its reference is the same encoded pair. A usage event lacking either native
-identifier must be counted as `missing-native-id`; an ordinal or file offset is
-not a substitute. The observed token-count shape above has not yet established
-such an event ID, so those records are skipped until a stable native ID is known.
-
 An inspection of a local log produced by Codex CLI `0.158.0-alpha.2.1`
 found `turn_id` in `turn_context`, `task_started`, and `task_complete`, but
 not in the `token_count` payload. That observation alone does not establish
@@ -211,13 +202,25 @@ to one model without an additional breakdown.
 In the inspected file, ordinals began at zero and increased by one for every
 record. The reader requires a header ordinal of zero and treats a gap as an
 unknown baseline, counting subsequent usage records as skips.
-An observation whose per-turn delta is zero across all four supported token
+For overlapping fragments, a caller can retain a stream reader identified by a
+caller-supplied key. It buffers gaps, rejects conflicting contents for one
+ordinal, and processes the contiguous prefix as it becomes available.
+The pure `parseLines` API accepts ordered lines and explicit parser state,
+returning a new state with sanitized observations or skip reasons. Ledger
+reconciliation is performed separately by the reader.
+An observation whose per-turn delta is zero across all supported token
 meters is counted as `no-usage`, rather than creating a zero-usage activity.
+When present, cumulative `cache_write_input_tokens` is differenced by turn
+and emitted as the **Proposed, pending confirmation** shared meter
+`model-usage:cache-creation-input-tokens`; cache-write-only usage is not zero.
 
 The provisional canonical namespace is `codex`; the local part is
-`<session-id>/<turn-id>` with each component UTF-8 percent-encoded, including
-literal percent signs and slashes. The evidence source is `codex:session-log`
-and its reference is the same encoded pair. An observation without both native
+`<session-id>/<turn-id>`, with each component a bounded ASCII identifier of at
+most 128 characters matching `[A-Za-z0-9][A-Za-z0-9._:-]*`. Literal slashes and
+percent signs are not permitted in either component. The evidence source is `codex:session-log`.
+Its versioned JSON reference records the activity ID, observation ordinal, and
+a fingerprint of the first posting inputs; unsupported references are skipped
+before a write. An observation without both native
 identifiers is skipped; the ordinal is used as a completeness rank and never as
 the activity identity. The association between token counts and the latest turn
 context is an interpretation of the observed format, not a documented guarantee.
