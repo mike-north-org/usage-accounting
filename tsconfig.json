@@ -11,6 +11,7 @@
     "scripts/**/*.mjs",
     "packages/**/*.ts",
     "packages/**/*.mjs",
+    "examples/**/*.ts",
     "vitest.config.ts"
   ]
 }

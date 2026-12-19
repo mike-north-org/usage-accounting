@@ -1,3 +1,4 @@
-# Packages published from this workspace.
+# Library packages, and runnable examples that are never published.
 packages:
   - packages/*
+  - examples/*

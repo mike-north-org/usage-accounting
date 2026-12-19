@@ -213,6 +213,18 @@ importers:
         specifier: ^5.0.0
         version: 5.1.2(@types/node@24.19.5)(vite@8.4.4(@types/node@24.19.5))
 
+  examples/minimal-composer:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@usage-accounting/source-claude-code':
+        specifier: workspace:*
+        version: link:../../packages/source-claude-code
+      '@usage-accounting/vocabulary-model-usage':
+        specifier: workspace:*
+        version: link:../../packages/vocabulary-model-usage
+
   packages/core:
     devDependencies:
       typescript:

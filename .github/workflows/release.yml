@@ -39,7 +39,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check:ci
       - run: mkdir -p artifacts
-      - run: pnpm -r pack --pack-destination "$GITHUB_WORKSPACE/artifacts"
+      - run: pnpm -r --filter './packages/*' pack --pack-destination "$GITHUB_WORKSPACE/artifacts"
       - name: Scan packaged content and validate versions
         env:
           LEAK_DENYLIST_OPTIONAL: '1'
