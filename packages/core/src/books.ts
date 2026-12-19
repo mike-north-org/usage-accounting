@@ -32,6 +32,8 @@ import type {
 /** The observed facts and one attribution request for a canonical activity. */
 export type RecordInput = {
   readonly id: ActivityId;
+  /** Instant used to resolve the initial posting; defaults to the activity time. */
+  readonly resolutionAt?: Instant;
   readonly aliases?: readonly ActivityId[];
   readonly facts: ActivityFacts;
   readonly hints: readonly AttributionHint[];
@@ -454,7 +456,7 @@ export function createBooks(options: {
         throw new AccountingError('InvalidActivity', { rule: 'evidence' });
       const id = await options.directory.resolve(
         input.hints,
-        input.facts.occurredAt,
+        input.resolutionAt ?? input.facts.occurredAt,
         version,
         source,
       );
@@ -762,7 +764,13 @@ export function createBooks(options: {
         recordOptions?: { acceptIntent: (facts: ActivityFacts) => boolean },
       ): Promise<RecordResult> {
         input = parseCommand(input, 'record');
-        commandShape(input, ['id', 'aliases', 'hints', 'facts']);
+        commandShape(input, [
+          'id',
+          'aliases',
+          'hints',
+          'facts',
+          'resolutionAt',
+        ]);
         check(input.id, input.facts);
         if (input.aliases !== undefined && !Array.isArray(input.aliases))
           throw new AccountingError('InvalidActivity', { rule: 'aliases' });
@@ -794,6 +802,9 @@ export function createBooks(options: {
         validateFacts(input.facts, options.meters);
         input = snapshot({
           ...input,
+          ...(input.resolutionAt === undefined
+            ? {}
+            : { resolutionAt: instant(input.resolutionAt) }),
           facts: {
             ...canonicalFacts(input.facts),
             occurredAt: instant(input.facts.occurredAt),

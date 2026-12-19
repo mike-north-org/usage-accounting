@@ -486,7 +486,7 @@ function compareEvidence(
 function readEvidence(
   facts: ActivityFacts,
   id: string,
-): { fingerprint: string; tuple: number[] } | undefined {
+): { fingerprint: string; tuple: number[]; models: string[] } | undefined {
   try {
     if (
       facts.evidence.length !== 1 ||
@@ -496,8 +496,11 @@ function readEvidence(
     const item = obj(JSON.parse(facts.evidence[0].ref) as unknown);
     if (
       !item ||
-      item.version !== 5 ||
-      Object.keys(item).sort().join(',') !== 'fingerprint,id,tuple,version' ||
+      (item.version !== 5 && item.version !== 6) ||
+      Object.keys(item).sort().join(',') !==
+        (item.version === 5
+          ? 'fingerprint,id,tuple,version'
+          : 'fingerprint,id,models,tuple,version') ||
       item.id !== id ||
       typeof item.fingerprint !== 'string' ||
       !/^[a-f0-9]{64}$/.test(item.fingerprint) ||
@@ -539,9 +542,30 @@ function readEvidence(
         : tuple[4] !== 0
     )
       return undefined;
+    const models =
+      item.version === 5
+        ? facts.dimensions[dimensions.model]
+          ? [facts.dimensions[dimensions.model]]
+          : []
+        : item.models;
+    if (
+      !Array.isArray(models) ||
+      !models.every(
+        (model: unknown) => typeof model === 'string' && identifier(model),
+      ) ||
+      new Set(models).size !== models.length ||
+      [...models].sort().join('\0') !== models.join('\0')
+    )
+      return undefined;
+    if (
+      (models.length === 1 ? models[0] : undefined) !==
+      facts.dimensions[dimensions.model]
+    )
+      return undefined;
     return {
       fingerprint: item.fingerprint,
       tuple: item.tuple as number[],
+      models,
     };
   } catch {
     return undefined;
@@ -579,8 +603,15 @@ function mergeCumulative(
     names.reasoning,
     ...(hasCache ? [names.cacheWrite] : []),
   ];
+  const mergedDimensions = Object.fromEntries(
+    Object.entries(base.dimensions).filter(([key]) => key !== dimensions.model),
+  );
+  const models = [...new Set([...a.models, ...b.models])].sort();
+  if (models.length === 1 && models[0])
+    mergedDimensions[dimensions.model] = models[0];
   return {
     ...base,
+    dimensions: mergedDimensions,
     occurredAt:
       left.occurredAt > right.occurredAt ? left.occurredAt : right.occurredAt,
     cost: { kind: 'unknown', reason: 'not priced by source' },
@@ -592,7 +623,7 @@ function mergeCumulative(
     evidence: [
       {
         source: sourceId('codex:session-log'),
-        ref: JSON.stringify({ version: 5, id, fingerprint, tuple }),
+        ref: JSON.stringify({ version: 6, id, fingerprint, tuple, models }),
       },
     ],
   };
@@ -704,7 +735,7 @@ export function parseLines(lines: Iterable<string>): {
     const usage = obj(obj(payload?.info)?.total_token_usage);
     const key = cumulativeKey(usage);
     return row.type === 'event_msg' && payload?.type === 'token_count' && key
-      ? JSON.stringify([row.ordinal, key])
+      ? JSON.stringify([row.ordinal, key, row.timestamp])
       : String(row.ordinal);
   };
   for (const item of ordered) {
@@ -968,7 +999,7 @@ export function parseLines(lines: Iterable<string>): {
       {
         source: sourceId('codex:session-log'),
         ref: JSON.stringify({
-          version: 5,
+          version: 6,
           id,
           fingerprint,
           tuple: [
@@ -977,6 +1008,7 @@ export function parseLines(lines: Iterable<string>): {
               ? cumulativeObject.total_tokens
               : -1,
           ],
+          models: [...models].sort(),
         }),
       },
     ];
@@ -1020,12 +1052,9 @@ export function parseLines(lines: Iterable<string>): {
       continue;
     }
     const winner =
-      compareEvidence(
-        observation.input.facts,
-        incoming,
-        current.input.facts,
-        previous,
-      ) > 0
+      observation.input.hints[0] &&
+      current.input.hints[0] &&
+      observation.input.hints[0].at < current.input.hints[0].at
         ? observation
         : current;
     canonical[index] = { ...winner, input: { ...winner.input, facts: merged } };
@@ -1085,6 +1114,7 @@ async function readWithState(
       id,
       hints,
       facts,
+      resolutionAt: hints[0]?.at ?? facts.occurredAt,
     });
     if (recorded.status === 'ambiguous')
       throw new Error('Ambiguous activity identity');
@@ -1123,7 +1153,12 @@ async function readWithState(
         const mergedEvidence = readEvidence(merged, id);
         if (!mergedEvidence) throw new Error('Invalid merged evidence');
         if (
-          compareEvidence(merged, mergedEvidence, current.facts, evidence) <= 0
+          compareEvidence(merged, mergedEvidence, current.facts, evidence) <=
+            0 &&
+          JSON.stringify(merged.dimensions) ===
+            JSON.stringify(current.facts.dimensions) &&
+          JSON.stringify(mergedEvidence.models) ===
+            JSON.stringify(evidence.models)
         ) {
           result.superseded++;
           break;

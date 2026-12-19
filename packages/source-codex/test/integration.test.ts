@@ -1248,17 +1248,14 @@ it('converges facts while reporting conflicting attribution times', async () => 
   const aConflict = await readLines(later, a.source);
   await readLines(later, b.source);
   const bConflict = await readLines(earlier, b.source);
-  expect(aConflict.conflictingHints).toBe(1);
-  expect(bConflict.conflictingHints).toBe(1);
+  expect(aConflict.conflictingHints).toBe(0);
+  expect(bConflict.conflictingHints).toBe(0);
   const first = await a.source.line(responseId(2));
   const second = await b.source.line(responseId(2));
   expect(first?.facts).toEqual(second?.facts);
   expect(first?.facts.occurredAt).toBe('2024-01-01T00:01:00.000Z');
   expect(first?.destination).toEqual({ kind: 'suspense' });
-  expect(second?.destination).toEqual({
-    kind: 'cost-object',
-    id: costObjectId('project:one'),
-  });
+  expect(second?.destination).toEqual({ kind: 'suspense' });
 });
 
 it('handles conflicting copies of the same ranked observation independently of arrival order', async () => {
@@ -1690,6 +1687,69 @@ it('uses the latest timestamp for crossed counters in every scan order', async (
   }
   expect(results[0]).toEqual(results[1]);
   expect(results[0]?.time).toBe('2024-01-01T00:03:00.000Z');
+});
+
+it('removes the model when a later scan reveals multiple session models', async () => {
+  const fixture = booksFixture();
+  const row = (input: number, output: number, minute: string) => {
+    const value = JSON.parse(event(2, 0)) as TestUsageRow;
+    value.timestamp = `2024-01-01T00:0${minute}:00Z`;
+    value.payload.info.total_token_usage.input_tokens = input;
+    value.payload.info.total_token_usage.output_tokens = output;
+    return JSON.stringify(value);
+  };
+  const secondModel = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 3,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-b', model: 'model-b' },
+  });
+  await readLines([...header, row(100, 0, '3')], fixture.source);
+  await readLines([...header, row(90, 20, '4')], fixture.source);
+  await readLines([...header, secondModel, row(100, 20, '2')], fixture.source);
+  const facts = (await fixture.source.line(responseId(2)))?.facts;
+  expect(facts?.dimensions.model).toBeUndefined();
+});
+
+it('resolves a growing session at its earliest usage time and reports earlier discoveries', async () => {
+  const a = booksFixture();
+  const b = booksFixture();
+  for (const f of [a, b]) {
+    await f.directory.create(costObjectId('project:old'));
+    await f.directory.create(costObjectId('project:new'));
+    await f.directory.mapHint(
+      'codex:session',
+      'session-a',
+      costObjectId('project:old'),
+      instant('2024-01-01T00:00:00Z'),
+      instant('2024-01-01T00:04:00Z'),
+    );
+    await f.directory.mapHint(
+      'codex:session',
+      'session-a',
+      costObjectId('project:new'),
+      instant('2024-01-01T00:04:00Z'),
+      instant('2025-01-01T00:00:00Z'),
+    );
+  }
+  const early = event(2, 0).replace('00:00:00Z', '00:03:00Z');
+  const late = event(2, 0).replace('00:00:00Z', '00:04:00Z');
+  await readLines([...header, early], a.source);
+  const grown = await readLines([...header, early, late], a.source);
+  await readLines([...header, early, late], b.source);
+  expect(grown.conflictingHints).toBe(0);
+  expect((await a.source.line(responseId(2)))?.posting).toEqual({
+    kind: 'cost-object',
+    id: costObjectId('project:old'),
+  });
+  expect((await b.source.line(responseId(2)))?.posting).toEqual({
+    kind: 'cost-object',
+    id: costObjectId('project:old'),
+  });
+  const c = booksFixture();
+  await readLines([...header, late], c.source);
+  const changed = await readLines([...header, early, late], c.source);
+  expect(changed.conflictingActivities).toContain(responseId(2));
 });
 
 it('offers unknown cost and funding when correcting a priced line', async () => {

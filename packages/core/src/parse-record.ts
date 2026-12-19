@@ -50,6 +50,7 @@ const shape = {
 const hint = { kind: 'value', value: 'value', at: 'value' } as const;
 const recordInput = {
   id: 'value',
+  resolutionAt: 'value',
   aliases: ['value'],
   hints: [hint],
   facts,
