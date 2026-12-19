@@ -169,17 +169,14 @@ not in the `token_count` payload. That observation alone does not establish
 how token-count events relate to turns, especially across incomplete or
 overlapping logs, nor whether `last_token_usage` is a complete turn total.
 No transcript content from that log is included here.
-In that log, turns had multiple token-count observations (13 to 63 in the
-inspected sample). Therefore the most recent `last_token_usage` cannot be
-assumed to represent an entire turn, and recording every observation as a
-separate turn would overcount. A reader needs an explicit baseline and a
-reconciliation rule for cumulative observations.
+In that log, turns had multiple token-count observations. Each supported
+`last_token_usage` describes a billed response rather than a whole turn.
 
 The implementation associates observations with the latest turn context and
 records only the observation's `last_token_usage`. Cumulative totals are not
 used to derive facts; a missing or invalid per-turn usage is skipped.
-It uses the session and turn IDs for identity, and the observation ordinal as
-the rank for corrections. For equal ordinals with conflicting facts, the reader
+Each activity uses the session ID and the response event's ordinal as its
+identity. For equal ordinals with conflicting facts, the reader
 compares the four token counts numerically in input, cached input, output,
 reasoning order, then compares model and time metadata to select a deterministic
 effective fact set. This is a tie-break for conflicting evidence, not a guarantee
@@ -188,17 +185,13 @@ The reader requires session and turn context; a malformed usage snapshot is
 skipped without changing other turns. Conflicting posting inputs are
 counted and named for the composer, as specified in section 1; effective facts
 converge by the ordering above.
-The turn-context timestamp is used for the activity and hints, so later usage
-observations do not change the time used for attribution.
+The response event timestamp is used for the activity and hints.
 The vendor dimension is the session's `model_provider` string; a missing or
 blank provider is skipped. This is the configured provider identifier and may
 identify a gateway rather than the underlying model vendor.
-`task_complete` and `turn_aborted` end the current context; a token count
-without a subsequent turn context is skipped.
-`task_started` for a different turn also clears any previous turn context.
-If the model changes within one turn, subsequent usage observations for that
-turn are skipped as `model-changed`; its cumulative counts cannot be assigned
-to one model without an additional breakdown.
+The latest valid context supplies the model, including when it changes within a
+turn. A turn hint is included only when the response event itself supplies a
+valid turn ID, so a malformed boundary cannot attach an earlier turn's hint.
 In the inspected file, ordinals began at zero and increased by one for every
 record. The reader requires a header ordinal of zero; gaps do not affect usage.
 `readRoot` treats each file as a separate rollout. It does not merge files or
@@ -216,19 +209,15 @@ When that optional counter is unavailable, it is omitted. A higher-ranked
 observation of the same turn may supersede an earlier observation.
 
 The provisional canonical namespace is `codex`; the local part is
-`<session-id>/<turn-id>`, with each component a bounded ASCII identifier of at
-most 128 characters matching `[A-Za-z0-9][A-Za-z0-9._:-]*`. Literal slashes and
-percent signs are not permitted in either component; colons are percent-encoded
-as `%3A` before concatenation. The evidence source is `codex:session-log`.
+`<session-id>/response-<ordinal>`. The session ID is a bounded ASCII identifier
+matching `[A-Za-z0-9][A-Za-z0-9._:-]*`, with colons percent-encoded as `%3A`.
+The ordinal is the event's nonnegative integer ordinal. The turn ID is a hint,
+not part of identity. The evidence source is `codex:session-log`.
 Its versioned JSON reference records the activity ID, observation ordinal, and
 a fingerprint of the winning observation's posting inputs; unsupported references
 are skipped before a write. The immutable original hints remain on the line and
-are used to detect conflicts. An observation without both native
-identifiers is skipped; the ordinal is used as a completeness rank and never as
-the activity identity. The association between token counts and the latest turn
-context is an interpretation of the observed format, not a documented guarantee.
-Version 3 evidence identifies per-turn observations. Evidence from earlier
-cumulative-reader versions is not compared as per-turn evidence.
+are used to detect conflicts. Version 3 evidence identifies response observations.
+Evidence from earlier cumulative-reader versions is not compared as response evidence.
 
 ## 4. GitHub Actions workflow jobs
 

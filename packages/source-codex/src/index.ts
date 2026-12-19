@@ -460,7 +460,6 @@ interface ParserState {
   session: Record<string, unknown> | undefined;
   turn: Record<string, unknown> | undefined;
   turnTime: unknown;
-  modelChanged: boolean;
 }
 /** Begin interpreting a rollout without retaining any transcript content. */
 function createParserState(): ParserState {
@@ -468,7 +467,6 @@ function createParserState(): ParserState {
     session: undefined,
     turn: undefined,
     turnTime: undefined,
-    modelChanged: false,
   };
 }
 /** A sanitized record or an explicit reason the native record was skipped. */
@@ -487,7 +485,7 @@ export function parseLines(lines: Iterable<string>): {
   observations: ParsedObservation[];
 } {
   const state = createParserState();
-  let { session, turn, turnTime, modelChanged } = state;
+  let { session, turn, turnTime } = state;
   const observations: ParsedObservation[] = [];
   const skip = (reason: string) => {
     observations.push({ kind: 'skip', reason });
@@ -632,7 +630,6 @@ export function parseLines(lines: Iterable<string>): {
       };
       turn = undefined;
       turnTime = undefined;
-      modelChanged = false;
       skip('context-record');
       continue;
     }
@@ -663,13 +660,6 @@ export function parseLines(lines: Iterable<string>): {
       }
       if (payload.turn_id !== turn?.turn_id) {
         turnTime = row.timestamp;
-        modelChanged = false;
-      } else if (
-        typeof turn.model === 'string' &&
-        payload.model.normalize('NFC') !== turn.model.normalize('NFC')
-      ) {
-        // The cumulative total has no per-model breakdown within this turn.
-        modelChanged = true;
       }
       turn = { turn_id: payload.turn_id, model: payload.model };
       skip('context-record');
@@ -681,8 +671,7 @@ export function parseLines(lines: Iterable<string>): {
         continue;
       }
       if (payload.turn_id !== turn?.turn_id) {
-        turn = undefined;
-        turnTime = undefined;
+        if (turn) turn = { model: turn.model };
       }
       skip('context-record');
       continue;
@@ -695,8 +684,7 @@ export function parseLines(lines: Iterable<string>): {
         skip('malformed-context');
         continue;
       }
-      turn = undefined;
-      turnTime = undefined;
+      if (turn) turn = { model: turn.model };
       skip('context-record');
       continue;
     }
@@ -707,10 +695,6 @@ export function parseLines(lines: Iterable<string>): {
     const usageObject = obj(obj(payload.info)?.last_token_usage);
     if (decoded.invalidUsage) {
       skip('malformed-record');
-      continue;
-    }
-    if (modelChanged) {
-      skip('model-changed');
       continue;
     }
     const total = counts(usageObject);
@@ -727,12 +711,9 @@ export function parseLines(lines: Iterable<string>): {
       session.id.trim().length === 0 ||
       typeof session.model_provider !== 'string' ||
       session.model_provider.trim().length === 0 ||
-      typeof turn?.turn_id !== 'string' ||
-      turn.turn_id.trim().length === 0 ||
-      typeof turn.model !== 'string' ||
+      typeof turn?.model !== 'string' ||
       turn.model.trim().length === 0 ||
       typeof row.timestamp !== 'string' ||
-      typeof turnTime !== 'string' ||
       typeof row.ordinal !== 'number' ||
       !Number.isSafeInteger(row.ordinal) ||
       row.ordinal < 0
@@ -744,7 +725,6 @@ export function parseLines(lines: Iterable<string>): {
     if (
       !identifier(session.id) ||
       !identifier(session.model_provider) ||
-      !identifier(turn.turn_id) ||
       !identifier(turn.model) ||
       (session.cwd !== undefined && !projectPath(session.cwd)) ||
       (git?.branch !== undefined && !branchName(git.branch)) ||
@@ -759,10 +739,10 @@ export function parseLines(lines: Iterable<string>): {
     let at: ReturnType<typeof instant>;
     try {
       id = activityId(
-        `codex:${encodeURIComponent(session.id)}/${encodeURIComponent(turn.turn_id)}`,
+        `codex:${encodeURIComponent(session.id)}/response-${String(row.ordinal)}`,
       );
       instant(row.timestamp);
-      at = instant(turnTime);
+      at = instant(row.timestamp);
     } catch {
       skip('malformed-record');
       continue;
@@ -770,6 +750,7 @@ export function parseLines(lines: Iterable<string>): {
     const hints = (
       [
         ['session', session.id],
+        ['turn', identifier(payload.turn_id) ? payload.turn_id : undefined],
         ['project', session.cwd],
         ['branch', git?.branch],
         ['commit', git?.commit_hash],
@@ -777,7 +758,7 @@ export function parseLines(lines: Iterable<string>): {
     ).flatMap(([key, value]) =>
       typeof value === 'string' ? [{ kind: `codex:${key}`, value, at }] : [],
     );
-    const ref = `${encodeURIComponent(session.id)}/${encodeURIComponent(turn.turn_id)}`;
+    const ref = `${encodeURIComponent(session.id)}/response-${String(row.ordinal)}`;
     const facts = {
       occurredAt: at,
       evidence: [{ source: sourceId('codex:session-log'), ref }],
@@ -856,7 +837,6 @@ export function parseLines(lines: Iterable<string>): {
       session,
       turn,
       turnTime,
-      modelChanged,
     },
     observations: canonical,
   };
@@ -991,6 +971,26 @@ async function readFile(
   try {
     const rows: string[] = [];
     for await (const line of lines) rows.push(line);
+    const sessions = new Set<string>();
+    for (const line of rows) {
+      const decoded = decodeWire(line);
+      if (
+        decoded.kind === 'row' &&
+        decoded.row.type === 'session_meta' &&
+        usableHeader(decoded.row)
+      ) {
+        const id = obj(decoded.row.payload)?.id;
+        if (typeof id === 'string') sessions.add(id);
+      }
+    }
+    if (sessions.size > 1)
+      return {
+        recorded: 0,
+        superseded: 0,
+        conflictingHints: 0,
+        conflictingActivities: [],
+        skipped: { 'conflicting-sessions': 1 },
+      };
     return await readLines(rows, source);
   } finally {
     lines.close();
