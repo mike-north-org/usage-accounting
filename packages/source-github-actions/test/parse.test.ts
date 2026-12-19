@@ -21,6 +21,11 @@ const job = {
 };
 
 describe('workflow job observations', () => {
+  it('leaves an unconfirmed hosted billing class unknown', () => {
+    const result = parseJob(job, context);
+    if (result.kind !== 'record') throw new Error('expected record');
+    expect(result.input.facts.dimensions['runner-class']).toBe('unknown');
+  });
   it('keeps identity stable when a repository is renamed', () => {
     const first = parseJob(job, { ...context, repositoryId: 303 });
     const renamed = parseJob(job, {

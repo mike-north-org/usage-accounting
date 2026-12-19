@@ -37,6 +37,8 @@ import { dimensions, meters, names } from '@usage-accounting/vocabulary-ci';
 
 /** Request context supplies the repository and the attempt omitted from job records. */
 export interface JobContext {
+  /** Billing SKU independently confirmed for this specific job. */
+  verifiedRunnerClass?: string;
   owner: string;
   repository: string;
   repositoryId: number;
@@ -430,7 +432,14 @@ export function parseJob(value: unknown, context: JobContext): ParseResult {
       ],
       dimensions: {
         [dimensions.runnerVendor]: vendor,
-        [dimensions.runnerClass]: runnerClass,
+        [dimensions.runnerClass]:
+          vendor === 'github-hosted' &&
+          typeof context.verifiedRunnerClass === 'string' &&
+          safe(context.verifiedRunnerClass)
+            ? context.verifiedRunnerClass
+            : vendor === 'github-hosted'
+              ? 'unknown'
+              : runnerClass,
         [dimensions.os]: os,
       },
       cost: { kind: 'unknown', reason: 'not priced by source' },

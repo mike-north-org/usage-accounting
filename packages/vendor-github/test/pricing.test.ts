@@ -1,13 +1,81 @@
 /** Runner billing examples and vocabulary coverage. */
 import { expect, it } from 'vitest';
 import { Decimal, instant, MeterRegistry } from '@usage-accounting/core';
-import { derive, price } from '@usage-accounting/core/pricing';
+import { derive, price, selectCard } from '@usage-accounting/core/pricing';
 import {
   meters as ciMeters,
   names as ciNames,
   dimensions,
 } from '@usage-accounting/vocabulary-ci';
-import { billableMinutes, conversion, card, meters } from '../src/index.js';
+import {
+  billableMinutes,
+  conversion,
+  card,
+  cards,
+  meters,
+} from '../src/index.js';
+import { parseJob } from '../../source-github-actions/src/index.js';
+
+it('prices a job with confirmed standard runner evidence', () => {
+  const job = {
+    id: 2,
+    run_id: 1,
+    status: 'completed',
+    conclusion: 'success',
+    started_at: '2026-02-01T00:00:00Z',
+    completed_at: '2026-02-01T00:03:12Z',
+    labels: ['ubuntu-latest'],
+  };
+  const context = {
+    owner: 'example',
+    repository: 'sample',
+    repositoryId: 3,
+    runId: 1,
+    attempt: 1,
+    verifiedRunnerClass: 'actions_linux',
+  };
+  const parsed = parseJob(job, context);
+  if (parsed.kind !== 'record') throw new Error('expected job');
+  const registry = new MeterRegistry();
+  for (const meter of meters) registry.register(meter);
+  const facts = parsed.input.facts;
+  const measurements = derive(
+    facts.measurements,
+    facts.dimensions,
+    [conversion],
+    registry,
+  );
+  const result = price({ ...facts, measurements }, card);
+  expect(result.kind).toBe('priced');
+  if (result.kind === 'priced')
+    expect(result.amounts[0]?.amount.toString()).toBe('0.024');
+});
+
+it('uses the larger Linux SKU rate and dates standard arm rates from launch', () => {
+  const activity = {
+    measurements: [{ meter: billableMinutes, value: Decimal.parse('4') }],
+    dimensions: {
+      [dimensions.runnerVendor]: 'github-hosted',
+      [dimensions.runnerClass]: 'linux_8_core',
+    },
+    occurredAt: instant('2026-02-01T00:00:00Z'),
+  };
+  const result = price(activity, card);
+  expect(result.kind).toBe('priced');
+  if (result.kind === 'priced')
+    expect(result.amounts[0]?.amount.toString()).toBe('0.088');
+  const earlier = {
+    ...activity,
+    occurredAt: instant('2026-01-15T00:00:00Z'),
+    dimensions: {
+      ...activity.dimensions,
+      [dimensions.runnerClass]: 'actions_windows_arm',
+    },
+  };
+  const selected = selectCard(cards, earlier.occurredAt);
+  expect(selected).toBeDefined();
+  if (selected) expect(price(earlier, selected).kind).toBe('unknown');
+});
 
 it('prices 192 seconds as four minutes at the standard Linux rate', () => {
   const registry = new MeterRegistry();

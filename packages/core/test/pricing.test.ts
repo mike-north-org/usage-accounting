@@ -198,6 +198,19 @@ describe('pricing.md section 3', () => {
       expect(cost.reason).toContain('model=example-unknown');
     }
   });
+  it('reports the observed dimensions of an unmatched rate', () => {
+    const cost = price(
+      {
+        occurredAt: instant('2026-02-01T00:00:00Z'),
+        dimensions: { model: 'made-up-class' },
+        measurements: [{ meter: input, value: Decimal.parse('1') }],
+      },
+      { ...card, required: [input] },
+    );
+    expect(cost.kind).toBe('unknown');
+    if (cost.kind === 'unknown')
+      expect(cost.reason).toContain('model=made-up-class');
+  });
   it('ignores unbilled meters, treats absent optional meters as zero, and chooses the most specific rate', () => {
     const activity = {
       occurredAt: instant('2026-02-01T00:00:00Z'),
@@ -386,6 +399,32 @@ describe('pricing.md section 2', () => {
 });
 
 describe('pricing.md sections 4 and 5', () => {
+  it('returns exact integral conversions even with extreme requested result precision', () => {
+    const meters = new MeterRegistry();
+    meters.register({ id: output, unit: 'minutes', maxScale: 0 });
+    const conversion = {
+      from: input,
+      to: output,
+      factor: Decimal.parse('1'),
+      divisor: Decimal.parse('60'),
+      roundResult: { scale: 1000000000, mode: 'ceil' as const },
+    };
+    const result = derive(
+      [{ meter: input, value: Decimal.parse('60') }],
+      {},
+      [conversion],
+      meters,
+    );
+    expect(result[1]?.value.toString()).toBe('1');
+    expect(() =>
+      derive(
+        [{ meter: input, value: Decimal.parse('1') }],
+        {},
+        [conversion],
+        meters,
+      ),
+    ).toThrow(/precision/i);
+  });
   it('rejects a negative derived amount even if rounding would erase its sign', () => {
     const meters = new MeterRegistry();
     meters.register({ id: output, unit: 'minutes', maxScale: 0 });

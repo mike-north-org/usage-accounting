@@ -75,6 +75,8 @@ interface Conversion {
 
 `derive(measurements, dimensions, conversions, meters)` returns the input measurements plus one derived quantity per applicable conversion. `meters` is a read-only `MeterRegistry` (core.md section 4): a target it does not hold throws `UnknownMeter`, and a result that does not fit the target's `maxScale` throws `ScaleExceeded`. Two applicable conversions with the same target, or a target already present in the measurements, throw `ConversionConflict`; derivation never sums or overwrites a quantity. Derived meters are ordinary meters registered by the vendor package. Core never infers a conversion.
 
+Exact terminating quotients are returned without allocating the requested rounding precision. Inexact division is limited to 10,000 fractional digits and rejects greater precision before scaling.
+
 _Example._ Wall minutes 3.2, conversion round `{scale: 0, mode: 'ceil'}` then factor 2 → billable minutes 8.
 
 ## 5. Presentation rounding
