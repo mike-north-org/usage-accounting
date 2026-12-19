@@ -111,9 +111,9 @@ model differ, compare the canonical event-time-and-dimensions tuple last; this
 ensures the effective facts also converge for conflicting copies of one UUID.
 The measurement tuple is encoded as JSON pairs of meter ID and canonical decimal
 string sorted by meter ID; the resulting strings compare lexically.
-The evidence reference stores the winning ordering tuple. A scoped alias stores
-a fingerprint of the first posting inputs, so subsequent reads can compare
-observations without placing project or branch values in facts. The integer evidence rank is 0 for
+The evidence reference stores the winning ordering tuple. The reader compares
+the first posting hints returned by core with each observation without placing
+project or branch values in facts. The integer evidence rank is 0 for
 partial and 1 for completed observations. Equal ranks are allowed by core;
 the full tuple breaks ties before a correction is issued. On a concurrent
 revision conflict the reader re-reads the line and repeats the comparison.

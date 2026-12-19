@@ -133,6 +133,15 @@ A line is **committed** once its revision 0 is in its home ledger. A line that i
 
 `source.record({ id, aliases?, hints, facts })`: `facts` is an `ActivityFacts` value, the same shape `correct` replaces; `hints` may be empty. The handle's authority (12.2) applies first: `id`, every alias and every hint's `kind` must be in the handle's namespaces, and every evidence ref's `source` must be one of the handle's sources, else `OutsideAuthority`. A handle therefore cannot present another package's hints.
 
+For reconciliation, a source may pass a second argument `{ acceptIntent }`, a
+synchronous predicate on the initial intent's facts. Guarded records must have
+no aliases. If a claim already exists and the predicate does not return true,
+the call throws `RejectedIntent` before completing the prior intent. Because
+the guarded claim contains only its already-mapped ID, it adds no alias. The
+predicate does not inspect the current effective revision; a reader must also
+validate the returned line before using it. Wrappers around a source handle
+must forward this argument.
+
 1. **Validate** the facts (sections 4 and 5.1). Invalid input throws and touches no port.
 2. **Look up** every key in the identity index. Keys mapped to two or more lines → `{ status: 'ambiguous', lineIds }`, nothing changes. (Combining such lines is the Draft merge contract, section 9.) Keys mapped to one line L → L's canonical id must be in the handle's namespaces (else `OutsideAuthority`, nothing changes), then step 5 with L. No key mapped → step 3.
 3. **Resolve the posting against one directory version.** Read `v = directory.version()` once; call `directory.resolve(hints, occurredAt, v, source)`, where `source` is the first evidence ref's source, so the composer can apply its own trust in each source's hints. A cost object that exists and is not retired at `v` → posted there. `undefined`, or an object missing or retired at `v`, → suspense. Build the complete revision-0 record (facts, posting, hints, stamps, `directoryVersion = v`) as the **intent**.
@@ -332,7 +341,7 @@ Directory rules core relies on (the in-memory directory in `/testing` enforces t
 - `cut(): Promise<ReportingCut>` — a current coherent cut (13.1);
 - `report(cut, { asOf })` — section 13; `asOf` is required, so the same cut and options always give the same report;
 - `line(id: ActivityId, cut)` and `lines(cut)` — effective views at a cut, by canonical id, with the same cut checks as `report`;
-- `pendingLines()` — lines claimed but not committed (an observability metric; any `record`, `correct` or `assign` that reaches one completes it).
+- `pendingLines()` — lines claimed but not committed (an observability metric; an unguarded `record`, `correct` or `assign` that reaches one completes it; a rejected guarded record does not).
 
 ### 12.2 The source context (evidence sources' handle)
 
@@ -341,7 +350,10 @@ interface SourceContext {
   readonly meters: MeterRegistry;
   readonly costObjects: Pick<CostObjectDirectory, 'get' | 'version'>; // read-only
   readonly clock: { now(): Instant };
-  record(input: RecordInput): Promise<RecordResult>;
+  record(
+    input: RecordInput,
+    options?: { acceptIntent: (facts: ActivityFacts) => boolean },
+  ): Promise<RecordResult>;
   correct(input: CorrectInput): Promise<LineView>;
   /** The effective view of one line now, by canonical id or alias. */
   line(id: ActivityId): Promise<LineView | undefined>; // undefined for unknown and pending lines
@@ -349,6 +361,9 @@ interface SourceContext {
 ```
 
 `authority` is `{ sources: SourceId[]; namespaces: string[] }`, chosen by the composer: the evidence sources this package speaks for and the activity namespaces it owns (a namespace covers its sub-namespaces). A handle can record and correct only activities in its namespaces, citing only its sources (`OutsideAuthority` otherwise), so one package cannot replace another's facts. The composer gives each package its own handle.
+
+Line views include the original hints, allowing a source to detect conflicting
+posting inputs without storing first-arrival state in effective facts.
 
 An evidence source can record and correct what it observed. It cannot post to a cost object except through hints, assign, name, construct, enumerate or route ledgers, mint cost objects, or see funding state. No method holds, limits, chooses or steers.
 
@@ -398,6 +413,9 @@ _Validation._ Property tests: (1) for the same history, reports over cuts that i
 ## 14. Errors
 
 Errors are instances of `AccountingError` with a stable string `code` and structured `details`. Codes in this slice: `InvalidId`, `InvalidDecimal`, `DivisionByZero`, `InvalidInstant`, `ScaleExceeded`, `NegativeQuantity`, `UnknownMeter`, `MeterConflict`, `InvalidActivity`, `InvalidRecord`, `UnknownCostObject`, `UnknownActivity`, `RevisionConflict`, `CorrectionKeyConflict`, `StaleEvidence`, `AssignmentConflict`, `OutsideAuthority`, `IncoherentCut`, `InvalidCut`. `ambiguous` from `record` is a result, not an error.
+
+A guarded record whose existing initial intent fails its predicate throws
+`RejectedIntent` before completing that intent.
 
 ## 15. Delivery order
 

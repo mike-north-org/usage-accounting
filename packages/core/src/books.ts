@@ -45,6 +45,8 @@ export type RecordResult =
 export interface LineView {
   readonly id: ActivityId;
   readonly aliases: readonly ActivityId[];
+  /** Hints that determined the initial posting, retained for source reconciliation. */
+  readonly hints: readonly AttributionHint[];
   readonly facts: ActivityFacts;
   readonly revision: number;
   readonly posting: Posting;
@@ -256,6 +258,7 @@ export function createBooks(options: {
     return {
       id: first.lineId,
       aliases: first.aliases,
+      hints: first.hints,
       facts: latest.facts,
       revision: latest.revision,
       posting: first.posting,
@@ -404,6 +407,7 @@ export function createBooks(options: {
   async function record(
     input: RecordInput,
     scope: readonly string[],
+    acceptIntent?: (facts: ActivityFacts) => boolean,
   ): Promise<RecordResult> {
     activityId(input.id);
     for (const alias of input.aliases ?? []) activityId(alias);
@@ -474,7 +478,16 @@ export function createBooks(options: {
       return { status: 'ambiguous', lineIds: claim.lineIds };
     if (claim.kind === 'outside')
       throw new AccountingError('OutsideAuthority', { lineId: claim.lineId });
-    const result = await complete(parseIndexEntry(claim.line));
+    const claimed = parseIndexEntry(claim.line);
+    if (
+      claim.kind === 'existing' &&
+      acceptIntent &&
+      // Runtime callers must not accept a truthy non-boolean predicate result.
+      // eslint-disable-next-line @typescript-eslint/no-unnecessary-boolean-literal-compare
+      acceptIntent(claimed.intent.facts) !== true
+    )
+      throw new AccountingError('RejectedIntent');
+    const result = await complete(claimed);
     return {
       status: result.appended ? 'created' : 'existing',
       line: requiredView(result.entries),
@@ -733,12 +746,23 @@ export function createBooks(options: {
         version: options.directory.version.bind(options.directory),
       },
       clock: clockFacade,
-      async record(input: RecordInput): Promise<RecordResult> {
+      async record(
+        input: RecordInput,
+        recordOptions?: { acceptIntent: (facts: ActivityFacts) => boolean },
+      ): Promise<RecordResult> {
         input = parseCommand(input, 'record');
         commandShape(input, ['id', 'aliases', 'hints', 'facts']);
         check(input.id, input.facts);
         if (input.aliases !== undefined && !Array.isArray(input.aliases))
           throw new AccountingError('InvalidActivity', { rule: 'aliases' });
+        if (
+          recordOptions &&
+          (typeof recordOptions.acceptIntent !== 'function' ||
+            (input.aliases?.length ?? 0) !== 0)
+        )
+          throw new AccountingError('InvalidActivity', {
+            rule: 'guarded record requires no aliases',
+          });
         for (const alias of (input.aliases ?? []) as readonly ActivityId[])
           if (!allowed(activityId(alias)))
             throw new AccountingError('OutsideAuthority');
@@ -768,7 +792,7 @@ export function createBooks(options: {
             at: instant(hint.at),
           })),
         });
-        return record(input, authority.namespaces);
+        return record(input, authority.namespaces, recordOptions?.acceptIntent);
       },
       async correct(input: CorrectInput): Promise<LineView> {
         input = parseCommand(input, 'correct');

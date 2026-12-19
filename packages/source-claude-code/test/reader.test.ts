@@ -32,7 +32,11 @@ it('counts skipped lines and submits each observation', async () => {
     .mockImplementation((input: import('@usage-accounting/core').RecordInput) =>
       Promise.resolve({
         status: 'created',
-        line: { facts: input.facts, aliases: input.aliases },
+        line: {
+          facts: input.facts,
+          aliases: input.aliases,
+          hints: input.hints,
+        },
       }),
     );
   const source = {

@@ -9,6 +9,7 @@ import {
 import type {
   MeterRegistry,
   MeterId,
+  ActivityFacts,
   RecordInput,
   SourceContext,
 } from '@usage-accounting/core';
@@ -137,47 +138,82 @@ function evidenceRef(order: ObservationOrder): string {
 }
 
 /** Recover reader-owned comparison data from an effective core line. */
-function readEvidence(ref: string): ObservationOrder {
-  const data = JSON.parse(ref) as {
-    version: number;
-    uuid: string;
-    complete: boolean;
-    output: number;
-    total: string;
-    measurementKey?: string;
-    factKey?: string;
-  };
-  if (data.version !== 1)
-    throw new Error('Unsupported observation evidence version');
-  if (
-    !identifier(data.uuid) ||
-    typeof data.complete !== 'boolean' ||
-    !Number.isSafeInteger(data.output) ||
-    data.output < 0 ||
-    typeof data.total !== 'string' ||
-    !/^(?:0|[1-9][0-9]{0,31})$/.test(data.total) ||
-    typeof data.measurementKey !== 'string' ||
-    typeof data.factKey !== 'string'
-  )
-    throw new Error('Malformed observation evidence');
-  return {
-    uuid: data.uuid,
-    complete: data.complete,
-    output: data.output,
-    total: BigInt(data.total),
-    measurementKey: data.measurementKey,
-    factKey: data.factKey,
-  };
-}
-
-/** Unknown evidence cannot be reconciled by this version of the reader. */
-function supportsEvidence(ref: string | undefined): boolean {
-  if (ref === undefined) return false;
+function readEvidence(facts: ActivityFacts): ObservationOrder | undefined {
   try {
-    readEvidence(ref);
-    return true;
+    const ref = facts.evidence[0]?.ref;
+    if (
+      !ref ||
+      facts.evidence[0]?.source !== sourceId('claude-code:session-log')
+    )
+      return undefined;
+    const data = JSON.parse(ref) as {
+      version: number;
+      uuid: string;
+      complete: boolean;
+      output: number;
+      total: string;
+      measurementKey?: string;
+      factKey?: string;
+    };
+    if (data.version !== 1) return undefined;
+    if (
+      !identifier(data.uuid) ||
+      typeof data.complete !== 'boolean' ||
+      !Number.isSafeInteger(data.output) ||
+      data.output < 0 ||
+      typeof data.total !== 'string' ||
+      !/^(?:0|[1-9][0-9]{0,31})$/.test(data.total) ||
+      typeof data.measurementKey !== 'string' ||
+      typeof data.factKey !== 'string'
+    )
+      return undefined;
+    const baseMeters = [
+      names.input,
+      names.output,
+      names.cacheRead,
+      names.cacheWrite,
+    ];
+    const values = baseMeters.map((meter) =>
+      facts.measurements
+        .find((quantity) => quantity.meter === meter)
+        ?.value.toString(),
+    );
+    if (
+      values.some(
+        (value) => value === undefined || !/^(?:0|[1-9][0-9]*)$/.test(value),
+      )
+    )
+      return undefined;
+    const [input, output, cacheRead, cacheWrite] = values as [
+      string,
+      string,
+      string,
+      string,
+    ];
+    if (
+      data.measurementKey !== measurementKey(facts.measurements) ||
+      data.factKey !== JSON.stringify([facts.occurredAt, facts.dimensions]) ||
+      BigInt(data.output) !== BigInt(output) ||
+      BigInt(data.total) !==
+        BigInt(input) +
+          BigInt(output) +
+          BigInt(cacheRead) +
+          BigInt(cacheWrite) ||
+      facts.evidenceRank !== (data.complete ? 1 : 0)
+    )
+      return undefined;
+    const order: ObservationOrder = {
+      uuid: data.uuid,
+      complete: data.complete,
+      output: data.output,
+      total: BigInt(data.total),
+      measurementKey: data.measurementKey,
+      factKey: data.factKey,
+    };
+    if (evidenceRef(order) !== ref) return undefined;
+    return order;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -245,7 +281,7 @@ export async function readLines(
       continue;
     }
     const existing = await source.line(parsed.input.id);
-    if (existing && !supportsEvidence(existing.facts.evidence[0]?.ref)) {
+    if (existing && !readEvidence(existing.facts)) {
       result.skipped['unsupported-evidence'] =
         (result.skipped['unsupported-evidence'] ?? 0) + 1;
       continue;
@@ -258,7 +294,7 @@ export async function readLines(
         parsed.input.facts.dimensions,
       ]),
     };
-    const fingerprint = postingAlias(parsed.input.id, parsed.input.hints);
+    const fingerprint = hintFingerprint(parsed.input.hints);
     const facts = {
       ...parsed.input.facts,
       evidenceRank: parsed.order.complete ? 1 : 0,
@@ -269,16 +305,34 @@ export async function readLines(
         },
       ],
     };
-    const outcome = await source.record({ ...parsed.input, facts });
+    let outcome: Awaited<ReturnType<RecordSink['record']>>;
+    try {
+      outcome = await source.record(
+        { id: parsed.input.id, hints: parsed.input.hints, facts },
+        { acceptIntent: (intent) => !!readEvidence(intent) },
+      );
+    } catch (error) {
+      if (
+        !(error instanceof AccountingError) ||
+        error.code !== 'RejectedIntent'
+      )
+        throw error;
+      result.skipped['unsupported-evidence'] =
+        (result.skipped['unsupported-evidence'] ?? 0) + 1;
+      continue;
+    }
     if (outcome.status === 'ambiguous')
       throw new Error('Ambiguous activity identity');
     let current = outcome.line;
     let conflictCounted = false;
     for (;;) {
-      const ref = current.facts.evidence[0]?.ref;
-      if (!ref) throw new Error('Missing observation evidence');
-      const previous = readEvidence(ref);
-      if (!current.aliases.includes(fingerprint) && !conflictCounted) {
+      const previous = readEvidence(current.facts);
+      if (!previous) {
+        result.skipped['unsupported-evidence'] =
+          (result.skipped['unsupported-evidence'] ?? 0) + 1;
+        break;
+      }
+      if (hintFingerprint(current.hints) !== fingerprint && !conflictCounted) {
         result.conflictingHints++;
         if (!result.conflictingActivities.includes(current.id))
           result.conflictingActivities.push(current.id);

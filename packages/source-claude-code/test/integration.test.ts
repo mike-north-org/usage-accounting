@@ -4,6 +4,7 @@ import fc from 'fast-check';
 import {
   createBooks,
   Decimal,
+  AccountingError,
   activityId,
   costObjectId,
   instant,
@@ -44,9 +45,10 @@ function fixture() {
   registerMeters(meters);
   const ledger = new MemoryLedger(ledgerId('ledger-a'));
   const directory = new MemoryCostObjectDirectory();
+  const index = new MemoryIdentityIndex();
   const books = createBooks({
     ledgers: [ledger],
-    index: new MemoryIdentityIndex(),
+    index,
     directory,
     routes: { entries: [], default: ledger.id },
     meters,
@@ -55,6 +57,7 @@ function fixture() {
   return {
     books,
     ledger,
+    index,
     directory,
     source: books.source({
       sources: [sourceId('claude-code:session-log')],
@@ -146,6 +149,228 @@ it.each(['{"version":99}', '{"version":1}'])(
   },
 );
 
+// sources.md: a plausible version-1 envelope must agree with the stored measurements.
+it('skips a noncanonical evidence tuple and continues', async () => {
+  const { source } = fixture();
+  const parsed = parseLine(line(1));
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  const ref = parsed.input.facts.evidence[0]?.ref;
+  if (!ref) throw new Error('expected evidence');
+  const corrupted = ref.replace(
+    /"measurementKey":"(?:\\.|[^"\\])*"/,
+    '"measurementKey":"invalid-tuple"',
+  );
+  expect(corrupted).not.toBe(ref);
+  await source.record({
+    ...parsed.input,
+    facts: {
+      ...parsed.input.facts,
+      evidence: [
+        { source: sourceId('claude-code:session-log'), ref: corrupted },
+      ],
+    },
+  });
+  const result = await readLines([line(1), line(2)], source);
+  expect(result).toMatchObject({
+    recorded: 1,
+    skipped: { 'unsupported-evidence': 1 },
+  });
+});
+
+// sources.md: version-1 comparison fields must match the effective facts.
+it.each([
+  ['output', 999],
+  ['total', '999'],
+  ['factKey', 'invalid'],
+])('skips evidence with inconsistent %s', async (key, value) => {
+  const { source } = fixture();
+  const parsed = parseLine(line(1));
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  const ref = parsed.input.facts.evidence[0]?.ref;
+  if (!ref) throw new Error('expected evidence');
+  const data = JSON.parse(ref) as Record<string, unknown>;
+  data[key] = value;
+  await source.record({
+    ...parsed.input,
+    facts: {
+      ...parsed.input.facts,
+      evidence: [
+        {
+          source: sourceId('claude-code:session-log'),
+          ref: JSON.stringify(data),
+        },
+      ],
+    },
+  });
+  expect(await readLines([line(1), line(2)], source)).toMatchObject({
+    recorded: 1,
+    skipped: { 'unsupported-evidence': 1 },
+  });
+});
+
+// sources.md: versioned evidence must use the canonical envelope as well as valid field types.
+it('skips a noncanonical version-one envelope', async () => {
+  const { source } = fixture();
+  const parsed = parseLine(line(1));
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  const ref = parsed.input.facts.evidence[0]?.ref;
+  if (!ref) throw new Error('expected evidence');
+  const noncanonical = ref.replace('{"version":1,', '{ "version":1,');
+  await source.record({
+    ...parsed.input,
+    facts: {
+      ...parsed.input.facts,
+      evidence: [
+        { source: sourceId('claude-code:session-log'), ref: noncanonical },
+      ],
+    },
+  });
+  expect(await readLines([line(1), line(2)], source)).toMatchObject({
+    recorded: 1,
+    skipped: { 'unsupported-evidence': 1 },
+  });
+});
+
+// core.md 5.3: pending intents become visible only after recovery by record.
+it('skips unsupported pending evidence and continues to later rows', async () => {
+  const { source, ledger } = fixture();
+  const parsed = parseLine(line(1));
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  const append = ledger.appendIfAbsent.bind(ledger);
+  vi.spyOn(ledger, 'appendIfAbsent')
+    .mockRejectedValueOnce(new Error('append failed'))
+    .mockImplementation(append);
+  await expect(
+    source.record({
+      ...parsed.input,
+      facts: {
+        ...parsed.input.facts,
+        evidence: [
+          {
+            source: sourceId('claude-code:session-log'),
+            ref: '{"version":99}',
+          },
+        ],
+      },
+    }),
+  ).rejects.toThrow('append failed');
+  const result = await readLines([line(1), line(2)], source);
+  expect(result).toMatchObject({
+    recorded: 1,
+    skipped: { 'unsupported-evidence': 1 },
+  });
+  expect(await source.line(activityId('claude-code:message-2'))).toBeDefined();
+  expect(
+    await source.line(activityId('claude-code:message-1')),
+  ).toBeUndefined();
+});
+
+// sources.md: revision retries must use the same evidence validation as preflight.
+it('skips unsupported evidence discovered after a revision conflict', async () => {
+  const { source } = fixture();
+  const base = line(1);
+  await readLines([base], source);
+  const current = await source.line(activityId('claude-code:message-1'));
+  if (!current) throw new Error('expected line');
+  let injected = false;
+  const sink = {
+    ...source,
+    correct: async (input: Parameters<typeof source.correct>[0]) => {
+      if (!injected) {
+        injected = true;
+        await source.correct({
+          lineId: current.id,
+          revision: 1,
+          correctionKey: 'foreign-1',
+          facts: {
+            ...current.facts,
+            evidence: [
+              {
+                source: sourceId('claude-code:session-log'),
+                ref: '{"version":99}',
+              },
+            ],
+          },
+        });
+        throw new AccountingError('RevisionConflict', {});
+      }
+      return source.correct(input);
+    },
+  };
+  const higher = base.replace('"output_tokens":3', '"output_tokens":7');
+  expect(await readLines([higher, line(2)], sink)).toMatchObject({
+    recorded: 1,
+    skipped: { 'unsupported-evidence': 1 },
+  });
+});
+
+// core.md 5.3: guarded recording cannot attach aliases before checking an intent.
+it('rejects guarded record calls containing aliases before claiming', async () => {
+  const { source, index } = fixture();
+  const parsed = parseLine(line(1));
+  if (parsed.kind !== 'record') throw new Error('expected record');
+  await expect(
+    source.record(parsed.input, { acceptIntent: () => true }),
+  ).rejects.toMatchObject({ code: 'InvalidActivity' });
+  expect(await index.lookup(parsed.input.id)).toBeUndefined();
+});
+
+// core.md 5.3: another writer can claim after preflight but before record.
+it('skips an unsupported claim appearing after preflight without attaching the new alias', async () => {
+  const { source, index } = fixture();
+  const original = parseLine(line(1));
+  const changed = parseLine(
+    line(1).replace(
+      '"type":"assistant"',
+      '"type":"assistant","gitBranch":"branch-a"',
+    ),
+  );
+  if (original.kind !== 'record' || changed.kind !== 'record')
+    throw new Error('expected records');
+  let injected = false;
+  const sink = {
+    ...source,
+    record: async (
+      input: Parameters<typeof source.record>[0],
+      options?: Parameters<typeof source.record>[1],
+    ) => {
+      if (!injected && input.id === original.input.id) {
+        injected = true;
+        await source.record({
+          ...original.input,
+          facts: {
+            ...original.input.facts,
+            evidence: [
+              {
+                source: sourceId('claude-code:session-log'),
+                ref: '{"version":99}',
+              },
+            ],
+          },
+        });
+      }
+      return source.record(input, options);
+    },
+  };
+  const result = await readLines(
+    [
+      line(1).replace(
+        '"type":"assistant"',
+        '"type":"assistant","gitBranch":"branch-a"',
+      ),
+      line(2),
+    ],
+    sink,
+  );
+  expect(result).toMatchObject({
+    recorded: 1,
+    skipped: { 'unsupported-evidence': 1 },
+  });
+  const alias = changed.input.aliases?.[0];
+  if (!alias) throw new Error('expected alias');
+  expect(await index.lookup(alias)).toBeUndefined();
+});
+
 // core.md 5.3: completing a pending claim may return the prior intent as created.
 it('corrects a recovered pending intent with the incoming better observation', async () => {
   const { ledger, source } = fixture();
@@ -217,8 +442,14 @@ it('persists composer-priced facts for creation and correction', async () => {
   };
   const sink = {
     ...source,
-    record: (input: Parameters<typeof source.record>[0]) =>
-      source.record({ ...input, facts: { ...input.facts, cost: price } }),
+    record: (
+      input: Parameters<typeof source.record>[0],
+      options?: Parameters<typeof source.record>[1],
+    ) =>
+      source.record(
+        { ...input, facts: { ...input.facts, cost: price } },
+        options,
+      ),
     correct: (input: Parameters<typeof source.correct>[0]) =>
       source.correct({ ...input, facts: { ...input.facts, cost: price } }),
   };
