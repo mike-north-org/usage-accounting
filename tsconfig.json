@@ -10,6 +10,7 @@
     "scripts/**/*.ts",
     "scripts/**/*.mjs",
     "packages/**/*.ts",
+    "packages/**/*.mjs",
     "vitest.config.ts"
   ]
 }

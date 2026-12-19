@@ -170,6 +170,7 @@ it('does not propagate extra measurement or draw fields into reports', async () 
       {
         id: activityId('source-a:one'),
         aliases: [],
+        hints: [],
         facts,
         revision: 0,
         posting: { kind: 'cost-object', id: target },

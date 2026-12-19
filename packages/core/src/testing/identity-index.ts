@@ -84,7 +84,9 @@ export class MemoryIdentityIndex implements IdentityIndexPort {
       )
     )
       return { kind: 'outside', lineId: mapping.lineId };
-    for (const key of keys) this.mappings.set(key, mapping);
+    for (const key of keys) {
+      if (!this.mappings.has(key)) this.mappings.set(key, mapping);
+    }
     return {
       kind: existing.size ? 'existing' : 'claimed',
       line: copy(mapping),
