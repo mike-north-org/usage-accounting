@@ -1,0 +1,10 @@
+{
+  "total_count": 1,
+  "workflow_runs": [
+    {
+      "id": 101,
+      "run_attempt": 2,
+      "pull_requests": [{ "number": 4 }]
+    }
+  ]
+}
