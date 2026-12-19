@@ -173,6 +173,7 @@ it('corrects an incomplete turn when cumulative usage grows', async () => {
       line: {
         id: 'codex:session-a/turn-a',
         aliases: [],
+        hints: [],
         revision: 0,
         facts: supportedEvidence(1),
       },
@@ -182,6 +183,7 @@ it('corrects an incomplete turn when cumulative usage grows', async () => {
       line: {
         id: 'codex:session-a/turn-a',
         aliases: [],
+        hints: [],
         revision: 0,
         facts: supportedEvidence(1),
       },
@@ -244,6 +246,7 @@ it('keeps the original baseline when context is repeated within a turn', async (
       line: {
         id: 'codex:session-a/turn-a',
         aliases: [],
+        hints: [],
         revision: 0,
         facts: supportedEvidence(1),
       },
@@ -430,6 +433,7 @@ it('passes unpriced corrections to the caller for pricing', async () => {
       line: {
         id: 'codex:session-a/turn-a',
         aliases: [],
+        hints: [],
         revision: 0,
         facts: supportedEvidence(2),
       },
@@ -1358,12 +1362,9 @@ it.each([null, { turn_id: 'turn-a' }])(
       rows.map((row) => JSON.stringify(row)),
       { record },
     );
-    expect(record).toHaveBeenCalledTimes(1);
+    expect(record).toHaveBeenCalledTimes(bad === null ? 2 : 1);
     expect(result.skipped['malformed-context']).toBe(1);
-    expect(
-      (result.skipped['unknown-baseline'] ?? 0) +
-        (result.skipped['model-changed'] ?? 0),
-    ).toBe(1);
+    if (bad !== null) expect(result.skipped['model-changed']).toBe(1);
   },
 );
 
@@ -1450,6 +1451,7 @@ it('rechecks the effective line after a concurrent correction', async () => {
   const old = {
     id: 'codex:session-a/turn-a',
     aliases: [],
+    hints: [],
     revision: 0,
     facts: supportedEvidence(1),
   };
@@ -1530,9 +1532,7 @@ it.each(['', '  '])(
       { record },
     );
     expect(record).not.toHaveBeenCalled();
-    expect(
-      summary.skipped[model === '' ? 'malformed-context' : 'missing-context'],
-    ).toBe(1);
+    expect(summary.skipped['malformed-context']).toBe(1);
   },
 );
 

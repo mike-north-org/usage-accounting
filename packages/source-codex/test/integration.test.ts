@@ -120,6 +120,177 @@ it('does not resubmit an already processed overlapping ordinal', async () => {
   expect(record).toHaveBeenCalledTimes(2);
 });
 
+it('rejects an entire conflicting fragment in either order without retaining its new row', async () => {
+  for (const reverse of [false, true]) {
+    const f = booksFixture();
+    const reader = createStreamReader('stream-a', f.source);
+    await reader.read([...header, event(2, 10)]);
+    const added = event(3, 20);
+    const conflict = event(2, 11);
+    await expect(
+      reader.read(reverse ? [conflict, added] : [added, conflict]),
+    ).rejects.toThrow('Conflicting fragment ordinal');
+    await reader.read([]);
+    expect(
+      (
+        await f.source.line(activityId('codex:session-a/turn-a'))
+      )?.facts.measurements[0]?.value.toString(),
+    ).toBe('10');
+  }
+});
+
+it('accepts a differently formatted equivalent overlap and counts only new rows', async () => {
+  const f = booksFixture();
+  const reader = createStreamReader('stream-a', f.source);
+  const first = await reader.read([...header, event(2, 10)]);
+  expect(first).toMatchObject({
+    recorded: 1,
+    superseded: 0,
+    skipped: { 'context-record': 2 },
+  });
+  const context = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 3,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-b', model: 'model-a' },
+  });
+  const second = await reader.read([' ' + event(2, 10), context, event(4, 25)]);
+  expect(second).toMatchObject({
+    recorded: 1,
+    superseded: 0,
+    skipped: { 'context-record': 1 },
+  });
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-b'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+});
+
+it('does not accept a lossy fractional counter as an equivalent overlapping row', async () => {
+  const f = booksFixture();
+  const reader = createStreamReader('stream-a', f.source);
+  await reader.read([...header, event(2, 1)]);
+  const fractional = event(2, 1).replace(
+    '"input_tokens":1',
+    '"input_tokens":1.00000000000000001',
+  );
+  const result = await reader.read([fractional]);
+  expect(result.skipped['malformed-record']).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('1');
+});
+
+it('uses percent-encoded colons for native session and turn identifiers', async () => {
+  const f = booksFixture();
+  const rows = [
+    JSON.stringify({
+      type: 'session_meta',
+      ordinal: 0,
+      payload: { id: 'session:a', model_provider: 'vendor-a' },
+    }),
+    JSON.stringify({
+      type: 'turn_context',
+      ordinal: 1,
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn:b', model: 'model-a' },
+    }),
+    event(2, 10),
+  ];
+  await readLines(rows, f.source);
+  expect(
+    (
+      await f.source.line(activityId('codex:session%3Aa/turn%3Ab'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('10');
+});
+
+it('ignores unrelated numeric fields and recovers after an invalid usage snapshot', async () => {
+  const f = booksFixture();
+  const future = JSON.stringify({
+    type: 'future',
+    ordinal: 3,
+    payload: { ordinal: 0.5, input_tokens: 0.5 },
+  });
+  const invalid = event(4, 11).replace(
+    '"input_tokens":11',
+    '"input_tokens":1.00000000000000001',
+  );
+  const rows = [...header, event(2, 10), future, invalid, event(5, 15)];
+  const result = await readLines(rows, f.source);
+  expect(result.skipped['unsupported-type']).toBe(1);
+  expect(result.skipped['malformed-record']).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+});
+
+it('keeps whole and fragmented ingestion equal around malformed JSON', async () => {
+  const rows = [
+    ...header,
+    event(2, 10),
+    '{',
+    JSON.stringify({
+      type: 'turn_context',
+      ordinal: 3,
+      timestamp: '2024-01-01T00:00:00Z',
+      payload: { turn_id: 'turn-b', model: 'model-a' },
+    }),
+    event(4, 25),
+  ];
+  const a = booksFixture();
+  const b = booksFixture();
+  const whole = await readLines(rows, a.source);
+  const stream = createStreamReader('stream-a', b.source);
+  const fragment = await stream.read(rows);
+  expect(whole.skipped['malformed-json']).toBe(1);
+  expect(fragment.skipped['malformed-json']).toBe(1);
+  const asOf = instant('2024-01-01T01:00:00Z');
+  expect(await a.books.report(await a.books.cut(), { asOf })).toEqual(
+    await b.books.report(await b.books.cut(), { asOf }),
+  );
+  expect(
+    (
+      await a.source.line(activityId('codex:session-a/turn-b'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+});
+
+it.each([
+  { turn_id: '  ', model: 'model-a', timestamp: '2024-01-01T00:00:00Z' },
+  { turn_id: 'turn-a', model: '  ', timestamp: '2024-01-01T00:00:00Z' },
+  { turn_id: 'turn-a', model: 'model-a', timestamp: 'invalid' },
+])('does not rebase a turn after invalid context metadata', async (bad) => {
+  const f = booksFixture();
+  const badContext = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 3,
+    timestamp: bad.timestamp,
+    payload: { turn_id: bad.turn_id, model: bad.model },
+  });
+  const goodContext = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 4,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-a', model: 'model-a' },
+  });
+  const result = await readLines(
+    [...header, event(2, 10), badContext, goodContext, event(5, 15)],
+    f.source,
+  );
+  expect(result.skipped['malformed-context']).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+});
+
 it('counts malformed fragment records while retaining valid fragments', async () => {
   const f = booksFixture();
   const reader = createStreamReader('stream-a', f.source);
@@ -322,6 +493,55 @@ it('names conflicting metadata while preserving the first destination', async ()
   expect(lineB?.facts.measurements[0]?.value.toString()).toBe('10');
 });
 
+it('converges complete effective facts despite conflicting first posting hints', async () => {
+  const a = booksFixture();
+  const b = booksFixture();
+  const alternate = JSON.stringify({
+    type: 'session_meta',
+    ordinal: 0,
+    payload: {
+      id: 'session-a',
+      model_provider: 'vendor-a',
+      cwd: '/work/project-a',
+    },
+  });
+  const low = [...header, event(2, 10)];
+  const high = [alternate, header[1] as string, event(2, 20)];
+  await readLines(low, a.source);
+  await readLines(high, a.source);
+  await readLines(high, b.source);
+  await readLines(low, b.source);
+  const first = await a.source.line(activityId('codex:session-a/turn-a'));
+  const second = await b.source.line(activityId('codex:session-a/turn-a'));
+  expect(first?.destination).toEqual({ kind: 'suspense' });
+  expect(second?.destination).toEqual({ kind: 'suspense' });
+  expect(first?.facts).toEqual(second?.facts);
+  expect(first?.facts.measurements[0]?.value.toString()).toBe('20');
+});
+
+it('converges evidence when equal-count copies have different posting inputs', async () => {
+  const a = booksFixture();
+  const b = booksFixture();
+  const alternate = JSON.stringify({
+    type: 'session_meta',
+    ordinal: 0,
+    payload: {
+      id: 'session-a',
+      model_provider: 'vendor-a',
+      cwd: '/work/project-a',
+    },
+  });
+  const first = [...header, event(2, 10)];
+  const second = [alternate, header[1] as string, event(2, 10)];
+  await readLines(first, a.source);
+  await readLines(second, a.source);
+  await readLines(second, b.source);
+  await readLines(first, b.source);
+  expect(
+    (await a.source.line(activityId('codex:session-a/turn-a')))?.facts,
+  ).toEqual((await b.source.line(activityId('codex:session-a/turn-a')))?.facts);
+});
+
 it('reports per-turn deltas once for distinct turns and a rollout replay', async () => {
   const fixture = booksFixture();
   const context = (ordinal: number, id: string) =>
@@ -383,6 +603,46 @@ it('reports per-turn deltas once for distinct turns and a rollout replay', async
     'model-usage:output-tokens': '10',
     'model-usage:reasoning-output-tokens': '3',
   });
+});
+
+it('does not price cache writes against an unobserved predecessor counter', async () => {
+  const f = booksFixture();
+  const context = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 3,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-b', model: 'model-a' },
+  });
+  const usage = JSON.stringify({
+    type: 'event_msg',
+    ordinal: 4,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: {
+          input_tokens: 25,
+          cached_input_tokens: 0,
+          cache_write_input_tokens: 4,
+          output_tokens: 0,
+          reasoning_output_tokens: 0,
+        },
+      },
+    },
+  });
+  const result = await readLines(
+    [...header, event(2, 10), context, usage],
+    f.source,
+  );
+  expect(result.skipped['unknown-cache-baseline']).toBe(1);
+  expect(
+    await f.source.line(activityId('codex:session-a/turn-b')),
+  ).toBeUndefined();
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('10');
 });
 
 it('skips unsupported stored evidence without attaching aliases and continues to later turns', async () => {

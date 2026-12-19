@@ -217,10 +217,12 @@ and emitted as the **Proposed, pending confirmation** shared meter
 The provisional canonical namespace is `codex`; the local part is
 `<session-id>/<turn-id>`, with each component a bounded ASCII identifier of at
 most 128 characters matching `[A-Za-z0-9][A-Za-z0-9._:-]*`. Literal slashes and
-percent signs are not permitted in either component. The evidence source is `codex:session-log`.
+percent signs are not permitted in either component; colons are percent-encoded
+as `%3A` before concatenation. The evidence source is `codex:session-log`.
 Its versioned JSON reference records the activity ID, observation ordinal, and
-a fingerprint of the first posting inputs; unsupported references are skipped
-before a write. An observation without both native
+a fingerprint of the winning observation's posting inputs; unsupported references
+are skipped before a write. The immutable original hints remain on the line and
+are used to detect conflicts. An observation without both native
 identifiers is skipped; the ordinal is used as a completeness rank and never as
 the activity identity. The association between token counts and the latest turn
 context is an interpretation of the observed format, not a documented guarantee.

@@ -1,6 +1,7 @@
 /** Read Codex rollout evidence without retaining transcript content. */
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -38,6 +39,7 @@ export function createStreamReader(streamKey: string, source: RecordSink) {
   if (!identifier(streamKey)) throw new TypeError('Invalid stream key');
   const records = new Map<number, string>();
   let processed = -1;
+  let parserState = createParserState();
   let pending: Promise<unknown> = Promise.resolve();
   return {
     /** Supply another fragment; missing earlier ordinals remain buffered. */
@@ -46,21 +48,32 @@ export function createStreamReader(streamKey: string, source: RecordSink) {
     ): Promise<ReadSummary> {
       const operation = pending.then(async () => {
         const fragmentSkipped: Record<string, number> = {};
+        const staged = new Map<number, string>();
         for await (const line of lines) {
           let ordinal: number | undefined;
-          let invalid = false;
+          const invalidNumbers = new WeakMap<object, Set<string>>();
           let value: unknown;
           try {
             value = JSON.parse(
               line,
-              (key: string, item: unknown, context?: { source?: string }) => {
+              function (
+                this: object,
+                key: string,
+                item: unknown,
+                context?: { source?: string },
+              ) {
                 if (
-                  key === 'ordinal' &&
+                  (key === 'ordinal' ||
+                    fields.some((field) => field === key)) &&
                   typeof item === 'number' &&
                   (typeof context?.source !== 'string' ||
-                    !/^(?:0|[1-9][0-9]*)$/.test(context.source))
+                    !/^(?:0|[1-9][0-9]*)$/.test(context.source) ||
+                    !Number.isSafeInteger(item))
                 )
-                  invalid = true;
+                  invalidNumbers.set(
+                    this,
+                    new Set([...(invalidNumbers.get(this) ?? []), key]),
+                  );
                 return item;
               },
             );
@@ -76,18 +89,36 @@ export function createStreamReader(streamKey: string, source: RecordSink) {
             row.ordinal >= 0
           )
             ordinal = row.ordinal;
-          // The reviver checks the original ordinal token during JSON parsing.
-          // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-          if (invalid || ordinal === undefined) {
+          if (
+            (row && invalidNumbers.get(row)?.has('ordinal')) ||
+            ordinal === undefined
+          ) {
             fragmentSkipped['malformed-record'] =
               (fragmentSkipped['malformed-record'] ?? 0) + 1;
             continue;
           }
-          const previous = records.get(ordinal);
-          if (previous !== undefined && previous !== line)
+          const payload = obj(row?.payload);
+          const usage =
+            row?.type === 'event_msg' && payload?.type === 'token_count'
+              ? obj(obj(payload.info)?.total_token_usage)
+              : undefined;
+          const invalidUsage =
+            usage !== undefined &&
+            fields.some((field) => invalidNumbers.get(usage)?.has(field));
+          if (invalidUsage && (records.has(ordinal) || staged.has(ordinal))) {
+            fragmentSkipped['malformed-record'] =
+              (fragmentSkipped['malformed-record'] ?? 0) + 1;
+            continue;
+          }
+          const previous = staged.get(ordinal) ?? records.get(ordinal);
+          if (
+            previous !== undefined &&
+            !isDeepStrictEqual(JSON.parse(previous) as unknown, value)
+          )
             throw new Error('Conflicting fragment ordinal');
-          records.set(ordinal, line);
+          if (previous === undefined) staged.set(ordinal, line);
         }
+        for (const [ordinal, line] of staged) records.set(ordinal, line);
         let end = 0;
         while (records.has(end)) end++;
         if (end - 1 <= processed)
@@ -99,20 +130,11 @@ export function createStreamReader(streamKey: string, source: RecordSink) {
             skipped: fragmentSkipped,
           };
         const prefix: string[] = [];
-        for (let i = 0; i < end; i++) prefix.push(records.get(i) as string);
-        const sink: RecordSink = {
-          line: (id) => source.line(id),
-          correct: (input) => source.correct(input),
-          async record(input) {
-            if (input.facts.evidenceRank > processed)
-              return source.record(input);
-            const existing = await source.line(input.id);
-            if (!existing)
-              throw new Error('Previously recorded activity is unavailable');
-            return { status: 'existing', line: existing };
-          },
-        };
-        const result = await readLines(prefix, sink);
+        for (let i = processed + 1; i < end; i++)
+          prefix.push(records.get(i) as string);
+        const parsed = await readWithState(prefix, source, parserState);
+        const result = parsed.summary;
+        parserState = parsed.state;
         for (const [reason, count] of Object.entries(fragmentSkipped))
           result.skipped[reason] = (result.skipped[reason] ?? 0) + count;
         processed = end - 1;
@@ -141,6 +163,16 @@ function identifier(value: unknown): value is string {
     value.length <= 128 &&
     /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)
   );
+}
+/** Hash immutable posting inputs without copying their values into fact evidence. */
+function hintFingerprint(
+  hints: readonly import('@usage-accounting/core').AttributionHint[],
+): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify(hints.map(({ kind, value, at }) => [kind, value, at])),
+    )
+    .digest('hex');
 }
 /** Project hints are absolute paths with unambiguous identifier segments. */
 function projectPath(value: unknown): value is string {
@@ -270,6 +302,8 @@ export interface ParserState {
   baseline: number[];
   lastKnown: boolean;
   baselineKnown: boolean;
+  lastCacheKnown: boolean;
+  baselineCacheKnown: boolean;
   expectedOrdinal: number | undefined;
 }
 /** Begin interpreting a rollout without retaining any transcript content. */
@@ -283,6 +317,8 @@ export function createParserState(): ParserState {
     baseline: [0, 0, 0, 0, 0],
     lastKnown: true,
     baselineKnown: true,
+    lastCacheKnown: true,
+    baselineCacheKnown: true,
     expectedOrdinal: undefined,
   };
 }
@@ -307,6 +343,8 @@ export function parseLines(
     modelChanged,
     lastKnown,
     baselineKnown,
+    lastCacheKnown,
+    baselineCacheKnown,
     expectedOrdinal,
   } = state;
   let last = [...state.last];
@@ -317,12 +355,17 @@ export function parseLines(
   };
   for (const line of lines) {
     let row: Record<string, unknown> | undefined;
-    let invalidNumber = false;
+    const invalidNumbers = new WeakMap<object, Set<string>>();
     try {
       row = obj(
         JSON.parse(
           line,
-          (key: string, value: unknown, context?: { source?: string }) => {
+          function (
+            this: object,
+            key: string,
+            value: unknown,
+            context?: { source?: string },
+          ) {
             if (
               (key === 'ordinal' || fields.some((field) => field === key)) &&
               typeof value === 'number' &&
@@ -330,26 +373,23 @@ export function parseLines(
                 !/^(?:0|[1-9][0-9]*)$/.test(context.source) ||
                 !Number.isSafeInteger(value))
             )
-              invalidNumber = true;
+              invalidNumbers.set(
+                this,
+                new Set([...(invalidNumbers.get(this) ?? []), key]),
+              );
             return value;
           },
         ) as unknown,
       );
     } catch {
-      lastKnown = false;
       skip('malformed-json');
       continue;
     }
-    // The reviver checks original wire tokens before JavaScript rounds them.
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    if (invalidNumber) {
-      lastKnown = false;
-      baselineKnown = false;
+    if (!row) {
       skip('malformed-record');
       continue;
     }
-    if (!row) {
-      lastKnown = false;
+    if (invalidNumbers.get(row)?.has('ordinal')) {
       skip('malformed-record');
       continue;
     }
@@ -387,26 +427,40 @@ export function parseLines(
       baseline = last;
       lastKnown = row.ordinal === 0;
       baselineKnown = lastKnown;
+      lastCacheKnown = row.ordinal === 0;
+      baselineCacheKnown = lastCacheKnown;
       skip('context-record');
       continue;
     }
     if (row.type === 'turn_context') {
+      let validTime = false;
+      if (typeof row.timestamp === 'string') {
+        try {
+          instant(row.timestamp);
+          validTime = true;
+        } catch {
+          /* Invalid native time cannot establish a turn. */
+        }
+      }
       if (
         !payload ||
         typeof payload.turn_id !== 'string' ||
-        !payload.turn_id ||
+        !payload.turn_id.trim() ||
         typeof payload.model !== 'string' ||
-        !payload.model ||
-        typeof row.timestamp !== 'string'
+        !payload.model.trim() ||
+        !validTime
       ) {
-        lastKnown = false;
-        baselineKnown = false;
         skip('malformed-context');
+        continue;
+      }
+      if (!identifier(payload.turn_id) || !identifier(payload.model)) {
+        skip('unsafe-identifier');
         continue;
       }
       if (payload.turn_id !== turn?.turn_id) {
         baseline = last;
         baselineKnown = lastKnown;
+        baselineCacheKnown = lastCacheKnown;
         turnTime = row.timestamp;
         modelChanged = false;
       } else if (
@@ -442,6 +496,14 @@ export function parseLines(
       skip('unsupported-type');
       continue;
     }
+    const usageObject = obj(obj(payload.info)?.total_token_usage);
+    if (
+      usageObject &&
+      fields.some((field) => invalidNumbers.get(usageObject)?.has(field))
+    ) {
+      skip('malformed-record');
+      continue;
+    }
     if (modelChanged) {
       lastKnown = false;
       skip('model-changed');
@@ -462,6 +524,12 @@ export function parseLines(
     if (!baselineKnown) {
       lastKnown = false;
       skip('unknown-baseline');
+      continue;
+    }
+    const hasCache = usageObject?.cache_write_input_tokens !== undefined;
+    if (hasCache && !baselineCacheKnown) {
+      lastKnown = false;
+      skip('unknown-cache-baseline');
       continue;
     }
     if (typeof session?.id !== 'string' || session.id.length === 0) {
@@ -519,6 +587,7 @@ export function parseLines(
     if (total.every((value, index) => value === baseline[index])) {
       last = total;
       lastKnown = true;
+      lastCacheKnown = hasCache;
       skip('no-usage');
       continue;
     }
@@ -557,11 +626,7 @@ export function parseLines(
       funding: { kind: 'unknown' as const, reason: 'not observed' },
       evidenceRank: row.ordinal,
     };
-    const fingerprint = createHash('sha256')
-      .update(
-        JSON.stringify(hints.map(({ kind, value, at }) => [kind, value, at])),
-      )
-      .digest('hex');
+    const fingerprint = hintFingerprint(hints);
     facts.evidence = [
       {
         source: sourceId('codex:session-log'),
@@ -581,6 +646,7 @@ export function parseLines(
     });
     last = total;
     lastKnown = true;
+    lastCacheKnown = hasCache;
   }
   return {
     state: {
@@ -592,16 +658,19 @@ export function parseLines(
       baseline,
       lastKnown,
       baselineKnown,
+      lastCacheKnown,
+      baselineCacheKnown,
       expectedOrdinal,
     },
     observations,
   };
 }
 /** Interpret ordered evidence and reconcile it through the caller's sink. */
-export async function readLines(
+async function readWithState(
   lines: Iterable<string> | AsyncIterable<string>,
   source: RecordSink,
-): Promise<ReadSummary> {
+  initialState: ParserState,
+): Promise<{ summary: ReadSummary; state: ParserState }> {
   const candidate: unknown = source;
   if (
     !candidate ||
@@ -624,7 +693,7 @@ export async function readLines(
   const skip = (reason: string) => {
     result.skipped[reason] = (result.skipped[reason] ?? 0) + 1;
   };
-  let state = createParserState();
+  let state = initialState;
   for await (const line of lines) {
     const parsed = parseLines([line], state);
     state = parsed.state;
@@ -656,7 +725,10 @@ export async function readLines(
       skip('unsupported-evidence');
       continue;
     }
-    if (previousEvidence && previousEvidence.fingerprint !== fingerprint) {
+    if (
+      previousEvidence &&
+      hintFingerprint(recorded.line.hints) !== fingerprint
+    ) {
       result.conflictingHints++;
       if (!result.conflictingActivities.includes(recorded.line.id))
         result.conflictingActivities.push(recorded.line.id);
@@ -679,10 +751,15 @@ export async function readLines(
           skip('unsupported-evidence');
           break;
         }
+        const factOrder =
+          facts.evidenceRank === current.facts.evidenceRank
+            ? compareFacts(facts, current.facts)
+            : 0;
         if (
           facts.evidenceRank < current.facts.evidenceRank ||
           (facts.evidenceRank === current.facts.evidenceRank &&
-            compareFacts(facts, current.facts) <= 0)
+            (factOrder < 0 ||
+              (factOrder === 0 && fingerprint <= evidence.fingerprint)))
         ) {
           result.superseded++;
           break;
@@ -698,7 +775,7 @@ export async function readLines(
                   version: 1,
                   id,
                   ordinal: facts.evidenceRank,
-                  fingerprint: evidence.fingerprint,
+                  fingerprint,
                 }),
               },
             ],
@@ -724,7 +801,15 @@ export async function readLines(
       }
     }
   }
-  return result;
+  return { summary: result, state };
+}
+
+/** Read one ordered rollout from its beginning. */
+export async function readLines(
+  lines: Iterable<string> | AsyncIterable<string>,
+  source: RecordSink,
+): Promise<ReadSummary> {
+  return (await readWithState(lines, source, createParserState())).summary;
 }
 
 /** Read one caller-selected file and propagate file errors. */
