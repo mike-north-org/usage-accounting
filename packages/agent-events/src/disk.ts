@@ -40,7 +40,13 @@ export async function* eventsFromLines(
       const previous = Object.hasOwn(bucket, outcome.reason)
         ? bucket[outcome.reason]
         : undefined;
-      bucket[outcome.reason] = (previous ?? 0) + 1;
+      // defineProperty never reaches an inherited setter such as __proto__.
+      Object.defineProperty(bucket, outcome.reason, {
+        value: (previous ?? 0) + 1,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
 }

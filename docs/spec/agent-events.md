@@ -50,13 +50,13 @@ Turns of a subagent run inside the parent's turn. Durations therefore overlap, a
 
 ## 4. Content stays out
 
-Events must never carry conversation text, prompts, tool inputs or outputs, file contents or command lines in typed fields. Typed text is restricted so free text cannot pass: ids (event-local parts aside) are ASCII tokens of at most 128 characters, model names may add `/`, `<`, `>`, `[` and `]`, stop reasons are lowercase markers of at most 32 characters, and session `cwd` and `branch` are at most 1024 characters with no control characters. `checkEvent` enforces all of this and returns a fresh copy holding only contract fields.
+Events must never carry conversation text, prompts, tool inputs or outputs, file contents or command lines in typed fields. Typed text is restricted so free text cannot pass: ids (event-local parts aside) are ASCII tokens of at most 128 characters, model names may add `/`, `<`, `>`, `[` and `]`, stop reasons are lowercase markers of at most 32 characters (each parser further accepts only its tool's documented markers), session `cwd` is an absolute path of plain segments (no spaces or quotes), and `branch` is a ref-like name. A parser drops a `cwd` or branch that breaks these rules rather than typing it. `checkEvent` first copies the value to plain JSON data (rejecting non-finite numbers and bigints), then enforces all of this, and returns that copy holding only contract fields.
 
 A producer builds `raw` from the native record with content removed:
 
-- these keys are dropped at any depth: `content`, `text`, `thinking`, `signature`, `toolUseResult`, `summary`, `prompt`, `input`, `output`, `arguments`, `command`, `stdout`, `stderr`, `result`, `message` when its value is a string, and any key starting with `task_description`;
+- these keys are dropped at any depth: `content`, `text`, `thinking`, `signature`, `toolUseResult`, `summary`, `prompt`, `input`, `output`, `arguments`, `command`, `stdout`, `stderr`, `result`, `stop_sequence`, `last_agent_message`, `message` when its value is a string, and any key starting with `task_description`;
 - any remaining string longer than 256 characters is replaced by `{ "$omitted": "long-string", "length": n }`;
-- values nested deeper than 64 levels are replaced by `{ "$omitted": "too-deep" }`.
+- `raw`'s own fields are at depth 1; an object or array at depth 64 is replaced by `{ "$omitted": "too-deep" }`, so nothing is nested deeper.
 
 `checkEvent` rejects an event whose `raw` breaks these rules.
 
@@ -81,10 +81,11 @@ The package root holds the contract only and loads no Node module. Parsers are s
 
 `parseClaudeCodeLine(line)` reads one Claude Code (or Cowork) transcript line.
 
-- The event id is `claude-code:<uuid>/<digest>`, where the digest is the first 16 hex digits of the SHA-256 of the rest of the event.
+- The event id is `claude-code:<uuid>/<digest>`, where the digest is the first 16 hex digits of the SHA-256 of the rest of the event in canonical JSON (object keys sorted by UTF-16 code unit at every level). Member order in the native line therefore never changes the id.
 - Assistant records with `message.usage` give a `model-response` event. Required: `uuid`, `timestamp`, session id (`sessionId`, or `session_id`), `message.id`, `message.model` and the four base token counts. A `null` `cache_creation`, `server_tool_use` or `output_tokens_details` means the breakdown is absent.
 - System records with subtype `turn_duration` and an integer `durationMs` give a `turn-duration` event whose turn id is the record's `uuid`.
-- A count must be written as a plain integer literal. `1.0`, `1e0` or a literal that rounds to an integer are not counts.
+- A count must be written as a plain integer literal. `1.0`, `1e0` or a literal that rounds to an integer are not counts. Other numbers stay in `raw` as parsed. A line too deeply nested for per-member checks is read whole; its counts are then accepted only if the line has no fractional or exponent number anywhere.
+- Stop reasons are limited to those the Messages API documents: `end_turn`, `max_tokens`, `stop_sequence`, `tool_use`, `pause_turn`, `refusal` and `model_context_window_exceeded`.
 - Claude Code subagent records share their parent's session id and set `isSidechain`, so the parser reports `response.sidechain` and never sets `session.parentId`.
 - Unknown fields do not make a record unreadable. Known fields are typed; everything else stays in `raw`.
 - Other record types are `ignored` by type. Records that are not JSON objects, or lack a required field, are `skipped` by reason.

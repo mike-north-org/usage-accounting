@@ -131,15 +131,51 @@ export function isStopReason(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(value);
 }
 
-/** Session text fields: bounded, without control characters. */
-function isPlain(value: unknown): value is string {
+/** An absolute path made of unambiguous segments: no spaces, quotes or free text. */
+export function isProjectPath(value: unknown): value is string {
+  if (
+    typeof value !== 'string' ||
+    value.length > 1024 ||
+    !value.startsWith('/')
+  )
+    return false;
+  const segments = value.slice(1).split('/');
+  if (segments.at(-1) === '') segments.pop();
+  return (
+    segments.length > 0 &&
+    segments.every((segment) => /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(segment))
+  );
+}
+
+/** A bounded ref-like branch name, without Git's reserved sequences. */
+export function isBranchName(value: unknown): value is string {
   return (
     typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= 1024 &&
-    // eslint-disable-next-line no-control-regex
-    !/[\u0000-\u001f\u007f]/.test(value)
+    value.length <= 255 &&
+    /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(value) &&
+    !value.includes('..') &&
+    !value.includes('//') &&
+    !value.endsWith('/') &&
+    !value.endsWith('.') &&
+    !value
+      .split('/')
+      .some((part) => part.startsWith('.') || part.endsWith('.lock'))
   );
+}
+
+/** JSON with object keys sorted by code unit at every level: one encoding per value. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, member: unknown) => {
+    const object = asObject(member);
+    if (!object) return member;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(object).sort())
+      Object.defineProperty(sorted, key, {
+        value: object[key],
+        enumerable: true,
+      });
+    return sorted;
+  });
 }
 
 /** Canonical UTC instant with exactly three fractional digits, or undefined. */
@@ -157,19 +193,45 @@ export function canonicalInstant(value: unknown): string | undefined {
     : undefined;
 }
 
-/** JSON data that raw may hold: no content keys, no long strings, bounded depth. */
+function isDepthMarker(value: unknown): boolean {
+  const object = asObject(value);
+  return (
+    !!object &&
+    Object.keys(object).length === 1 &&
+    object.$omitted === 'too-deep'
+  );
+}
+
+/**
+ * JSON data that raw may hold: no content keys, no long strings. Raw's own
+ * fields are at depth 1; an object or array at depth MAX_RAW_DEPTH must be
+ * the omission marker.
+ */
 function isRawValue(value: unknown, depth: number): boolean {
   if (value === null || typeof value === 'boolean') return true;
   if (typeof value === 'string') return value.length <= MAX_RAW_STRING;
   if (typeof value === 'number') return Number.isFinite(value);
-  if (depth > MAX_RAW_DEPTH) return false;
+  if (depth >= MAX_RAW_DEPTH) return isDepthMarker(value);
   if (Array.isArray(value)) return value.every((v) => isRawValue(v, depth + 1));
   const object = asObject(value);
-  if (!object || Object.getPrototypeOf(object) !== Object.prototype)
-    return false;
+  if (!object) return false;
   return Object.entries(object).every(
     ([key, v]) => !isContentKey(key, v) && isRawValue(v, depth + 1),
   );
+}
+
+/** A plain-data copy: getters run once, non-index array members drop, and non-finite numbers or bigints fail. */
+function snapshot(value: unknown): unknown {
+  try {
+    const text = JSON.stringify(value, (_key, member: unknown) => {
+      if (typeof member === 'number' && !Number.isFinite(member))
+        throw new TypeError('not JSON');
+      return member;
+    });
+    return JSON.parse(text) as unknown;
+  } catch {
+    return undefined;
+  }
 }
 
 function sessionOf(value: unknown): SessionRef | undefined {
@@ -181,8 +243,13 @@ function sessionOf(value: unknown): SessionRef | undefined {
   for (const key of ['parentId', 'cwd', 'branch'] as const) {
     const field = session[key];
     if (field === undefined) continue;
-    if (key === 'parentId' ? !isNativeId(field) : !isPlain(field))
-      return undefined;
+    const valid =
+      key === 'parentId'
+        ? isNativeId(field)
+        : key === 'cwd'
+          ? isProjectPath(field)
+          : isBranchName(field);
+    if (!valid) return undefined;
     out[key] = field as string;
   }
   return out;
@@ -199,10 +266,11 @@ const usageKeys = [
 /**
  * Check a value received from any producer against the contract. The event
  * must already be canonical: `occurredAt` in canonical form and `id` scoped
- * to `source`. A valid result is a fresh copy holding only contract fields.
+ * to `source`. The value is first copied to plain JSON data, so a valid result
+ * is a fresh copy holding only contract fields.
  */
 export function checkEvent(value: unknown): EventCheck {
-  const event = asObject(value);
+  const event = asObject(snapshot(value));
   if (!event) return { ok: false, reason: 'invalid-event' };
   if (event.schema !== SCHEMA)
     return { ok: false, reason: 'unsupported-schema' };
@@ -233,7 +301,7 @@ export function checkEvent(value: unknown): EventCheck {
     source: event.source,
     occurredAt: event.occurredAt,
     session,
-    raw: structuredClone(event.raw) as JsonObject,
+    raw: event.raw as JsonObject,
   };
   if (event.kind === 'model-response') {
     const response = asObject(event.response);

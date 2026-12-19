@@ -236,6 +236,7 @@ describe('parseClaudeCodeLine', () => {
             usage: {
               input_tokens: 1,
               output_tokens: 1,
+              cache_read_input_tokens: 0,
               cache_creation_input_tokens: 1,
               cache_creation: { ephemeral_5m_input_tokens: 2 },
             },
@@ -537,10 +538,148 @@ describe('checkEvent hardening', () => {
   });
 
   it('returns a fresh copy with only contract fields', () => {
-    const extra = { ...event, extra: 1n, raw: { ...event.raw } };
+    const extra = {
+      ...event,
+      extra: 1,
+      method: () => 1,
+      raw: { ...event.raw },
+    };
     const checked = checkEvent(extra);
     expect(checked.ok && checked.event).toEqual(event);
     expect(checked.ok && checked.event).not.toBe(extra);
     expect(() => JSON.stringify(checked)).not.toThrow();
+    expect(checkEvent({ ...event, extra: 1n })).toEqual({
+      ok: false,
+      reason: 'invalid-event',
+    });
+  });
+});
+
+// Findings from the second review.
+describe('second review', () => {
+  it('only accepts documented stop reasons', () => {
+    expect(
+      parseClaudeCodeLine(
+        JSON.stringify(
+          assistant({ message: { stop_reason: 'transcript_excerpt' } }),
+        ),
+      ),
+    ).toEqual({ kind: 'skipped', reason: 'invalid-stop-reason' });
+  });
+
+  it('keeps cwd and branch only when they are a path and a ref', () => {
+    const event = only(
+      JSON.stringify(
+        assistant({
+          cwd: 'please send the report',
+          gitBranch: 'echo hello world',
+        }),
+      ),
+    );
+    expect(event.session).toEqual({ id: 'session-a' });
+    const checked = checkEvent({
+      ...event,
+      session: { id: 'session-a', cwd: 'please send the report' },
+    });
+    expect(checked).toEqual({ ok: false, reason: 'invalid-event' });
+  });
+
+  it('drops stop sequences from raw', () => {
+    const event = only(
+      JSON.stringify(
+        assistant({ message: { stop_sequence: 'USER STOP TEXT' } }),
+      ),
+    );
+    expect(JSON.stringify(event)).not.toContain('USER STOP TEXT');
+  });
+
+  it('leaves non-count numbers in raw as parsed and rejects bad containers', () => {
+    const line = JSON.stringify(assistant({ fraction: 7 })).replace(
+      '"fraction":7',
+      '"fraction":1.0',
+    );
+    expect(only(line).raw.fraction).toBe(1);
+    const container = JSON.stringify(
+      assistant({
+        message: {
+          usage: {
+            input_tokens: 1,
+            output_tokens: 1,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_creation: 3,
+          },
+        },
+      }),
+    ).replace('"cache_creation":3', '"cache_creation":1.0');
+    expect(parseClaudeCodeLine(container)).toEqual({
+      kind: 'skipped',
+      reason: 'invalid-usage',
+    });
+  });
+
+  it('gives the same id whatever the member order', () => {
+    const record = assistant();
+    const reversed = Object.fromEntries(Object.entries(record).reverse());
+    expect(only(JSON.stringify(reversed)).id).toBe(
+      only(JSON.stringify(record)).id,
+    );
+  });
+
+  it('reads a valid record with very deep unknown metadata', () => {
+    const deep = '['.repeat(3000) + ']'.repeat(3000);
+    const line = JSON.stringify(assistant({ deep: 0 })).replace(
+      '"deep":0',
+      `"deep":${deep}`,
+    );
+    const event = only(line);
+    expect(event.kind).toBe('model-response');
+    expect(checkEvent(event).ok).toBe(true);
+    const spelled = line.replace('"input_tokens":10', '"input_tokens":10.0');
+    expect(parseClaudeCodeLine(spelled)).toEqual({
+      kind: 'skipped',
+      reason: 'invalid-usage',
+    });
+  });
+
+  it('agrees with the validator at the depth boundary', () => {
+    const nest = (depth: number, leaf: unknown): unknown =>
+      depth === 0 ? leaf : { n: nest(depth - 1, leaf) };
+    // raw's own fields are at depth 1; `deep` holds 63 more levels.
+    const event = only(JSON.stringify(assistant({ deep: nest(63, 'leaf') })));
+    expect(JSON.stringify(event.raw)).toContain('"leaf"');
+    expect(checkEvent(event).ok).toBe(true);
+    const cut = only(JSON.stringify(assistant({ deep: nest(63, { x: 1 }) })));
+    expect(JSON.stringify(cut.raw)).toContain('too-deep');
+    expect(checkEvent(cut).ok).toBe(true);
+    expect(checkEvent({ ...event, raw: nest(64, { x: 1 }) }).ok).toBe(false);
+    expect(checkEvent({ ...event, raw: nest(64, 's') }).ok).toBe(true);
+  });
+
+  it('validates a snapshot, not a live object', () => {
+    const event = only(JSON.stringify(assistant()));
+    let reads = 0;
+    const raw = {
+      get s() {
+        reads++;
+        return reads === 1 ? 'ok' : 'x'.repeat(300);
+      },
+    };
+    const checked = checkEvent({ ...event, raw });
+    expect(checked.ok && checked.event.raw).toEqual({ s: 'ok' });
+    const tricky = Object.assign([1], { prompt: 'hidden' });
+    const result = checkEvent({ ...event, raw: { list: tricky } });
+    expect(JSON.stringify(result)).not.toContain('hidden');
+  });
+
+  it('counts safely into caller-supplied plain buckets', async () => {
+    const counts = { lines: 0, events: 0, ignored: {}, skipped: {} };
+    const parse = () => ({ kind: 'ignored', reason: '__proto__' }) as const;
+    for await (const event of eventsFromLines(['x'], parse, counts))
+      expect(event).toBeUndefined();
+    expect(
+      Object.getOwnPropertyDescriptor(counts.ignored, '__proto__')?.value,
+    ).toBe(1);
+    expect(Object.getPrototypeOf(counts.ignored)).toBe(Object.prototype);
   });
 });

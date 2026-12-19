@@ -9,10 +9,13 @@ export {
   SCHEMA,
   asObject,
   canonicalInstant,
+  canonicalJson,
   checkEvent,
+  isBranchName,
   isCount,
   isModelName,
   isNativeId,
+  isProjectPath,
   isStopReason,
 } from './contract.js';
 export type {

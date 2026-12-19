@@ -17,6 +17,8 @@ export const contentKeys: ReadonlySet<string> = new Set([
   'stdout',
   'stderr',
   'result',
+  'stop_sequence',
+  'last_agent_message',
 ]);
 
 /** Longest string kept verbatim. */
