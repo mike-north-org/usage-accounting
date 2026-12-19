@@ -21,7 +21,7 @@ function supportedEvidence(ordinal: number) {
       {
         source: 'codex:session-log',
         ref: JSON.stringify({
-          version: 1,
+          version: 3,
           id: 'codex:session-a/turn-a',
           ordinal,
           fingerprint: 'a'.repeat(64),
@@ -105,7 +105,7 @@ it('records a billed turn with per-turn counts and counts non-usage records', as
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 90,
             cached_input_tokens: 27,
             output_tokens: 45,
@@ -166,7 +166,7 @@ it('records a billed turn with per-turn counts and counts non-usage records', as
 
 // A turn may span several token observations; only the latest cumulative
 // difference belongs to the turn, even if the last increment is smaller.
-it('corrects an incomplete turn when cumulative usage grows', async () => {
+it('corrects a turn using the later per-turn observation', async () => {
   const record = vi
     .fn()
     .mockResolvedValueOnce({
@@ -233,7 +233,7 @@ it('corrects an incomplete turn when cumulative usage grows', async () => {
     (
       correct.mock.calls[0]?.[0] as CorrectInput
     ).facts.measurements[0]?.value.toString(),
-  ).toBe('15');
+  ).toBe('5');
   expect((correct.mock.calls[0]?.[0] as CorrectInput).facts.evidenceRank).toBe(
     3,
   );
@@ -267,7 +267,7 @@ it('keeps the original baseline when context is repeated within a turn', async (
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: n,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -296,7 +296,7 @@ it('keeps the original baseline when context is repeated within a turn', async (
   ).toBe('15');
 });
 
-it('does not attribute a later turn when an earlier usage snapshot is malformed', async () => {
+it('attributes a later turn when an earlier usage snapshot is malformed', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const lines = [
     {
@@ -314,7 +314,7 @@ it('does not attribute a later turn when an earlier usage snapshot is malformed'
       timestamp: '2024-01-01T00:00:00Z',
       payload: {
         type: 'token_count',
-        info: { total_token_usage: { input_tokens: 'bad' } },
+        info: { last_token_usage: { input_tokens: 'bad' } },
       },
     },
     {
@@ -329,7 +329,7 @@ it('does not attribute a later turn when an earlier usage snapshot is malformed'
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 100,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -340,11 +340,11 @@ it('does not attribute a later turn when an earlier usage snapshot is malformed'
     },
   ].map((x) => JSON.stringify(x));
   const summary = await readLines(lines, { record });
-  expect(record).not.toHaveBeenCalled();
-  expect(summary.skipped['unknown-baseline']).toBe(1);
+  expect(record).toHaveBeenCalledOnce();
+  expect(summary.skipped['invalid-usage']).toBe(1);
 });
 
-it('skips a decreasing cumulative counter instead of correcting to a smaller total', async () => {
+it('accepts a later smaller per-turn usage observation', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const event = (ordinal: number, input: number) =>
     JSON.stringify({
@@ -354,7 +354,7 @@ it('skips a decreasing cumulative counter instead of correcting to a smaller tot
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: input,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -378,7 +378,7 @@ it('skips a decreasing cumulative counter instead of correcting to a smaller tot
   ];
   const summary = await readLines(lines, { record });
   expect(record).toHaveBeenCalledTimes(1);
-  expect(summary.skipped['invalid-usage']).toBe(1);
+  expect(summary.skipped['invalid-usage']).toBeUndefined();
 });
 
 it('passes unpriced observations to the caller for the pricing hand-off', async () => {
@@ -400,7 +400,7 @@ it('passes unpriced observations to the caller for the pricing hand-off', async 
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 2,
             output_tokens: 3,
@@ -447,7 +447,7 @@ it('passes unpriced corrections to the caller for pricing', async () => {
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: input,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -485,7 +485,7 @@ it('passes unpriced corrections to the caller for pricing', async () => {
   expect(correction.facts.funding.kind).toBe('unknown');
 });
 
-it('does not use an unrecordable observation as the next turn baseline', async () => {
+it('records a later turn after an unrecordable observation', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const token = (timestamp: string, ordinal: number, input: number) => ({
     type: 'event_msg',
@@ -494,7 +494,7 @@ it('does not use an unrecordable observation as the next turn baseline', async (
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: input,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -525,11 +525,11 @@ it('does not use an unrecordable observation as the next turn baseline', async (
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).not.toHaveBeenCalled();
-  expect(summary.skipped['unknown-baseline']).toBe(1);
+  expect(record).toHaveBeenCalledOnce();
+  expect(summary.skipped['malformed-record']).toBe(1);
 });
 
-it('skips later usage when an ordinal gap could hide a turn or usage event', async () => {
+it('records later usage despite an ordinal gap', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const token = (ordinal: number, input: number) => ({
     type: 'event_msg',
@@ -538,7 +538,7 @@ it('skips later usage when an ordinal gap could hide a turn or usage event', asy
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: input,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -572,8 +572,8 @@ it('skips later usage when an ordinal gap could hide a turn or usage event', asy
     rows.map((row) => JSON.stringify(row)),
     { record, correct: vi.fn(), line: vi.fn() },
   );
-  expect(record).toHaveBeenCalledTimes(1);
-  expect(summary.skipped['unknown-baseline']).toBe(1);
+  expect(record).toHaveBeenCalledTimes(2);
+  expect(summary.skipped['unknown-baseline']).toBeUndefined();
 });
 
 it('rejects a session with no verifiable starting ordinal', async () => {
@@ -595,7 +595,7 @@ it('rejects a session with no verifiable starting ordinal', async () => {
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 100,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -645,7 +645,7 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -662,7 +662,7 @@ it('preserves native identity boundaries and excludes unrelated payload fields',
   const input = record.mock.calls[0]?.[0] as RecordInput;
   expect(input.id).toBe('codex:session-a/turn-b');
   expect(JSON.parse(input.facts.evidence[0]?.ref ?? '{}')).toMatchObject({
-    version: 2,
+    version: 3,
     id: 'codex:session-a/turn-b',
   });
   expect(input.hints.map((hint) => hint.kind)).toEqual([
@@ -686,7 +686,7 @@ it('does not attribute a usage event after the turn has completed', async () => 
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: value,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -743,7 +743,7 @@ it.each([
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -769,7 +769,7 @@ it.each([
   ).toBe(1);
 });
 
-it('rejects an impossible cache delta even when both cumulative snapshots look valid', async () => {
+it('accepts independent valid cache counts on separate turns', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const token = (input: number, cached: number) => ({
     type: 'event_msg',
@@ -777,7 +777,7 @@ it('rejects an impossible cache delta even when both cumulative snapshots look v
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: input,
           cached_input_tokens: cached,
           output_tokens: 0,
@@ -805,8 +805,8 @@ it('rejects an impossible cache delta even when both cumulative snapshots look v
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).toHaveBeenCalledTimes(1);
-  expect(summary.skipped['invalid-usage']).toBe(1);
+  expect(record).toHaveBeenCalledTimes(2);
+  expect(summary.skipped['invalid-usage']).toBeUndefined();
 });
 
 it('uses the model provider observed in session metadata as the vendor', async () => {
@@ -827,7 +827,7 @@ it('uses the model provider observed in session metadata as the vendor', async (
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -863,7 +863,7 @@ it('skips a turn whose vendor is not observed', async () => {
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -881,7 +881,7 @@ it('skips a turn whose vendor is not observed', async () => {
   expect(summary.skipped['missing-context']).toBe(1);
 });
 
-it('does not create a billed turn from an unchanged cumulative snapshot', async () => {
+it('records equal per-turn observations on distinct turns', async () => {
   const record = vi.fn().mockResolvedValue({ status: 'created' });
   const token = () => ({
     type: 'event_msg',
@@ -889,7 +889,7 @@ it('does not create a billed turn from an unchanged cumulative snapshot', async 
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: 10,
           cached_input_tokens: 2,
           output_tokens: 1,
@@ -917,8 +917,8 @@ it('does not create a billed turn from an unchanged cumulative snapshot', async 
     rows.map((row) => JSON.stringify(row)),
     { record },
   );
-  expect(record).toHaveBeenCalledTimes(1);
-  expect(summary.skipped['no-usage']).toBe(1);
+  expect(record).toHaveBeenCalledTimes(2);
+  expect(summary.skipped['no-usage']).toBeUndefined();
 });
 
 it('keeps a turn when reasoning output is the only observed usage', async () => {
@@ -939,7 +939,7 @@ it('keeps a turn when reasoning output is the only observed usage', async () => 
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 0,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -964,7 +964,7 @@ it('does not assign usage to the previous turn when a new task has started', asy
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: input,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -1004,7 +1004,7 @@ it('does not attribute accumulated turn usage to a changed model', async () => {
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: input,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -1055,7 +1055,7 @@ it('skips non-ASCII model identifiers', async () => {
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -1091,7 +1091,7 @@ it('skips a model field containing free text', async () => {
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -1131,7 +1131,7 @@ it('rejects a command masquerading as a commit object id', async () => {
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -1171,7 +1171,7 @@ it('rejects a long invalid path promptly and continues reading later records', a
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -1195,7 +1195,7 @@ it('rejects a long invalid path promptly and continues reading later records', a
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -1235,7 +1235,7 @@ it('records positive cache-write usage on the shared cache-creation meter', asyn
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 0,
             cache_write_input_tokens: 4,
@@ -1276,7 +1276,7 @@ it('records cache-write-only usage as a billed turn', async () => {
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 0,
             cached_input_tokens: 0,
             cache_write_input_tokens: 4,
@@ -1318,7 +1318,7 @@ it.each([
         timestamp: '2024-01-01T00:00:00Z',
         payload: { turn_id: 'turn-a', model: 'model-a' },
       }),
-      `{"type":"event_msg","ordinal":${ordinal},"timestamp":"2024-01-01T00:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":${count},"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}}}`,
+      `{"type":"event_msg","ordinal":${ordinal},"timestamp":"2024-01-01T00:00:00Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":${count},"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}}}`,
     ];
     const result = await readNativeLines(lines, {
       record,
@@ -1345,7 +1345,7 @@ it.each([null, { turn_id: 'turn-a' }])(
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: input,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -1402,7 +1402,7 @@ it.each(['session', 'turn', 'provider', 'project', 'branch', 'commit'])(
         payload: {
           type: 'token_count',
           info: {
-            total_token_usage: {
+            last_token_usage: {
               input_tokens: 1,
               cached_input_tokens: 0,
               output_tokens: 0,
@@ -1436,7 +1436,7 @@ it('counts an observation without a session id as missing-session', async () => 
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -1486,7 +1486,7 @@ it('rechecks the effective line after a concurrent correction', async () => {
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 1,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -1524,7 +1524,7 @@ it.each(['', '  '])(
         payload: {
           type: 'token_count',
           info: {
-            total_token_usage: {
+            last_token_usage: {
               input_tokens: 1,
               cached_input_tokens: 0,
               output_tokens: 0,
@@ -1565,7 +1565,7 @@ it.each([
     {
       type: 'event_msg',
       timestamp: '2024-01-01T00:00:00Z',
-      payload: { type: 'token_count', info: { total_token_usage: total } },
+      payload: { type: 'token_count', info: { last_token_usage: total } },
     },
   ];
   const summary = await readLines(

@@ -57,7 +57,7 @@ function event(ordinal: number, input: number) {
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: input,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -80,6 +80,91 @@ const header = [
     payload: { turn_id: 'turn-a', model: 'model-a' },
   }),
 ];
+
+it('counts a malformed timestamp beside valid evidence without changing either turn', async () => {
+  const f = booksFixture();
+  const bad = event(3, 12).replace('2024-01-01T00:00:00Z', 'bad');
+  const next = JSON.stringify({
+    type: 'turn_context',
+    ordinal: 4,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: { turn_id: 'turn-b', model: 'model-a' },
+  });
+  const result = await readLines(
+    [...header, event(2, 10), bad, event(3, 15), next, event(5, 7)],
+    f.source,
+  );
+  expect(result.skipped['malformed-record']).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('15');
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-b'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('7');
+});
+
+it('counts a malformed header beside a valid header and keeps the turn', async () => {
+  const f = booksFixture();
+  const bad = JSON.stringify({
+    type: 'session_meta',
+    ordinal: 0,
+    payload: { id: 'session-a', model_provider: 'vendor-a', cwd: 'relative' },
+  });
+  const summary = await readLines([bad, ...header, event(2, 10)], f.source);
+  expect(summary.skipped['unsafe-identifier']).toBe(1);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('10');
+});
+
+it('converges when zero usage arrives before a stale positive observation', async () => {
+  const fixture = booksFixture();
+  await readLines([...header, event(3, 0)], fixture.source);
+  await readLines([...header, event(2, 5)], fixture.source);
+  expect(
+    (
+      await fixture.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements[0]?.value.toString(),
+  ).toBe('0');
+});
+
+it('records per-turn usage independently of cumulative totals and ordinal gaps', async () => {
+  const f = booksFixture();
+  const usage = JSON.stringify({
+    type: 'event_msg',
+    ordinal: 7,
+    timestamp: '2024-01-01T00:00:00Z',
+    payload: {
+      type: 'token_count',
+      info: {
+        last_token_usage: {
+          input_tokens: 12,
+          cached_input_tokens: 2,
+          output_tokens: 3,
+          reasoning_output_tokens: 1,
+        },
+        total_token_usage: {
+          input_tokens: 999,
+          cached_input_tokens: 99,
+          output_tokens: 90,
+          reasoning_output_tokens: 10,
+        },
+      },
+    },
+  });
+  await readLines([...header, usage], f.source);
+  expect(
+    (
+      await f.source.line(activityId('codex:session-a/turn-a'))
+    )?.facts.measurements.map((m) => m.value.toString()),
+  ).toEqual(['12', '2', '3', '1']);
+});
 
 it('does not merge separate file fragments into one rollout', async () => {
   const f = booksFixture();
@@ -142,7 +227,7 @@ it('counts an object discriminant without aborting other rows', async () => {
   ).toBe('10');
 });
 
-it('selects a valid snapshot over a larger one with a decreasing cached counter', async () => {
+it('selects the larger independently valid per-turn snapshot', async () => {
   const f = booksFixture();
   const snapshot = (ordinal: number, input: number, cached: number) =>
     event(ordinal, input).replace(
@@ -166,20 +251,20 @@ it('selects a valid snapshot over a larger one with a decreasing cached counter'
     ],
     f.source,
   );
-  expect(result.skipped['invalid-usage']).toBe(1);
+  expect(result.skipped['invalid-usage']).toBeUndefined();
   expect(
     (
       await f.source.line(activityId('codex:session-a/turn-a'))
     )?.facts.measurements[0]?.value.toString(),
-  ).toBe('15');
+  ).toBe('20');
   expect(
     (
       await f.source.line(activityId('codex:session-a/turn-b'))
     )?.facts.measurements[0]?.value.toString(),
-  ).toBe('10');
+  ).toBe('25');
 });
 
-it('corrects a provisional positive turn to zero when the baseline is repaired', async () => {
+it('keeps a turn unchanged when an earlier turn is repaired', async () => {
   const fixture = booksFixture();
   const next = JSON.stringify({
     type: 'turn_context',
@@ -203,7 +288,7 @@ it('corrects a provisional positive turn to zero when the baseline is repaired',
     (
       await fixture.source.line(activityId('codex:session-a/turn-b'))
     )?.facts.measurements[0]?.value.toString(),
-  ).toBe('0');
+  ).toBe('15');
 });
 
 it('skips malformed modeled usage without changing later turns', async () => {
@@ -227,7 +312,7 @@ it('skips malformed modeled usage without changing later turns', async () => {
     (
       await fixture.source.line(activityId('codex:session-a/turn-b'))
     )?.facts.measurements[0]?.value.toString(),
-  ).toBe('15');
+  ).toBe('25');
 });
 
 it('treats a long zero-padded ordinal as the same integer', async () => {
@@ -279,7 +364,7 @@ it('reconciles overlapping rollout snapshots in either order and on replay', asy
   ).toBe('15');
 });
 
-it('prefers the more complete baseline for the same native turn in either file order', async () => {
+it('keeps later per-turn usage independent of earlier observations in either file order', async () => {
   const bad = event(3, 15).replace(
     '"input_tokens":15',
     '"input_tokens":15.00000000000000001',
@@ -308,7 +393,7 @@ it('prefers the more complete baseline for the same native turn in either file o
       (
         await f.source.line(activityId('codex:session-a/turn-b'))
       )?.facts.measurements[0]?.value.toString(),
-    ).toBe('10');
+    ).toBe('25');
   }
 });
 
@@ -379,9 +464,7 @@ it('preserves books and skip counts across whole-file JSON formatting', async ()
                   `"input_tokens":${String(first)}`,
                   `"input_tokens":${String(first)}.00000000000000001`,
                 );
-        let cumulative = first;
         const tail = amounts.slice(1).flatMap((amount, index) => {
-          cumulative += amount;
           return [
             JSON.stringify({
               type: 'turn_context',
@@ -392,7 +475,7 @@ it('preserves books and skip counts across whole-file JSON formatting', async ()
                 model: 'model-a',
               },
             }),
-            event(4 + 2 * index, cumulative),
+            event(4 + 2 * index, amount),
           ];
         });
         const rows = [
@@ -878,14 +961,14 @@ it('reports per-turn deltas once for distinct turns and a rollout replay', async
       report.suspense.quantities.map((q) => [q.meter, q.value.toString()]),
     ),
   ).toEqual({
-    'model-usage:input-tokens': '25',
-    'model-usage:cache-read-input-tokens': '5',
-    'model-usage:output-tokens': '10',
-    'model-usage:reasoning-output-tokens': '3',
+    'model-usage:input-tokens': '2',
+    'model-usage:cache-read-input-tokens': '0',
+    'model-usage:output-tokens': '2',
+    'model-usage:reasoning-output-tokens': '0',
   });
 });
 
-it('does not price cache writes against an unobserved predecessor counter', async () => {
+it('records cache writes without a predecessor counter', async () => {
   const f = booksFixture();
   const context = JSON.stringify({
     type: 'turn_context',
@@ -900,7 +983,7 @@ it('does not price cache writes against an unobserved predecessor counter', asyn
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: 25,
           cached_input_tokens: 0,
           cache_write_input_tokens: 4,
@@ -914,14 +997,14 @@ it('does not price cache writes against an unobserved predecessor counter', asyn
     [...header, event(2, 10), context, usage],
     f.source,
   );
-  expect(result.skipped['unknown-cache-baseline']).toBe(1);
+  expect(result.skipped['unknown-cache-baseline']).toBeUndefined();
   const b = await f.source.line(activityId('codex:session-a/turn-b'));
-  expect(b?.facts.measurements[0]?.value.toString()).toBe('15');
+  expect(b?.facts.measurements[0]?.value.toString()).toBe('25');
   expect(
     b?.facts.measurements.some(
       (q) => q.meter === 'model-usage:cache-creation-input-tokens',
     ),
-  ).toBe(false);
+  ).toBe(true);
   expect(
     (
       await f.source.line(activityId('codex:session-a/turn-a'))
@@ -929,7 +1012,7 @@ it('does not price cache writes against an unobserved predecessor counter', asyn
   ).toBe('10');
 });
 
-it('retains known input totals when optional cache writes disappear or lack a baseline', async () => {
+it('records optional cache writes independently on each turn', async () => {
   const context = (ordinal: number, id: string) =>
     JSON.stringify({
       type: 'turn_context',
@@ -945,7 +1028,7 @@ it('retains known input totals when optional cache writes disappear or lack a ba
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: input,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -967,7 +1050,7 @@ it('retains known input totals when optional cache writes disappear or lack a ba
       (q) => q.meter === 'model-usage:cache-creation-input-tokens',
     ),
   ).toBe(false);
-  expect(first.skipped['missing-cache-counter']).toBe(1);
+  expect(first.skipped['missing-cache-counter']).toBeUndefined();
   const b = booksFixture();
   const result = await readLines(
     [
@@ -980,11 +1063,11 @@ it('retains known input totals when optional cache writes disappear or lack a ba
     ],
     b.source,
   );
-  expect(result.skipped['unknown-cache-baseline']).toBe(1);
+  expect(result.skipped['unknown-cache-baseline']).toBeUndefined();
   for (const [id, value] of [
     ['turn-a', '10'],
-    ['turn-b', '15'],
-    ['turn-c', '10'],
+    ['turn-b', '25'],
+    ['turn-c', '35'],
   ] as const) {
     expect(
       (
@@ -999,7 +1082,7 @@ it('retains known input totals when optional cache writes disappear or lack a ba
       )?.facts.measurements.some(
         (q) => q.meter === 'model-usage:cache-creation-input-tokens',
       ),
-    ).toBe(false);
+    ).toBe(id === 'turn-b');
 });
 
 it('skips unsupported stored evidence without attaching aliases and continues to later turns', async () => {
@@ -1041,7 +1124,7 @@ it('skips unsupported stored evidence without attaching aliases and continues to
     (
       await f.source.line(activityId('codex:session-a/turn-b'))
     )?.facts.measurements[0]?.value.toString(),
-  ).toBe('15');
+  ).toBe('25');
 });
 
 it('does not attach aliases when unsupported evidence wins a concurrent claim', async () => {

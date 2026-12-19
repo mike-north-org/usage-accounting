@@ -6,7 +6,7 @@ import { expect, it, vi } from 'vitest';
 import { readRoot } from '../src/index.js';
 import type { SourceContext } from '@usage-accounting/core';
 
-it('skips a file containing more than one rollout header', async () => {
+it('deduplicates identical headers in a rollout', async () => {
   const root = await mkdtemp(join(tmpdir(), 'codex-source-'));
   const sink = {
     record: vi.fn(),
@@ -21,7 +21,7 @@ it('skips a file containing more than one rollout header', async () => {
   try {
     await writeFile(join(root, 'rollout.jsonl'), `${header}\n${header}\n`);
     const result = await readRoot(root, sink);
-    expect(result.skipped['invalid-rollout']).toBe(1);
+    expect(result.skipped['context-record']).toBe(1);
     expect(sink.record).not.toHaveBeenCalled();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -84,7 +84,7 @@ it('propagates accounting failures', async () => {
         payload: {
           type: 'token_count',
           info: {
-            total_token_usage: {
+            last_token_usage: {
               input_tokens: 1,
               cached_input_tokens: 0,
               output_tokens: 0,

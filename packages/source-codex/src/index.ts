@@ -43,8 +43,7 @@ function exactNonnegativeInteger(token: string): boolean {
   if (/^0+$/.test(digits)) return true;
   if (match[1] === '-') return false;
   const exponent = Number(match[4] ?? '0');
-  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 10000)
-    return false;
+  if (!Number.isSafeInteger(exponent)) return false;
   const shift = exponent - (match[3]?.length ?? 0);
   let integral = digits;
   if (shift < 0) {
@@ -107,7 +106,7 @@ function decodeWire(line: string):
   const payload = obj(row.payload);
   const usage =
     row.type === 'event_msg' && payload?.type === 'token_count'
-      ? obj(obj(payload.info)?.total_token_usage)
+      ? obj(obj(payload.info)?.last_token_usage)
       : undefined;
   return {
     kind: 'row',
@@ -210,14 +209,12 @@ function counts(value: unknown): number[] | undefined {
 function compareRank(
   left: {
     ordinal: number;
-    baseline: number;
     quantities: readonly bigint[];
     metadata: string;
     fingerprint: string;
   },
   right: {
     ordinal: number;
-    baseline: number;
     quantities: readonly bigint[];
     metadata: string;
     fingerprint: string;
@@ -225,8 +222,6 @@ function compareRank(
 ): number {
   if (left.ordinal !== right.ordinal)
     return left.ordinal > right.ordinal ? 1 : -1;
-  if (left.baseline !== right.baseline)
-    return left.baseline > right.baseline ? 1 : -1;
   for (
     let i = 0;
     i < Math.max(left.quantities.length, right.quantities.length);
@@ -243,6 +238,22 @@ function compareRank(
   return 0;
 }
 
+/** Validate only the session metadata that can enter accounting facts or hints. */
+function usableHeader(row: Record<string, unknown>): boolean {
+  const payload = obj(row.payload);
+  const git = obj(payload?.git);
+  return (
+    row.ordinal === 0 &&
+    identifier(payload?.id) &&
+    identifier(payload.model_provider) &&
+    (payload.cwd === undefined || projectPath(payload.cwd)) &&
+    (git?.branch === undefined || branchName(git.branch)) &&
+    (git?.commit_hash === undefined ||
+      (typeof git.commit_hash === 'string' &&
+        /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(git.commit_hash)))
+  );
+}
+
 /** Compare native candidates by modeled values, never by JSON spelling or content fields. */
 function compareNativeRows(
   left: Record<string, unknown>,
@@ -251,17 +262,7 @@ function compareNativeRows(
   const usable = (row: Record<string, unknown>): boolean => {
     const payload = obj(row.payload);
     if (row.type === 'session_meta') {
-      const git = obj(payload?.git);
-      return (
-        row.ordinal === 0 &&
-        identifier(payload?.id) &&
-        identifier(payload.model_provider) &&
-        (payload.cwd === undefined || projectPath(payload.cwd)) &&
-        (git?.branch === undefined || branchName(git.branch)) &&
-        (git?.commit_hash === undefined ||
-          (typeof git.commit_hash === 'string' &&
-            /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(git.commit_hash)))
-      );
+      return usableHeader(row);
     }
     if (row.type === 'turn_context') {
       if (
@@ -278,7 +279,7 @@ function compareNativeRows(
       }
     }
     if (row.type === 'event_msg' && payload?.type === 'token_count') {
-      const value = counts(obj(payload.info)?.total_token_usage);
+      const value = counts(obj(payload.info)?.last_token_usage);
       if (
         !value ||
         (value[1] ?? 0) > (value[0] ?? 0) ||
@@ -308,7 +309,7 @@ function compareNativeRows(
     const payload = obj(row.payload);
     if (row.type !== 'event_msg' || payload?.type !== 'token_count')
       return undefined;
-    const usage = obj(obj(payload.info)?.total_token_usage);
+    const usage = obj(obj(payload.info)?.last_token_usage);
     return counts(usage)?.map((n, i) =>
       i === 4 && usage?.cache_write_input_tokens === undefined
         ? -1n
@@ -321,14 +322,12 @@ function compareNativeRows(
     return compareRank(
       {
         ordinal: 0,
-        baseline: 0,
         quantities: lc,
         metadata: '',
         fingerprint: '',
       },
       {
         ordinal: 0,
-        baseline: 0,
         quantities: rc,
         metadata: '',
         fingerprint: '',
@@ -351,7 +350,7 @@ function compareNativeRows(
     if (row.type === 'turn_context')
       return [3, row.type, payload?.turn_id, payload?.model, row.timestamp];
     if (row.type === 'event_msg' && payload?.type === 'token_count') {
-      const usage = obj(obj(payload.info)?.total_token_usage);
+      const usage = obj(obj(payload.info)?.last_token_usage);
       return [
         3,
         row.type,
@@ -383,10 +382,7 @@ function compareNativeRows(
 }
 
 /** Order equally ranked observations by token values, then stable metadata. */
-function factsRank(
-  facts: ActivityFacts,
-  evidence: { baselineOrdinal: number; fingerprint: string },
-) {
+function factsRank(facts: ActivityFacts, evidence: { fingerprint: string }) {
   const meterOrder = [
     names.input,
     names.cacheRead,
@@ -403,7 +399,6 @@ function factsRank(
   );
   return {
     ordinal: facts.evidenceRank,
-    baseline: evidence.baselineOrdinal,
     quantities,
     fingerprint: evidence.fingerprint,
     metadata: JSON.stringify({
@@ -416,21 +411,17 @@ function factsRank(
 /** Compare the common rank fields before inspecting complete fact details. */
 function compareEvidence(
   left: ActivityFacts,
-  le: { baselineOrdinal: number; fingerprint: string },
+  le: { fingerprint: string },
   right: ActivityFacts,
-  re: { baselineOrdinal: number; fingerprint: string },
+  re: { fingerprint: string },
 ): number {
-  const partial = (
-    facts: ActivityFacts,
-    evidence: { baselineOrdinal: number },
-  ) => ({
+  const partial = (facts: ActivityFacts) => ({
     ordinal: facts.evidenceRank,
-    baseline: evidence.baselineOrdinal,
     quantities: [],
     metadata: '',
     fingerprint: '',
   });
-  const first = compareRank(partial(left, le), partial(right, re));
+  const first = compareRank(partial(left), partial(right));
   return first || compareRank(factsRank(left, le), factsRank(right, re));
 }
 
@@ -438,7 +429,7 @@ function compareEvidence(
 function readEvidence(
   facts: ActivityFacts,
   id: string,
-): { fingerprint: string; baselineOrdinal: number } | undefined {
+): { fingerprint: string } | undefined {
   try {
     if (
       facts.evidence.length !== 1 ||
@@ -448,18 +439,8 @@ function readEvidence(
     const item = obj(JSON.parse(facts.evidence[0].ref) as unknown);
     if (
       !item ||
-      !(
-        (item.version === 1 &&
-          Object.keys(item).sort().join(',') ===
-            'fingerprint,id,ordinal,version') ||
-        (item.version === 2 &&
-          Object.keys(item).sort().join(',') ===
-            'baselineOrdinal,fingerprint,id,ordinal,version' &&
-          typeof item.baselineOrdinal === 'number' &&
-          Number.isSafeInteger(item.baselineOrdinal) &&
-          item.baselineOrdinal >= -1 &&
-          item.baselineOrdinal < facts.evidenceRank)
-      ) ||
+      item.version !== 3 ||
+      Object.keys(item).sort().join(',') !== 'fingerprint,id,ordinal,version' ||
       item.id !== id ||
       item.ordinal !== facts.evidenceRank ||
       typeof item.fingerprint !== 'string' ||
@@ -468,8 +449,6 @@ function readEvidence(
       return undefined;
     return {
       fingerprint: item.fingerprint,
-      baselineOrdinal:
-        item.version === 2 ? (item.baselineOrdinal as number) : -1,
     };
   } catch {
     return undefined;
@@ -482,15 +461,6 @@ interface ParserState {
   turn: Record<string, unknown> | undefined;
   turnTime: unknown;
   modelChanged: boolean;
-  last: number[];
-  baseline: number[];
-  lastKnown: boolean;
-  baselineKnown: boolean;
-  lastCacheKnown: boolean;
-  baselineCacheKnown: boolean;
-  lastOrdinal: number;
-  baselineOrdinal: number;
-  expectedOrdinal: number | undefined;
 }
 /** Begin interpreting a rollout without retaining any transcript content. */
 function createParserState(): ParserState {
@@ -499,15 +469,6 @@ function createParserState(): ParserState {
     turn: undefined,
     turnTime: undefined,
     modelChanged: false,
-    last: [0, 0, 0, 0, 0],
-    baseline: [0, 0, 0, 0, 0],
-    lastKnown: true,
-    baselineKnown: true,
-    lastCacheKnown: true,
-    baselineCacheKnown: true,
-    lastOrdinal: -1,
-    baselineOrdinal: -1,
-    expectedOrdinal: undefined,
   };
 }
 /** A sanitized record or an explicit reason the native record was skipped. */
@@ -526,21 +487,7 @@ export function parseLines(lines: Iterable<string>): {
   observations: ParsedObservation[];
 } {
   const state = createParserState();
-  let {
-    session,
-    turn,
-    turnTime,
-    modelChanged,
-    lastKnown,
-    baselineKnown,
-    lastCacheKnown,
-    baselineCacheKnown,
-    lastOrdinal,
-    baselineOrdinal,
-    expectedOrdinal,
-  } = state;
-  let last = [...state.last];
-  let baseline = [...state.baseline];
+  let { session, turn, turnTime, modelChanged } = state;
   const observations: ParsedObservation[] = [];
   const skip = (reason: string) => {
     observations.push({ kind: 'skip', reason });
@@ -572,6 +519,9 @@ export function parseLines(lines: Iterable<string>): {
   const invalidCandidates = new Set<
     Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>
   >();
+  const invalidTimes = new Set<
+    Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>
+  >();
   const groups = new Map<
     number,
     Extract<ReturnType<typeof decodeWire>, { kind: 'row' }>[]
@@ -598,15 +548,16 @@ export function parseLines(lines: Iterable<string>): {
         const payload = obj(item.row.payload);
         if (item.row.type !== 'event_msg' || payload?.type !== 'token_count')
           return true;
-        const usage = obj(obj(payload.info)?.total_token_usage);
-        const total = counts(usage);
-        if (!total) return false;
-        if (usage?.cache_write_input_tokens === undefined)
-          total[4] = last[4] ?? 0;
-        const valid =
-          !total.some((n, i) => n < (last[i] ?? 0)) &&
-          (total[1] ?? 0) - (baseline[1] ?? 0) <=
-            (total[0] ?? 0) - (baseline[0] ?? 0);
+        try {
+          if (typeof item.row.timestamp !== 'string')
+            throw new Error('missing timestamp');
+          instant(item.row.timestamp);
+        } catch {
+          invalidTimes.add(item);
+          return false;
+        }
+        const total = counts(obj(payload.info)?.last_token_usage);
+        const valid = !!total && (total[1] ?? 0) <= (total[0] ?? 0);
         if (!valid) invalidCandidates.add(item);
         return valid;
       });
@@ -618,6 +569,14 @@ export function parseLines(lines: Iterable<string>): {
     }
     if (!decoded.invalidUsage && winners.get(decoded.row.ordinal) !== decoded) {
       const payload = obj(decoded.row.payload);
+      if (invalidTimes.has(decoded)) {
+        skip('malformed-record');
+        continue;
+      }
+      if (decoded.row.type === 'session_meta' && !usableHeader(decoded.row)) {
+        skip('unsafe-identifier');
+        continue;
+      }
       if (invalidCandidates.has(decoded)) {
         skip('invalid-usage');
         continue;
@@ -625,7 +584,7 @@ export function parseLines(lines: Iterable<string>): {
       if (
         decoded.row.type === 'event_msg' &&
         payload?.type === 'token_count' &&
-        !counts(obj(payload.info)?.total_token_usage)
+        !counts(obj(payload.info)?.last_token_usage)
       ) {
         skip('invalid-usage');
         continue;
@@ -655,18 +614,6 @@ export function parseLines(lines: Iterable<string>): {
     }
     const { row } = decoded;
     const payload = obj(row.payload);
-    // A missing native ordinal can hide either a turn boundary or usage.
-    // Once continuity is lost no later turn can safely inherit the baseline.
-    if (row.type === 'session_meta' && row.ordinal === 0 && payload) {
-      expectedOrdinal = 1;
-    } else if (expectedOrdinal !== undefined) {
-      if (row.ordinal !== expectedOrdinal) {
-        lastKnown = false;
-        baselineKnown = false;
-      }
-      if (typeof row.ordinal === 'number' && Number.isSafeInteger(row.ordinal))
-        expectedOrdinal = row.ordinal + 1;
-    }
     if (row.type === 'session_meta') {
       if (!payload || row.ordinal !== 0) {
         skip('malformed-context');
@@ -686,14 +633,6 @@ export function parseLines(lines: Iterable<string>): {
       turn = undefined;
       turnTime = undefined;
       modelChanged = false;
-      last = [0, 0, 0, 0, 0];
-      baseline = last;
-      lastKnown = true;
-      baselineKnown = lastKnown;
-      lastCacheKnown = true;
-      baselineCacheKnown = lastCacheKnown;
-      lastOrdinal = -1;
-      baselineOrdinal = -1;
       skip('context-record');
       continue;
     }
@@ -723,12 +662,6 @@ export function parseLines(lines: Iterable<string>): {
         continue;
       }
       if (payload.turn_id !== turn?.turn_id) {
-        baseline = last;
-        baselineKnown = lastKnown;
-        baselineCacheKnown = lastCacheKnown;
-        baselineOrdinal = lastOrdinal;
-        // A new turn has no closing snapshot until usage is observed.
-        lastKnown = false;
         turnTime = row.timestamp;
         modelChanged = false;
       } else if (
@@ -762,7 +695,6 @@ export function parseLines(lines: Iterable<string>): {
         skip('malformed-context');
         continue;
       }
-      if (payload.turn_id !== turn?.turn_id) lastKnown = false;
       turn = undefined;
       turnTime = undefined;
       skip('context-record');
@@ -772,42 +704,22 @@ export function parseLines(lines: Iterable<string>): {
       skip('unsupported-type');
       continue;
     }
-    const usageObject = obj(obj(payload.info)?.total_token_usage);
+    const usageObject = obj(obj(payload.info)?.last_token_usage);
     if (decoded.invalidUsage) {
       skip('malformed-record');
       continue;
     }
     if (modelChanged) {
-      lastKnown = false;
       skip('model-changed');
       continue;
     }
-    const total = counts(obj(payload.info)?.total_token_usage);
+    const total = counts(usageObject);
     const hasCache = usageObject?.cache_write_input_tokens !== undefined;
-    if (total && !hasCache) total[4] = last[4] ?? 0;
-    // Cached input is a subset of input; a larger delta is inconsistent.
-    if (
-      !total ||
-      total.some((n, i) => n < (last[i] ?? 0)) ||
-      (total[1] ?? 0) - (baseline[1] ?? 0) >
-        (total[0] ?? 0) - (baseline[0] ?? 0)
-    ) {
+    if (!total || (total[1] ?? 0) > (total[0] ?? 0)) {
       skip('invalid-usage');
       continue;
     }
-    if (!baselineKnown) {
-      lastKnown = false;
-      skip('unknown-baseline');
-      continue;
-    }
-    const warning =
-      hasCache && !baselineCacheKnown
-        ? 'unknown-cache-baseline'
-        : !hasCache && lastCacheKnown && (last[4] ?? 0) > (baseline[4] ?? 0)
-          ? 'missing-cache-counter'
-          : undefined;
     if (typeof session?.id !== 'string' || session.id.length === 0) {
-      lastKnown = false;
       skip('missing-session');
       continue;
     }
@@ -825,7 +737,6 @@ export function parseLines(lines: Iterable<string>): {
       !Number.isSafeInteger(row.ordinal) ||
       row.ordinal < 0
     ) {
-      lastKnown = false;
       skip('missing-context');
       continue;
     }
@@ -841,7 +752,6 @@ export function parseLines(lines: Iterable<string>): {
         (typeof git.commit_hash !== 'string' ||
           !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(git.commit_hash)))
     ) {
-      lastKnown = false;
       skip('unsafe-identifier');
       continue;
     }
@@ -854,7 +764,6 @@ export function parseLines(lines: Iterable<string>): {
       instant(row.timestamp);
       at = instant(turnTime);
     } catch {
-      lastKnown = false;
       skip('malformed-record');
       continue;
     }
@@ -877,10 +786,10 @@ export function parseLines(lines: Iterable<string>): {
         names.cacheRead,
         names.output,
         names.reasoning,
-        ...(hasCache && baselineCacheKnown ? [names.cacheWrite] : []),
+        ...(hasCache ? [names.cacheWrite] : []),
       ].map((meter, i) => ({
         meter,
-        value: Decimal.parse(String((total[i] ?? 0) - (baseline[i] ?? 0))),
+        value: Decimal.parse(String(total[i] ?? 0)),
       })),
       dimensions: {
         [dimensions.vendor]: session.model_provider.normalize('NFC'),
@@ -895,11 +804,10 @@ export function parseLines(lines: Iterable<string>): {
       {
         source: sourceId('codex:session-log'),
         ref: JSON.stringify({
-          version: 2,
+          version: 3,
           id,
           ordinal: row.ordinal,
           fingerprint,
-          baselineOrdinal,
         }),
       },
     ];
@@ -908,12 +816,7 @@ export function parseLines(lines: Iterable<string>): {
       input: { id, hints, facts },
       fingerprint,
       ref,
-      ...(warning ? { warnings: [warning] } : {}),
     });
-    last = total;
-    lastKnown = true;
-    lastCacheKnown = hasCache;
-    lastOrdinal = row.ordinal;
   }
   // Offer only the winning observation for each native turn to the ledger.
   const canonical: ParsedObservation[] = [];
@@ -954,15 +857,6 @@ export function parseLines(lines: Iterable<string>): {
       turn,
       turnTime,
       modelChanged,
-      last,
-      baseline,
-      lastKnown,
-      baselineKnown,
-      lastCacheKnown,
-      baselineCacheKnown,
-      lastOrdinal,
-      baselineOrdinal,
-      expectedOrdinal,
     },
     observations: canonical,
   };
@@ -1007,14 +901,6 @@ async function readWithState(
     const { id, hints, facts } = observation.input;
     const { fingerprint } = observation;
     const existing = await source.line(id);
-    // Zero evidence can repair a prior line but does not create a billed turn.
-    if (
-      !existing &&
-      facts.measurements.every((item) => item.value.toString() === '0')
-    ) {
-      skip('no-usage');
-      continue;
-    }
     if (existing && !readEvidence(existing.facts, id)) {
       skip('unsupported-evidence');
       continue;
@@ -1105,24 +991,6 @@ async function readFile(
   try {
     const rows: string[] = [];
     for await (const line of lines) rows.push(line);
-    const headers = rows
-      .map(decodeWire)
-      .filter(
-        (item) =>
-          item.kind === 'row' &&
-          item.row.type === 'session_meta' &&
-          item.row.ordinal === 0 &&
-          identifier(obj(item.row.payload)?.id) &&
-          identifier(obj(item.row.payload)?.model_provider),
-      );
-    if (headers.length > 1)
-      return {
-        recorded: 0,
-        superseded: 0,
-        conflictingHints: 0,
-        conflictingActivities: [],
-        skipped: { 'invalid-rollout': 1 },
-      };
     return await readLines(rows, source);
   } finally {
     lines.close();

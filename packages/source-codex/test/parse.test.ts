@@ -2,6 +2,14 @@
 import { expect, it } from 'vitest';
 import { parseLines } from '../src/index.js';
 
+it('accepts an ordinal with a large cancelling exponent', () => {
+  const plain = '{"type":"future","ordinal":3}';
+  const expanded = `{"type":"future","ordinal":3${'0'.repeat(10001)}e-10001}`;
+  expect(parseLines([expanded]).observations).toEqual(
+    parseLines([plain]).observations,
+  );
+});
+
 it('canonicalizes the same rollout regardless of record arrival order', () => {
   const rows = [
     JSON.stringify({
@@ -22,7 +30,7 @@ it('canonicalizes the same rollout regardless of record arrival order', () => {
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 2,
             output_tokens: 3,
@@ -56,7 +64,7 @@ it('canonicalizes a malformed and valid copy of one ordinal independent of order
     payload: {
       type: 'token_count',
       info: {
-        total_token_usage: {
+        last_token_usage: {
           input_tokens: 10,
           cached_input_tokens: 0,
           output_tokens: 0,
@@ -100,7 +108,7 @@ it('deduplicates semantically identical valid records before folding state', () 
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -135,7 +143,7 @@ it('chooses the same observation from conflicting valid copies before folding', 
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: n,
             cached_input_tokens: 0,
             output_tokens: 0,
@@ -173,7 +181,7 @@ it('counts an unsupported same-ordinal candidate without changing a valid turn',
       payload: {
         type: 'token_count',
         info: {
-          total_token_usage: {
+          last_token_usage: {
             input_tokens: 10,
             cached_input_tokens: 0,
             output_tokens: 0,

@@ -175,16 +175,17 @@ assumed to represent an entire turn, and recording every observation as a
 separate turn would overcount. A reader needs an explicit baseline and a
 reconciliation rule for cumulative observations.
 
-The provisional implementation associates observations with the latest turn
-context and subtracts the last cumulative snapshot from before that turn.
+The implementation associates observations with the latest turn context and
+records only the observation's `last_token_usage`. Cumulative totals are not
+used to derive facts; a missing or invalid per-turn usage is skipped.
 It uses the session and turn IDs for identity, and the observation ordinal as
 the rank for corrections. For equal ordinals with conflicting facts, the reader
 compares the four token counts numerically in input, cached input, output,
 reasoning order, then compares model and time metadata to select a deterministic
 effective fact set. This is a tie-break for conflicting evidence, not a guarantee
 that the chosen copy is more accurate.
-The reader requires a session header and an intact baseline; a malformed usage
-snapshot is skipped without replacing the last valid snapshot. Conflicting posting inputs are
+The reader requires session and turn context; a malformed usage snapshot is
+skipped without changing other turns. Conflicting posting inputs are
 counted and named for the composer, as specified in section 1; effective facts
 converge by the ordering above.
 The turn-context timestamp is used for the activity and hints, so later usage
@@ -199,24 +200,20 @@ If the model changes within one turn, subsequent usage observations for that
 turn are skipped as `model-changed`; its cumulative counts cannot be assigned
 to one model without an additional breakdown.
 In the inspected file, ordinals began at zero and increased by one for every
-record. The reader requires a header ordinal of zero and treats a gap as an
-unknown baseline, counting subsequent usage records as skips.
+record. The reader requires a header ordinal of zero; gaps do not affect usage.
 `readRoot` treats each file as a separate rollout. It does not merge files or
-infer that separate files are fragments of the same rollout. A file containing
-more than one valid rollout header is skipped as `invalid-rollout`.
+infer that separate files are fragments of the same rollout. Malformed headers
+are skipped without rejecting otherwise usable observations.
 The pure `parseLines` function interprets one complete rollout and returns
 sanitized observations and skip reasons. Ledger reconciliation is performed
 separately by the reader.
-An observation whose per-turn delta is zero across all supported token
-meters is counted as `no-usage` if no activity exists; it can correct an
-existing activity to zero when its evidence wins.
-When present, cumulative `cache_write_input_tokens` is differenced by turn
-and emitted as the **Proposed, pending confirmation** shared meter
+An observation whose per-turn usage is zero is retained so that it can defeat
+stale, lower-ranked positive evidence regardless of scan order.
+When present, per-turn `cache_write_input_tokens` is emitted as the
+**Proposed, pending confirmation** shared meter
 `model-usage:cache-creation-input-tokens`; cache-write-only usage is not zero.
-When the cache-write baseline or latest cache snapshot is unavailable, that
-quantity is omitted and the coverage warning is counted while independently
-observed token quantities remain recordable. A valid later snapshot of the
-same turn may supersede the incomplete observation.
+When that optional counter is unavailable, it is omitted. A higher-ranked
+observation of the same turn may supersede an earlier observation.
 
 The provisional canonical namespace is `codex`; the local part is
 `<session-id>/<turn-id>`, with each component a bounded ASCII identifier of at
@@ -230,10 +227,8 @@ are used to detect conflicts. An observation without both native
 identifiers is skipped; the ordinal is used as a completeness rank and never as
 the activity identity. The association between token counts and the latest turn
 context is an interpretation of the observed format, not a documented guarantee.
-Version 2 evidence also records the preceding trusted snapshot's ordinal. For
-the same native observation, a later trusted baseline outranks an earlier one,
-so completing missing predecessor evidence can correct a previously derived turn
-without preferring an inflated quantity.
+Version 3 evidence identifies per-turn observations. Evidence from earlier
+cumulative-reader versions is not compared as per-turn evidence.
 
 ## 4. GitHub Actions workflow jobs
 
