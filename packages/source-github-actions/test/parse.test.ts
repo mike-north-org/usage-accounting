@@ -21,6 +21,32 @@ const job = {
 };
 
 describe('workflow job observations', () => {
+  it('rejects non-string repository identifiers without coercion', () => {
+    const result = parseJob(job, {
+      ...context,
+      owner: 123 as unknown as string,
+    });
+    expect(result).toEqual({ kind: 'skip', reason: 'invalid-context' });
+  });
+  it('rejects invalid repository visibility before recording facts', () => {
+    const result = parseJob(job, {
+      ...context,
+      repositoryVisibility: 'unexpected' as 'public',
+    });
+    expect(result).toEqual({ kind: 'skip', reason: 'invalid-context' });
+  });
+  it('captures each job field once before parsing', () => {
+    let reads = 0;
+    const value = {
+      ...job,
+      get status() {
+        reads++;
+        return reads === 1 ? 'completed' : 'in_progress';
+      },
+    };
+    expect(parseJob(value, context).kind).toBe('record');
+    expect(reads).toBe(1);
+  });
   it('never treats mixed or self-hosted labels as a hosted class', () => {
     for (const labels of [
       ['Self-Hosted', 'ubuntu-latest'],

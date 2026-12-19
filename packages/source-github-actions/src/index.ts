@@ -178,6 +178,38 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
   return undefined;
 }
 
+/** Capture one yielded observation without allowing malformed data to abort its batch. */
+function captureObservation(observation: {
+  job: unknown;
+  context: JobContext;
+}): ParseResult {
+  try {
+    const input: unknown = observation;
+    if (!input || typeof input !== 'object') throw new Error();
+    return parseJob(observation.job, observation.context);
+  } catch {
+    return { kind: 'skip', reason: 'malformed-record' };
+  }
+}
+
+/** Capture synchronous batches before the first ledger operation; streams are captured on arrival. */
+async function* capturedObservations(
+  observations:
+    | Iterable<{ job: unknown; context: JobContext }>
+    | AsyncIterable<{ job: unknown; context: JobContext }>,
+): AsyncIterable<ParseResult> {
+  if (Symbol.iterator in observations) {
+    const captured = Array.from(
+      observations as Iterable<{ job: unknown; context: JobContext }>,
+      captureObservation,
+    );
+    yield* captured;
+  } else {
+    for await (const observation of observations)
+      yield captureObservation(observation);
+  }
+}
+
 /** Reconcile observations while preserving the first posting and retrying revision races. */
 export async function readObservations(
   observations:
@@ -192,8 +224,7 @@ export async function readObservations(
     conflictingActivities: [],
     skipped: {},
   };
-  for await (const { job, context } of observations) {
-    const parsed = parseJob(job, context);
+  for await (const parsed of capturedObservations(observations)) {
     if (parsed.kind === 'skip') {
       summary.skipped[parsed.reason] =
         (summary.skipped[parsed.reason] ?? 0) + 1;
@@ -336,8 +367,89 @@ function seconds(value: unknown): number | undefined {
   return time / 1000;
 }
 
-/** Parse only the documented fields needed to identify and measure a job. */
+/** Capture only documented fields before interpreting caller-owned data. */
 export function parseJob(value: unknown, context: JobContext): ParseResult {
+  try {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+      return { kind: 'skip', reason: 'malformed-record' };
+    const source = value as Record<string, unknown>;
+    const job: Record<string, unknown> = Object.create(null) as Record<
+      string,
+      unknown
+    >;
+    for (const key of [
+      'id',
+      'run_id',
+      'status',
+      'conclusion',
+      'started_at',
+      'completed_at',
+      'labels',
+      'head_branch',
+      'head_sha',
+    ]) {
+      if (Object.hasOwn(source, key)) job[key] = source[key];
+    }
+    if (job.labels !== undefined && !Array.isArray(job.labels))
+      return { kind: 'skip', reason: 'invalid-labels' };
+    if (Array.isArray(job.labels)) {
+      const captured: string[] = [];
+      for (let i = 0; i < job.labels.length; i++) {
+        if (!Object.hasOwn(job.labels, i))
+          return { kind: 'skip', reason: 'invalid-labels' };
+        const item: unknown = job.labels[i];
+        if (typeof item !== 'string')
+          return { kind: 'skip', reason: 'invalid-labels' };
+        captured.push(item);
+      }
+      job.labels = captured;
+    }
+    const c = context;
+    const capturedContext: JobContext = {
+      owner: c.owner,
+      repository: c.repository,
+      repositoryId: c.repositoryId,
+      runId: c.runId,
+      attempt: c.attempt,
+    };
+    if (
+      typeof capturedContext.owner !== 'string' ||
+      typeof capturedContext.repository !== 'string'
+    )
+      return { kind: 'skip', reason: 'invalid-context' };
+    const visibility = c.repositoryVisibility;
+    const workflowId = c.workflowId;
+    const pullRequests = c.pullRequests;
+    if (
+      visibility !== undefined &&
+      !['public', 'private', 'unknown'].includes(visibility)
+    )
+      return { kind: 'skip', reason: 'invalid-context' };
+    if (visibility !== undefined)
+      capturedContext.repositoryVisibility = visibility;
+    if (workflowId !== undefined) capturedContext.workflowId = workflowId;
+    if (pullRequests !== undefined) {
+      if (!Array.isArray(pullRequests))
+        return { kind: 'skip', reason: 'invalid-context' };
+      const captured: number[] = [];
+      for (let i = 0; i < pullRequests.length; i++) {
+        if (!Object.hasOwn(pullRequests, i))
+          return { kind: 'skip', reason: 'invalid-context' };
+        const item: unknown = pullRequests[i];
+        if (typeof item !== 'number')
+          return { kind: 'skip', reason: 'invalid-context' };
+        captured.push(item);
+      }
+      capturedContext.pullRequests = captured;
+    }
+    return parseCapturedJob(job, capturedContext);
+  } catch {
+    return { kind: 'skip', reason: 'malformed-record' };
+  }
+}
+
+/** Translate a detached job and context into accounting facts. */
+function parseCapturedJob(value: unknown, context: JobContext): ParseResult {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     return { kind: 'skip', reason: 'malformed-record' };
   const job = value as Record<string, unknown>;

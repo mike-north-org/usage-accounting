@@ -144,7 +144,21 @@ async function pages(
 
 /** Enumerate all attempts for each run created in the requested interval. */
 export async function listJobs(options: ListOptions): Promise<ListResult> {
+  options = {
+    owner: options.owner,
+    repository: options.repository,
+    from: options.from,
+    to: options.to,
+    token: options.token,
+    fetch: options.fetch,
+  };
   if (
+    typeof options.owner !== 'string' ||
+    typeof options.repository !== 'string' ||
+    typeof options.from !== 'string' ||
+    typeof options.to !== 'string' ||
+    typeof options.token !== 'string' ||
+    typeof options.fetch !== 'function' ||
     !validRepository(options.owner, options.repository) ||
     !canonicalUtc(options.from) ||
     !canonicalUtc(options.to) ||

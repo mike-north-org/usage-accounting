@@ -76,6 +76,49 @@ const job = {
   labels: ['ubuntu-latest'],
 };
 
+it('captures a synchronous batch before the first ledger read', async () => {
+  const source = fixture();
+  const next = { ...job, id: 203, labels: ['ubuntu-latest'] };
+  const sink = {
+    ...source,
+    line: async (id: Parameters<typeof source.line>[0]) => {
+      next.labels[0] = 'windows-latest';
+      return source.line(id);
+    },
+  };
+  await readObservations(
+    [
+      { job, context },
+      { job: next, context },
+    ],
+    sink,
+  );
+  expect(
+    (await source.line(activityId('github-actions:303/203/1')))?.facts
+      .dimensions['runner-class'],
+  ).toBe('actions_linux');
+});
+
+it('skips a sparse label array and records the next job', async () => {
+  const source = fixture();
+  const labels = new Array<string>(2);
+  labels[1] = 'ubuntu-latest';
+  const result = await readObservations(
+    [
+      { job: { ...job, labels }, context },
+      { job: { ...job, id: 203 }, context },
+    ],
+    source,
+  );
+  expect(result).toMatchObject({
+    recorded: 1,
+    skipped: { 'invalid-labels': 1 },
+  });
+  expect(
+    await source.line(activityId('github-actions:303/203/1')),
+  ).toBeDefined();
+});
+
 it('writes version two and counts version one evidence as unsupported', async () => {
   const source = fixture();
   const parsed = parseJob(job, context);
