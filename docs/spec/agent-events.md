@@ -1,0 +1,80 @@
+# Parsed agent events
+
+Status: Proposed, **provisional**. The package `@usage-accounting/agent-events` is a stand-in. It is expected to move out of this repository into a separate parser library that owns local agent log formats. Its names are proposed, pending confirmation.
+
+Depends on [domain.md](domain.md), [core.md](core.md) and [sources.md](sources.md).
+
+## 1. Purpose
+
+Reading a local agent log is a different job from accounting for it. A log format changes when the agent tool ships a release; accounting rules change for other reasons (domain.md section 4). This document splits the two:
+
+- an **event parser** turns native log records into _parsed agent events_: typed, append-only facts with stable ids and timestamps that keep the native record's non-content fields;
+- an **accounting consumer** (section 5) turns parsed events into ledger records.
+
+Accounting depends only on the event contract, never on a native format. Any producer that emits valid events, including a future parser library or a stored event table, can feed it.
+
+## 2. The event contract
+
+Every event is a JSON-serializable object with these fields.
+
+| Field        | Meaning                                                                                                                                                                                                                                         |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema`     | The contract version, `agent-events/0`. A consumer must skip an event with another version and say so.                                                                                                                                          |
+| `id`         | Stable event id, `<source>:<local>`. It derives from native identifiers only, never from a file name, line position, read time or clock. Reading the same native record again, from any copy of the file, gives the same id and the same event. |
+| `source`     | The producing tool, a lowercase name such as `claude-code` or `codex`.                                                                                                                                                                          |
+| `kind`       | What the event says (section 3).                                                                                                                                                                                                                |
+| `occurredAt` | When it happened, as a canonical core `Instant`.                                                                                                                                                                                                |
+| `session`    | `{ id, parentId?, cwd?, branch? }`: the native session, the parent session for a subagent when known, the working directory and git branch.                                                                                                     |
+| `raw`        | The native record's fields, minus content (section 4). Kept so later consumers can use fields this contract does not type yet.                                                                                                                  |
+
+Events are facts. They are never edited; a producer that learns more emits a new event with its own id. Two events can describe the same native activity (a streamed message written once partially and once complete). The `kind`-specific key (for example `response.id`) groups them; consumers decide which observation wins.
+
+Consumers order events by `occurredAt`, then `id`, never by arrival. There is no event bus: a consumer takes an iterable of events, in any order and chunking, and must give the same result.
+
+## 3. Kinds
+
+### 3.1 `model-response`
+
+One observation of one model response.
+
+- `response`: `{ id, requestId?, vendor, model, stopReason, complete, sidechain? }`. `id` is the vendor's response id and is the grouping key. `complete` is true when the native record carries a stop reason. `sidechain` is true for subagent traffic when the format says so.
+- `usage`: non-negative safe integers. `input`, `output`, `cacheRead` and `cacheWrite` are required. `cacheWrite5m`, `cacheWrite1h`, `reasoningOutput`, `webSearchRequests` and `webFetchRequests` are optional. The two cache-lifetime values are subsets of `cacheWrite`, not additions to it.
+
+### 3.2 `turn-duration`
+
+Wall-clock time an agent spent on one turn, as reported by the tool.
+
+- `turn`: `{ id, durationMs }`. `durationMs` is a non-negative safe integer. `occurredAt` is when the turn ended.
+
+Turns of a subagent run inside the parent's turn. Durations therefore overlap, and summing them across sessions measures agent time, not elapsed time.
+
+## 4. Content stays out
+
+Events must never carry conversation text, prompts, tool inputs or outputs, file contents or command lines in typed fields. A producer builds `raw` from the native record with content removed:
+
+- these keys are dropped at any depth: `content`, `text`, `thinking`, `signature`, `toolUseResult`, `summary`, `prompt`, `input`, `output`, `arguments`, `command`, `stdout`, `stderr`, `result`, `message` when its value is a string, and any key starting with `task_description`;
+- any remaining string longer than 256 characters is replaced by `{ "$omitted": "long-string", "length": n }`.
+
+_Note._ This is best effort. Accounting never reads `raw`, so nothing in it reaches the ledger. A durable event store must still treat `raw` as private data.
+
+## 5. Accounting consumer
+
+The consumer `@usage-accounting/source-agent-events` (proposed name) records events through a scoped source handle and follows the reader contract in sources.md section 1: facts converge to the highest-ranked observation, attribution converges when copies agree, and disagreements are counted and named.
+
+- **Model responses.** The activity id is `<source>:<response.id>`, the same id the per-format readers use, so a mixed setup is detected as `unsupported-evidence` skips rather than counted twice. The source id is `agent-events:<source>`. Measurements use the model-usage vocabulary; dimensions are `vendor` and `model`. Hints are `<source>:session`, `<source>:project` (from `cwd`) and `<source>:branch`, at the event time. Observations rank by completeness, then output tokens, then total tokens, then the canonical measurement tuple, then event id, then the event-time-and-dimensions tuple.
+- **Turn durations.** The activity id is `<source>:turn/<turn.id>`, measured in `agent-time:wall-seconds` (unit `seconds`, scale up to 3), with dimension `agent` set to the source. Hints are the same as for model responses.
+- Cost is unknown with reason `not priced by source`; funding is unknown. A duration has no rate card, so its cost stays unknown until reports handle unpriced resources (issue 42).
+- Unsafe identifiers, paths and branch names are skipped as `unsafe-identifier`, with the rules the Claude Code reader uses. Invalid events are skipped as `invalid-event`, other schema versions as `unsupported-schema` and unknown kinds as `unsupported-kind`.
+
+## 6. Disk helper
+
+`readJsonlFile(path, parser)` streams a JSONL file through a format parser and yields events plus counts of lines ignored or skipped by reason. The caller supplies paths; the helper never reads the environment or chooses a home directory.
+
+## 7. Claude Code parser
+
+`parseClaudeCodeLine(line)` reads one Claude Code (or Cowork) transcript line.
+
+- Assistant records with `message.usage` give a `model-response` event with id `claude-code:<uuid>`. Required: `uuid`, `timestamp`, session id (`sessionId`, or `session_id`), `message.id`, `message.model` and the four base token counts.
+- System records with subtype `turn_duration` and an integer `durationMs` give a `turn-duration` event with id `claude-code:<uuid>`, turn id the record's `uuid`.
+- Unknown fields do not make a record unreadable. Known fields are typed; everything else stays in `raw`.
+- Other record types are `ignored` by type. Records that are not JSON objects, or lack a required field, are `skipped` by reason.
