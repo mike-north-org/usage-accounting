@@ -68,19 +68,29 @@ export interface ReadSummary {
 }
 
 /** Hash posting inputs without placing attribution values in facts. */
+function hintKey(hints: RecordInput['hints']): string {
+  return JSON.stringify(hints.map(({ kind, value, at }) => [kind, value, at]));
+}
+
+/** Hash posting inputs without placing attribution values in facts. */
 function postingAlias(input: RecordInput): ReturnType<typeof activityId> {
-  const hash = createHash('sha256')
-    .update(JSON.stringify(input.hints))
-    .digest('hex');
+  const hash = createHash('sha256').update(hintKey(input.hints)).digest('hex');
   return activityId(`${input.id}/posting/${hash}`);
 }
 
-/** Evidence orders complete observations by a canonical facts tuple. */
+/** Project only the facts owned by this reader, in a stable field order. */
 function observationKey(input: RecordInput): string {
+  const facts = input.facts;
   return JSON.stringify([
-    input.facts.occurredAt,
-    input.facts.measurements.map((m) => [m.meter, m.value.toString()]),
-    input.facts.dimensions,
+    facts.occurredAt,
+    facts.measurements
+      .filter((m) => m.meter === names.wallSeconds)
+      .map((m) => [m.meter, m.value.toString()]),
+    [
+      facts.dimensions[dimensions.runnerVendor],
+      facts.dimensions[dimensions.runnerClass],
+      facts.dimensions[dimensions.os],
+    ],
   ]);
 }
 
@@ -88,13 +98,25 @@ function observationKey(input: RecordInput): string {
 function compareFacts(a: ActivityFacts, b: ActivityFacts): number {
   if (a.occurredAt !== b.occurredAt)
     return a.occurredAt > b.occurredAt ? 1 : -1;
-  const leftDuration = a.measurements[0]?.value;
-  const rightDuration = b.measurements[0]?.value;
+  const leftDuration = a.measurements.find(
+    (m) => m.meter === names.wallSeconds,
+  )?.value;
+  const rightDuration = b.measurements.find(
+    (m) => m.meter === names.wallSeconds,
+  )?.value;
   if (!leftDuration || !rightDuration) throw new Error('Missing wall time');
   const duration = leftDuration.compare(rightDuration);
   if (duration !== 0) return duration;
-  const left = JSON.stringify(a.dimensions);
-  const right = JSON.stringify(b.dimensions);
+  const left = JSON.stringify([
+    a.dimensions[dimensions.runnerVendor],
+    a.dimensions[dimensions.runnerClass],
+    a.dimensions[dimensions.os],
+  ]);
+  const right = JSON.stringify([
+    b.dimensions[dimensions.runnerVendor],
+    b.dimensions[dimensions.runnerClass],
+    b.dimensions[dimensions.os],
+  ]);
   return left === right ? 0 : left > right ? 1 : -1;
 }
 
@@ -132,22 +154,15 @@ function readKey(facts: ActivityFacts, id: string): string | undefined {
         tuple[1][0][0] !== names.wallSeconds ||
         typeof tuple[1][0][1] !== 'string' ||
         !/^(0|[1-9][0-9]*)$/.test(tuple[1][0][1]) ||
-        !tuple[2] ||
-        typeof tuple[2] !== 'object' ||
-        Array.isArray(tuple[2]) ||
+        !Array.isArray(tuple[2]) ||
+        tuple[2].length !== 3 ||
+        tuple[2].some(
+          (value: unknown) => typeof value !== 'string' || !safe(value),
+        ) ||
         JSON.stringify(tuple) !== key
       )
         return undefined;
       instant(tuple[0]);
-      const dims = tuple[2] as Record<string, unknown>;
-      if (
-        Object.keys(dims).sort().join(',') !==
-          'os,runner-class,runner-vendor' ||
-        Object.values(dims).some(
-          (value) => typeof value !== 'string' || !safe(value),
-        )
-      )
-        return undefined;
       return key;
     }
   } catch {
@@ -213,10 +228,7 @@ export async function readObservations(
           (summary.skipped['unsupported-evidence'] ?? 0) + 1;
         break;
       }
-      if (
-        !conflict &&
-        JSON.stringify(current.hints) !== JSON.stringify(input.hints)
-      ) {
+      if (!conflict && hintKey(current.hints) !== hintKey(input.hints)) {
         conflict = true;
         summary.conflictingHints++;
         if (!summary.conflictingActivities.includes(current.id))
@@ -236,7 +248,18 @@ export async function readObservations(
           lineId: current.id,
           revision,
           correctionKey,
-          facts,
+          facts: {
+            ...facts,
+            measurements: [
+              ...current.facts.measurements.filter(
+                (m) => m.meter !== names.wallSeconds,
+              ),
+              ...facts.measurements,
+            ],
+            dimensions: { ...current.facts.dimensions, ...facts.dimensions },
+            cost: current.facts.cost,
+            funding: current.facts.funding,
+          },
         });
         summary.recorded++;
         break;

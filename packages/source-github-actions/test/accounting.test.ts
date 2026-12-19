@@ -7,6 +7,7 @@ import {
   instant,
   ledgerId,
   MeterRegistry,
+  meterId,
   sourceId,
   activityId,
 } from '@usage-accounting/core';
@@ -26,6 +27,11 @@ import {
 function fixtureBooks(ledger = new MemoryLedger(ledgerId('ledger-a'))) {
   const meters = new MeterRegistry();
   registerMeters(meters);
+  meters.register({
+    id: meterId('ci:billable-minutes'),
+    unit: 'minutes',
+    maxScale: 0,
+  });
   const books = createBooks({
     ledgers: [ledger],
     index: new MemoryIdentityIndex(),
@@ -62,6 +68,137 @@ const job = {
   completed_at: '2026-01-01T00:00:01Z',
   labels: ['ubuntu-latest'],
 };
+
+it('converges when ledger returns dimension keys in canonical order', async () => {
+  const run = async (labels: string[]) => {
+    const source = fixture();
+    const reorder = <
+      T extends { facts: { dimensions: Record<string, string> } },
+    >(
+      line: T,
+    ): T => ({
+      ...line,
+      facts: {
+        ...line.facts,
+        dimensions: Object.fromEntries(
+          Object.entries(line.facts.dimensions).sort(([a], [b]) =>
+            a.localeCompare(b),
+          ),
+        ),
+      },
+    });
+    const sink = {
+      ...source,
+      line: async (id: Parameters<typeof source.line>[0]) => {
+        const line = await source.line(id);
+        return line ? reorder(line) : line;
+      },
+      record: async (...args: Parameters<typeof source.record>) => {
+        const result = await source.record(...args);
+        return result.status === 'ambiguous'
+          ? result
+          : { ...result, line: reorder(result.line) };
+      },
+    };
+    for (const label of labels)
+      await readObservations(
+        [{ job: { ...job, labels: [label] }, context }],
+        sink,
+      );
+    const before = await source.line(activityId('github-actions:303/202/1'));
+    await readObservations(
+      [{ job: { ...job, labels: [labels.at(-1)] }, context }],
+      sink,
+    );
+    const after = await source.line(activityId('github-actions:303/202/1'));
+    expect(after?.revision).toBe(before?.revision);
+    return after?.facts.dimensions;
+  };
+  expect(await run(['ubuntu-latest', 'windows-latest'])).toEqual(
+    await run(['windows-latest', 'ubuntu-latest']),
+  );
+});
+
+it('does not report hint conflicts when stored hint object keys are reordered', async () => {
+  const source = fixture();
+  const sink = {
+    ...source,
+    record: async (...args: Parameters<typeof source.record>) => {
+      const result = await source.record(...args);
+      return result.status === 'ambiguous'
+        ? result
+        : {
+            ...result,
+            line: {
+              ...result.line,
+              hints: result.line.hints.map(({ kind, value, at }) => ({
+                at,
+                kind,
+                value,
+              })),
+            },
+          };
+    },
+  };
+  expect(await readObservations([{ job, context }], sink)).toMatchObject({
+    recorded: 1,
+    conflictingHints: 0,
+  });
+});
+
+it('accepts and preserves composer-derived measurements on recording and correction', async () => {
+  const source = fixture();
+  const derived = {
+    meter: meterId('ci:billable-minutes'),
+    value: Decimal.parse('1'),
+  };
+  const price = (facts: Parameters<typeof source.record>[0]['facts']) => ({
+    ...facts,
+    measurements: [
+      derived,
+      ...facts.measurements.filter((m) => m.meter !== derived.meter),
+    ],
+    cost: {
+      kind: 'priced' as const,
+      amounts: [
+        {
+          amount: Decimal.parse('2'),
+          currency: 'USD',
+          basis: 'estimate' as const,
+        },
+      ],
+    },
+  });
+  const sink = {
+    ...source,
+    record: (
+      input: Parameters<typeof source.record>[0],
+      opts?: Parameters<typeof source.record>[1],
+    ) => source.record({ ...input, facts: price(input.facts) }, opts),
+    correct: (input: Parameters<typeof source.correct>[0]) =>
+      source.correct({ ...input, facts: price(input.facts) }),
+  };
+  expect(await readObservations([{ job, context }], sink)).toMatchObject({
+    recorded: 1,
+    skipped: {},
+  });
+  expect(
+    await readObservations(
+      [{ job: { ...job, completed_at: '2026-01-01T00:00:10Z' }, context }],
+      sink,
+    ),
+  ).toMatchObject({ recorded: 1, skipped: {} });
+  const line = await source.line(activityId('github-actions:303/202/1'));
+  expect(
+    line?.facts.measurements.map((m) => [m.meter, m.value.toString()]),
+  ).toEqual(
+    expect.arrayContaining([
+      ['ci:billable-minutes', '1'],
+      ['ci:wall-seconds', '10'],
+    ]),
+  );
+  expect(line?.facts.cost.kind).toBe('priced');
+});
 
 it('accepts a public parser input recorded before a replay', async () => {
   const source = fixture();
