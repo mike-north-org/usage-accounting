@@ -143,7 +143,7 @@ interface FundingFact {
 
 Recorded windows say what was scheduled. The **effective windows** of an allowance pool at a cut are computed from them:
 
-1. Order the pool's windows by start. Windows with the same start and the same body count once. If they differ, there is one window with that start, the earliest end and an unknown capacity, and a problem is reported (section 8). A window that ends after the next one starts is cut short there; both then have unknown capacity, and a problem is reported.
+1. Order the pool's windows by start. Windows with the same start and the same body count once. If they differ, there is one window with that start, the earliest end and an unknown capacity, and a problem is reported (section 8). A window that ends after the next one starts is cut short there; both then have unknown capacity, and a problem is reported. For this step, a window with a `moved` reset strictly inside it ends at the first such reset, so the new schedule's window does not overlap it.
 2. Apply resets in time order. A reset strictly inside a window ends that window at `reset.at`.
    - `kept`: a new window begins at `reset.at` and runs to the original end, with the reset's capacity if given, otherwise the capacity of the window it interrupted.
    - `moved`: nothing follows until the next recorded window starts. The caller records that window when it is known, and withdraws recorded windows of the old schedule that will not happen.
@@ -236,7 +236,7 @@ interface LineFunding {
     basis: 'reported' | 'inferred';
   }[];
   unresolved: readonly {
-    pools: readonly PoolId[]; // one: drawn from this pool, amount unknown. Several: from one or more of these. None: nothing is known
+    pools: readonly PoolId[]; // may have been drawn on; none when nothing is known. Only the reason 'amount-not-published' means the pool certainly was
     amount?: Decimal; // when known
     unit?: string; // present with amount
     reason: string;
@@ -256,7 +256,13 @@ A line is **earlier** than another if its `billedAt` is earlier, or if both have
 
 For a line billed at `t`, each pool in a tier has a **low** and a **high** bound on what it could still take. High counts only draws that are certain; low also counts every draw that is merely possible.
 
-An amount is **available** at `t` if that much is left then, and drawing it would leave every reported draw in that pool that is later or tied as fully covered as it was without it. High is the largest available amount after the certain draws of earlier lines. Low is the same after their certain and possible draws, and after the whole amount of every tied inferred line that names the pool. Neither is below zero.
+An amount is **available** at `t` if that much is left then, and drawing it would leave every reported draw in that pool that is later or tied as fully covered as it was without it. Three amounts follow, none below zero:
+
+- **high**: the largest available amount after the certain draws of earlier lines;
+- **tied high**: the same, after also taking every tied inferred line's amount for this pool;
+- **low**: the same as tied high, after also taking earlier lines' possible draws.
+
+A tied line counts by its demand alone, never by its result: the amount of its part for this pool. An earlier line that was placed whole and left unresolved counts the same way, as a possible draw on each pool it names. A part without an amount is an unknown amount (rule 2 below). Draws at one instant are applied with reported ones first. An inferred draw beyond what is left is dropped, unless the pool overshoots.
 
 For a pool that overshoots, reported draws of later lines are ignored, those of tied lines count against low only, and any draw beyond what is left is taken from the next grant in the window.
 
@@ -268,13 +274,13 @@ Capacity is:
 
 Then, in this order:
 
-1. **Unknown.** If there is no window at `t`, high is unlimited and low is 0. The same holds if the capacity, or a grant in effect, is unknown. Any other grant of unknown amount, such as one that has expired or has yet to take effect, counts as unlimited when computing high and as zero when computing low.
-2. **Unsized earlier draws.** If an earlier or tied line in the same window (or balance pool) drew or may have drawn an unknown amount, low is 0. A line unresolved as `ambiguous-arrangement`, `not-covered-by-rule`, `invalid-draw` or `invalid-demand` may have drawn an unknown amount on every pool it names. One with `no-arrangement` drew on no fully observed pool, by the meaning of that fact.
+1. **Unknown.** If there is no window at `t`, high and tied high are unlimited and low is 0. The same holds if the capacity, or a grant in effect, is unknown. Any other grant of unknown amount, such as one that has expired or has yet to take effect, counts as unlimited when computing high and tied high, and as zero when computing low.
+2. **Unsized earlier draws.** If an earlier line in the same window (or balance pool) drew or may have drawn an unknown amount, or a tied line's demand has a part for the pool without an amount, low is 0. A line unresolved as `ambiguous-arrangement`, `not-covered-by-rule`, `invalid-draw` or `invalid-demand` may have drawn an unknown amount on every pool it names. One with `no-arrangement` drew on no fully observed pool, by the meaning of that fact.
 3. **Usage we cannot see.** Another repository, a web session or a teammate may have drawn on the pool. Low is 0 unless the pool's `FullyObserved` facts, taken together, cover it from the start of the window (for a balance pool, from its first grant) through `t`.
-4. **Exhaustion.** An `Exhausted` fact in the same window **before** `t`, with no grant effective from that instant through `t`, makes both 0.
-5. **Headroom.** A reading in the same window whose `coversThrough` is at or after `t`, with no grant effective after `t` and up to `coversThrough`, proves the pool did not run out at `t` if it shows something left: `remaining` above 0, `used-fraction` below 1, or `used` below the known total of the window's capacity and the grants in effect at `coversThrough`. For a sized demand (6.4), low becomes equal to high. For a demand placed whole it proves the usage fitted only if the pool overshoots; otherwise too little may have been left for it. For a balance pool the same applies without a window. A displayed fraction of 1 proves nothing, because displays round.
+4. **Exhaustion.** An `Exhausted` fact in the same window (or balance pool) **before** `t`, with no grant effective from that instant through `t`, makes all three 0.
+5. **Headroom.** A reading in the same window whose `coversThrough` is at or after `t`, with no grant effective after `t` and up to `coversThrough`, proves the pool did not run out at `t` if it shows something left: `remaining` above 0, `used-fraction` below 1, or `used` below the known total of the window's capacity and the grants in effect at `coversThrough`. For a sized demand (6.4), low becomes equal to tied high. For a demand placed whole it proves the usage fitted only if the pool overshoots; otherwise too little may have been left for it. For a balance pool the same applies without a window. A displayed fraction of 1 proves nothing, because displays round.
 
-A pool with both headroom and exhaustion for `t` is a **conflict**. For a sized demand, so is a pool with headroom whose high is less than both the least amount reaching the tier and the low of every other pool in the tier. A line whose tier has a conflict is unresolved for its whole amount, across that tier and later ones, plus any earlier tier it may have drawn on; reason `conflicting-evidence`.
+A pool with both headroom and exhaustion for `t` is a **conflict**. For a sized demand, so is a pool with headroom whose high is less than both the least amount reaching the tier and the low of every other pool in the tier that has no headroom. A conflict counts only in a tier that some of the amount may reach. The line is then unresolved for its whole amount, across that tier and later ones, plus any earlier tier it may have drawn on; reason `conflicting-evidence`.
 
 ### 6.4 Placement
 
@@ -284,21 +290,21 @@ Take the first that applies: the line has no single arrangement (5.1); it report
 
 **Inferred, sized.** A demand is sized when every part of every tier has the same amount `x` and unit and none of its pools overshoots. It can be divided between tiers. Two bounds are carried from tier to tier: the least and the most that reaches it, both `x` at the first.
 
-For each tier, let `low` and `high` be the smallest low and the smallest high among its pools. The tier takes
+For each tier, let `low`, `tied high` and `high` be the smallest of each among its pools. The tier takes
 
-- at least `min(least, low)`, or `min(least, high)` in the last tier when all its pools have a window, since nothing else could have taken it;
+- at least `min(least, low)`, or `min(least, tied high)` in the last tier when all its allowance pools have a window, since nothing else could have taken it;
 - at most `min(most, high)`.
 
 It passes on at least `least − min(least, high)` and at most `most − min(most, low)`.
 
 What a tier takes at least is **certain**: an inferred draw on each of its pools. The difference up to the most is **possible**, and counts only against low for later lines. Whatever of `x` is not certain in some tier is one unresolved entry with that amount, naming every pool with a possible draw. Its reason is `capacity-exceeded` if some amount certainly passes the last tier, otherwise `not-evidenced`.
 
-**Inferred, not sized.** Any other demand is placed whole or not at all. Take the first tier in which no pool has a high of 0. The line drew on that tier if none of its pools has a conflict, every pool has a window, no part's amount is above its pool's high (a pool that overshoots is exempt), and one of these holds:
+**Inferred, not sized.** Any other demand is placed whole or not at all. Take the first tier that has a conflict, or in which no pool has a high of 0. If it has a conflict, the line is unresolved, without an amount, across this tier and later ones, reason `conflicting-evidence`. Otherwise the line drew on that tier if every allowance pool in it has a window, no part's amount is above its pool's tied high (a pool that overshoots is exempt), and one of these holds:
 
 - it is the last tier;
 - every pool is open, or has a low of at least the part's amount, or overshoots and has headroom or a low above 0.
 
-Each pool then gets an inferred draw where its part has an amount, or an unresolved entry naming only that pool, reason `amount-not-published`. Otherwise the line is unresolved, without an amount, across this tier and later ones, reason `not-evidenced`. If every tier has a pool with a high of 0, it is unresolved with no pools, reason `capacity-exceeded`.
+Each pool then gets an inferred draw where its part has an amount, or an unresolved entry naming only that pool, reason `amount-not-published`. Otherwise the line is unresolved, without an amount, across this tier and later ones, reason `not-evidenced`. If there is no such tier, it is unresolved with no pools, reason `capacity-exceeded`.
 
 ### 6.5 Examples
 
@@ -371,7 +377,7 @@ interface PoolState {
   window?: { start: Instant; end: Instant };
   capacity?: Decimal; // with every grant effective at or before `at`; absent when unknown, and for open pools
   drawn: Decimal; // reported and inferred draws billed at or before `at`
-  expired?: Decimal; // balance pools: the unused part of grants that had expired
+  expired?: Decimal; // balance pools: the unused part of grants that had expired; absent when one of them has an unknown amount, or either count below is not zero
   unresolvedLines: number; // lines up to `at` with an unresolved entry naming this pool, of known amount or not
   unplacedLines: number; // lines up to `at` unresolved with no pools; they may belong to any pool
   reading?: Reading;
@@ -382,7 +388,7 @@ interface PoolState {
 - All amounts cover the window up to `at`; for balance and open pools, everything up to `at`. When `at` is in no window of an allowance pool, `window` and `capacity` are absent and the counts and `drawn` are zero.
 - **Overdraft.** Reported draws are never clamped. When they exceed capacity, `drawn` is larger than `capacity` and the problem `overdrawn` is reported. In an allowance the excess ends with the window.
 - `reading` is the one for this window with the latest `coversThrough` (or `observedAt` when absent) at or before `at`; ties go to the later `observedAt`, then the higher fact key.
-- `unaccounted` is what that reading says was used, less what the ledger drew, both as at `coversThrough`. A `remaining` reading is turned into usage with the capacity, less expired credit, at that instant. It is present only when `coversThrough` is given, both sides are known in the pool's unit, and both counts of unresolved lines are zero up to then. Positive means usage we never saw; negative means the ledger or a fact is wrong. It is shown and never booked.
+- `unaccounted` is what that reading says was used, less what the ledger drew, both as at `coversThrough`. A `remaining` reading is turned into usage with the capacity, less expired credit, at that instant; a `used-fraction` is multiplied by the capacity. It is present only when `coversThrough` is given, both sides are known in the pool's unit, and both counts of unresolved lines are zero up to then. Positive means usage we never saw; negative means the ledger or a fact is wrong. It is shown and never booked.
 
 There is no `remaining` field: capacity less recorded draws would look like a balance while ignoring usage we cannot see. The provider's own figure is `reading`.
 
@@ -405,17 +411,19 @@ interface PoolReport {
 
 interface PoolTotals {
   drawn: { reported: Decimal; inferred: Decimal };
-  lines: number; // that certainly drew on the pool, sized or not
+  lines: number; // with a draw on the pool, or an 'amount-not-published' entry for it
   quantities: readonly Quantity[]; // of those lines, one per meter
-  possible: { lines: number; quantities: readonly Quantity[] }; // that may have drawn on it and are not in `lines`
+  possible: { lines: number; quantities: readonly Quantity[] }; // lines with any other unresolved entry naming it, and not in `lines`
 }
 ```
+
+When `at` is in no window of an allowance pool, the report has the state at `at` and is otherwise empty.
 
 When a provider publishes only a percentage, `drawn` is zero and `quantities` still shows each task's tokens in the window, beside the provider's reading. Splitting the percentage by those tokens would be an estimate, and is left to the reader of the report.
 
 ## 8. Problems
 
-A bad fact or line must not stop a report or vanish from it. `report` returns the problems in its period, and `problems(cut)` all of them, as `Problem`: `{ reason, pool?, activity?, factId? }`. Reasons are `invalid-draw`, `ambiguous-arrangement`, `overlapping-windows`, `conflicting-resets`, `conflicting-evidence`, `no-window` (a line whose arrangement names an allowance pool with no window at its billing time), `overdrawn`, and `invalid-demand` (a rule that threw, named an unknown role, or gave a non-positive or over-scale amount; the line is unresolved, with that reason, across every pool its arrangement binds). Errors are thrown only for the caller's own mistakes: an invalid argument, cut, or write.
+A bad fact or line must not stop a report or vanish from it. `report` returns the problems in its period, and `problems(cut)` all of them, as `Problem`: `{ reason, pool?, activity?, factId? }`. Reasons are `invalid-draw`, `ambiguous-arrangement`, `overlapping-windows`, `conflicting-resets`, `conflicting-evidence`, `no-window` (a line whose arrangement names an allowance pool with no window at its billing time), `overdrawn`, and `invalid-demand` (a rule that threw, named an unknown role or one role twice, or gave a non-positive or over-scale amount, or an invalid `billedAt` or `sequence`; the line is unresolved, with that reason, across every pool its arrangement binds). Errors are thrown only for the caller's own mistakes: an invalid argument, cut, or write.
 
 Error codes this entry point adds to `AccountingError`: `PoolConflict`, `FactConflict`, `UnknownPool`, `InvalidFundingFact`, `InvalidArrangement`, `UnknownRule`. It reuses `RevisionConflict`, `ScaleExceeded`, `OutsideAuthority` and `InvalidCut`.
 
@@ -431,9 +439,9 @@ Property tests:
 
 1. Results do not depend on the order in which lines and facts arrived.
 2. For a sized demand, inferred draws across tiers plus the unresolved amount equal the demand.
-3. In every window, inferred plus reported draws never exceed capacity plus grants, unless reported draws alone do or the pool overshoots.
+3. In every window, inferred plus reported draws never exceed capacity plus grants, unless reported draws alone do or the pool overshoots. This holds even when the recorded facts contradict each other.
 4. A read at a cut gives the same answer after any later write.
-5. **Soundness.** Generate a full history and bill it exactly. Then hide some lines, sizes, capacities and readings, and declare pools fully observed only where that is true. All grants, resets and window times that happened are recorded; a capacity or grant amount may be missing. Include tied lines billed in random order, and pools that overshoot. Every inferred draw is at most what the full history billed to that pool for that line. An unresolved entry always names every pool that took the rest.
+5. **Soundness.** Generate a full history and bill it exactly. Then hide some lines, sizes, capacities and readings, and declare pools fully observed only where that is true. All grants, resets and window times that happened are recorded; a capacity or grant amount may be missing. Include tied lines billed in random order, and pools that overshoot. Every inferred draw is at most what the full history billed to that pool for that line. Unresolved entries name every pool that took the rest, except for lines with no arrangement.
 6. A line counts once per pool and once per ancestor.
 7. Recording a reset late gives the same result as recording it on time.
 8. A package handle can never change a pool, or a fact from a source, outside its authority.
