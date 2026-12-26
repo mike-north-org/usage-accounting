@@ -1,6 +1,7 @@
 /** Pricing, coverage and presentation rules owned by the example itself. */
-import { symlinkSync } from 'node:fs';
+import { symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { message, rollout, task, Workspace } from './fixture.ts';
 
@@ -70,12 +71,26 @@ describe('Codex rollouts', () => {
     });
   });
 
-  it('leaves usage through another provider unknown', () => {
+  it.each([
+    ['through another provider', { provider: 'example-gateway' }],
+    ['from before the rate card', { at: '2026-12-01T00:00:00Z' }],
+    ['with a cache write the card cannot price', { written: 100 }],
+  ])('leaves usage %s unknown', (_, fields) => {
     workspace.transcript(
       'codex/sessions/a.jsonl',
-      rollout('a', { provider: 'example-gateway', input: 1_000 }),
+      rollout('a', { input: 1_000, ...fields }),
     );
     expect(total()).toMatchObject({ unknownCost: 1, money: [] });
+  });
+
+  it('reads compressed rollouts and counts a root that does not exist', () => {
+    const rows = rollout('a', { input: 1_000 });
+    writeFileSync(
+      join(workspace.dir, 'codex/archived/a.jsonl.zst'),
+      zstdCompressSync(rows.map((row) => JSON.stringify(row) + '\n').join('')),
+    );
+    expect(total()).toMatchObject({ lines: 1, money: [{ exact: '0.002' }] });
+    expect(workspace.run()).toMatch(/read codex .*missing-root 1/);
   });
 
   it('counts an archived copy once and shows labels it had to omit', () => {

@@ -1,4 +1,5 @@
 /** Replay configured evidence into fresh books and display its known and unknown costs. */
+import { existsSync } from 'node:fs';
 import { readFile, readdir, lstat, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, parse, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -117,8 +118,15 @@ async function readRoots<T>(
 ) {
   const files: T[] = [];
   let symlink = 0;
+  let missingRoot = 0;
   for (const root of roots) {
     const path = resolve(base, root);
+    // Codex creates some directories only when needed, so a missing root is
+    // counted rather than fatal.
+    if (!existsSync(path)) {
+      missingRoot++;
+      continue;
+    }
     if (await hasSymlink(path)) {
       symlink++;
       continue;
@@ -126,7 +134,7 @@ async function readRoots<T>(
     for (const file of await logPaths(path, name, () => symlink++))
       files.push(await read(file));
   }
-  return { skipped: { symlink }, files };
+  return { skipped: { symlink, 'missing-root': missingRoot }, files };
 }
 /** Check each component before traversal, including configured roots. */
 async function hasSymlink(path: string): Promise<boolean> {

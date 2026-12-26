@@ -69,7 +69,7 @@ export function message(
   };
 }
 
-/** One Codex rollout holding a single response; `input` includes `cached`. */
+/** One Codex rollout holding a single response; `input` includes `cached` and `written`. */
 export function rollout(
   id: string,
   fields: {
@@ -80,13 +80,20 @@ export function rollout(
     at?: string;
     input?: number;
     cached?: number;
+    written?: number;
     output?: number;
     reasoning?: number;
   } = {},
 ) {
   const timestamp = fields.at ?? '2026-12-20T00:00:00Z';
   const session = fields.session ?? 'session-work';
-  const { input = 0, cached = 0, output = 0, reasoning = 0 } = fields;
+  const {
+    input = 0,
+    cached = 0,
+    written = 0,
+    output = 0,
+    reasoning = 0,
+  } = fields;
   return [
     {
       timestamp,
@@ -110,7 +117,7 @@ export function rollout(
         usage: {
           input_tokens: input,
           cached_input_tokens: cached,
-          cache_write_input_tokens: 0,
+          cache_write_input_tokens: written,
           output_tokens: output,
           reasoning_output_tokens: reasoning,
           total_tokens: input + output,
