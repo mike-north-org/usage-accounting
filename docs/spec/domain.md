@@ -90,7 +90,7 @@ Each has a property test in core (see the Validation notes in core.md). Invarian
 ## 7. Questions the libraries must answer
 
 - What did this task cost in total, split into planning and execution, by model, tool and CI?
-- How much of each meter (tokens, requests, CI job time, and agent time once a reader measures it) did this task use, with no prices configured?
+- How much of each meter (tokens, requests, CI job time, agent time) did this task use, with no prices configured?
 - What did this pull request's CI cost, by runner vendor and class, and how much came from included minutes versus paid?
 - How much of this allowance window has been drawn, by which cost objects, and what reading did we last see?
 - What is in suspense, how much, and how old? Which costs are estimates or unknown?
