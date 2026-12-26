@@ -116,7 +116,7 @@ function splitRow(
   const start = line.lastIndexOf(` ${open}`, end);
   const name = line.slice(2, Math.max(start, 2));
   const label = line.slice(start + 2, Math.max(end, 0));
-  if (end < 0 || start < 0 || name === '' || /[[\]()]/.test(label))
+  if (end < 0 || start < 0 || name === '' || /[[\]]/.test(label))
     return undefined;
   return { name, label, usage: line.slice(end + close.length + 2) };
 }

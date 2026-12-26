@@ -181,6 +181,19 @@ it('keeps every model of a row without dividing its counts', () => {
   expect(observation?.total.stated).toBe('200K');
 });
 
+it('reads model names that contain parentheses', () => {
+  const model = 'ModelA (large context)';
+  const result = report(
+    'By model:',
+    `- ${model} (1): ${usage}`,
+    'Threads:',
+    row.replace('ModelA', model),
+  );
+  expect(result.skipped).toEqual({});
+  expect(result.byModel.map((entry) => entry.model)).toEqual([model]);
+  expect(result.observations[0]?.models).toEqual([model]);
+});
+
 it.each([
   ['a dash for tokens', '- Idle [ModelA]: — tokens (—)', 'no-stated-usage'],
   [
