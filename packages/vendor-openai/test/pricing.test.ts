@@ -195,7 +195,7 @@ it('preserves token requirements on an explicitly selected card', () => {
   expect(result.kind).toBe('unknown');
 });
 
-it.each([names.cacheWrite, names.cacheWrite5m, names.cacheWrite1h])(
+it.each([names.cacheWrite5m, names.cacheWrite1h])(
   'classifies %s as unsupported without an included disposition',
   (meter) => {
     expect(Object.hasOwn(includedIn, meter)).toBe(false);
@@ -204,7 +204,7 @@ it.each([names.cacheWrite, names.cacheWrite5m, names.cacheWrite1h])(
     ).toBe(true);
     expect(card.entries.some((entry) => entry.meter === meter)).toBe(false);
     expect(card.unpriced?.find((rule) => rule.meter === meter)?.reason).toBe(
-      'Cache-write pricing is not supported by this card.',
+      'Only the total of cache writes has a rate on this card.',
     );
   },
 );
@@ -582,19 +582,81 @@ it('uses the published long-context rates for every token class', () => {
     expect(result.amounts[0]?.amount.toString()).toBe('0.0089');
 });
 
-it('returns unknown for cache-write measurements', () => {
+// Per million tokens, by hand: 1000 input + 2000 cached + 4000 written + 300 output.
+it.each([
+  // 2(.001) + 0.1(.002) + 2.5(.004) + 10(.0003)
+  ['gpt-6.2-sol', undefined, '0.0152'],
+  // 4(.001) + 0.2(.002) + 5(.004) + 15(.0003)
+  ['gpt-6.2-sol', 'long', '0.0289'],
+  // 0.1(.001) + 0.01(.002) + 0.125(.004) + 0.5(.0003)
+  ['gpt-6-luna', undefined, '0.00077'],
+  // 5(.001) + 0.5(.002) + 6.25(.004) + 30(.0003)
+  ['gpt-5.6-sol', undefined, '0.04'],
+  // An earlier model charges written tokens as input: 5(.005) + 0.5(.002) + 30(.0003)
+  ['gpt-5.5', undefined, '0.035'],
+  // 10(.005) + 1(.002) + 45(.0003)
+  ['gpt-5.5', 'long', '0.0655'],
+  // 1.75(.005) + 0.175(.002) + 14(.0003)
+  ['gpt-5.3-codex', undefined, '0.0133'],
+])('prices cache writes on %s, tier %s, at %s', (model, tier, expected) => {
   const result = price({
     occurredAt: instant('2026-12-19T12:00:00Z'),
-    dimensions: { vendor: 'openai', model: 'gpt-6.2-sol' },
+    dimensions: {
+      vendor: 'openai',
+      model,
+      ...(tier === undefined ? {} : { 'pricing-tier': tier }),
+    },
     measurements: [
-      { meter: names.input, value: Decimal.parse('100') },
-      { meter: names.output, value: Decimal.parse('50') },
-      { meter: names.cacheWrite, value: Decimal.parse('100') },
+      { meter: names.input, value: Decimal.parse('1000') },
+      { meter: names.cacheRead, value: Decimal.parse('2000') },
+      { meter: names.cacheWrite, value: Decimal.parse('4000') },
+      { meter: names.output, value: Decimal.parse('300') },
+    ],
+  });
+  if (result.kind !== 'priced') throw new Error(result.reason);
+  expect(result.amounts[0]?.amount.toString()).toBe(expected);
+});
+
+// The "30m write" columns of the pricing page, checked 2026-12-26.
+it.each([
+  ['gpt-6.3-astra', '10', '20'],
+  ['gpt-6.2-sol', '2.5', '5'],
+  ['gpt-6.1-terra', '1.25', '2.5'],
+  ['gpt-6-luna', '0.125', '0.25'],
+])('matches the published write rates for %s', (model, short, long) => {
+  const rates = card.entries
+    .filter((e) => e.meter === names.cacheWrite && e.match.model === model)
+    .map((e) => [e.match['pricing-tier'], e.unitPrice.toString()]);
+  expect(rates).toEqual([
+    [undefined, short],
+    ['long', long],
+  ]);
+});
+
+it('prices cache writes wherever it prices input', () => {
+  const rules = (meter: string) =>
+    card.entries
+      .filter((entry) => entry.meter === meter)
+      .map((entry) => JSON.stringify(entry.match))
+      .sort();
+  expect(rules(names.cacheWrite)).toEqual(rules(names.input));
+});
+
+it('leaves cache writes unknown where no long-context rate is published', () => {
+  const result = price({
+    occurredAt: instant('2026-12-19T12:00:00Z'),
+    dimensions: {
+      vendor: 'openai',
+      model: 'gpt-5.3-codex',
+      'pricing-tier': 'long',
+    },
+    measurements: [
+      { meter: names.input, value: Decimal.parse('1') },
+      { meter: names.cacheWrite, value: Decimal.parse('1') },
+      { meter: names.output, value: Decimal.parse('1') },
     ],
   });
   expect(result.kind).toBe('unknown');
-  if (result.kind === 'unknown')
-    expect(result.reason).toContain(names.cacheWrite);
 });
 
 it.each([names.cacheWrite5m, names.cacheWrite1h])(
