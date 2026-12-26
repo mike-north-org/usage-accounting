@@ -19,6 +19,6 @@
     "@usage-accounting/vocabulary-model-usage": "workspace:*"
   },
   "devDependencies": {
-    "typescript": "~6.0.0"
+    "typescript": "~7.1.2"
   }
 }
