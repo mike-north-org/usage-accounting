@@ -163,19 +163,17 @@ export function isBranchName(value: unknown): value is string {
   );
 }
 
-/** JSON with object keys sorted by code unit at every level: one encoding per value. */
+/** JSON with object keys sorted by UTF-16 code unit at every level: one encoding per value. */
 export function canonicalJson(value: unknown): string {
-  return JSON.stringify(value, (_key, member: unknown) => {
+  const plain = JSON.parse(JSON.stringify(value)) as unknown;
+  const encode = (member: unknown): string => {
+    if (Array.isArray(member)) return `[${member.map(encode).join(',')}]`;
     const object = asObject(member);
-    if (!object) return member;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(object).sort())
-      Object.defineProperty(sorted, key, {
-        value: object[key],
-        enumerable: true,
-      });
-    return sorted;
-  });
+    if (!object) return JSON.stringify(member);
+    const keys = Object.keys(object).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${encode(object[k])}`).join(',')}}`;
+  };
+  return encode(plain);
 }
 
 /** Canonical UTC instant with exactly three fractional digits, or undefined. */

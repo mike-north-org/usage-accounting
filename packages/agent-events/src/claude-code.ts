@@ -69,11 +69,12 @@ function parseJson(line: string): { value: unknown; plainInteger: Spelling } {
         member: unknown,
         context?: { source?: string },
       ): unknown {
+        // Without the source text, a number's spelling is unknown: fail closed.
         if (
           typeof member === 'number' &&
           Number.isInteger(member) &&
-          context?.source !== undefined &&
-          !/^-?(?:0|[1-9][0-9]*)$/.test(context.source)
+          (context?.source === undefined ||
+            !/^-?(?:0|[1-9][0-9]*)$/.test(context.source))
         ) {
           const keys = flagged.get(this) ?? new Set<string>();
           keys.add(key);

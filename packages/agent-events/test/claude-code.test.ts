@@ -682,4 +682,21 @@ describe('second review', () => {
     ).toBe(1);
     expect(Object.getPrototypeOf(counts.ignored)).toBe(Object.prototype);
   });
+
+  it('keeps a long string at the depth limit valid', () => {
+    const nest = (depth: number, leaf: unknown): unknown =>
+      depth === 0 ? leaf : { n: nest(depth - 1, leaf) };
+    const event = only(
+      JSON.stringify(assistant({ deep: nest(63, 'L'.repeat(300)) })),
+    );
+    expect(JSON.stringify(event.raw)).toContain('too-deep');
+    expect(checkEvent(event).ok).toBe(true);
+  });
+
+  it('sorts integer-like keys by code unit in the digest encoding', async () => {
+    const { canonicalJson } = await import('../src/index.js');
+    expect(canonicalJson({ b: 1, '10': 1, '9': 1, a: [{ d: 1, c: 2 }] })).toBe(
+      '{"10":1,"9":1,"a":[{"c":2,"d":1}],"b":1}',
+    );
+  });
 });

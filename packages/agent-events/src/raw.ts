@@ -39,10 +39,13 @@ export function isContentKey(key: string, value: unknown): boolean {
 function strip(value: unknown, depth: number): JsonValue | undefined {
   if (value === null || typeof value === 'boolean') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-  if (typeof value === 'string')
-    return value.length > MAX_RAW_STRING
-      ? { $omitted: 'long-string', length: value.length }
-      : value;
+  if (typeof value === 'string') {
+    if (value.length <= MAX_RAW_STRING) return value;
+    // The long-string marker is an object, so at the depth limit it becomes the depth marker.
+    return depth >= MAX_RAW_DEPTH
+      ? { $omitted: 'too-deep' }
+      : { $omitted: 'long-string', length: value.length };
+  }
   if (depth >= MAX_RAW_DEPTH) return { $omitted: 'too-deep' };
   if (Array.isArray(value)) {
     return value.map((item) => strip(item, depth + 1) ?? null);
