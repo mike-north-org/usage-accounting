@@ -71,6 +71,7 @@ A composer is the application code that wires the libraries together for your se
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | [`@usage-accounting/core`](packages/core)                                     | Books, ledgers, cost objects, reports, and generic pricing (`./pricing`) |
 | [`@usage-accounting/source-claude-code`](packages/source-claude-code)         | Reads local Claude Code transcripts                                      |
+| [`@usage-accounting/source-codex`](packages/source-codex)                     | Reads local Codex CLI rollouts                                           |
 | [`@usage-accounting/source-claude-projects`](packages/source-claude-projects) | Reads usage reports copied from Claude projects, as rounded ranges       |
 | [`@usage-accounting/source-github-actions`](packages/source-github-actions)   | Reads a repository's GitHub Actions jobs                                 |
 | [`@usage-accounting/vocabulary-model-usage`](packages/vocabulary-model-usage) | Shared meter IDs and dimension keys for model usage                      |
@@ -82,7 +83,6 @@ Meter and dimension names are proposed and may change before the first release.
 
 In v0.1 ([tracking issue](https://github.com/mike-north-org/usage-accounting/issues/25)):
 
-- A reader for local Codex sessions ([#12](https://github.com/mike-north-org/usage-accounting/issues/12)).
 - Codex sessions in the total-cost report, priced with the OpenAI list prices ([#17](https://github.com/mike-north-org/usage-accounting/issues/17)).
 
 Later ([v0.2 milestone](https://github.com/mike-north-org/usage-accounting/milestone/2)):
