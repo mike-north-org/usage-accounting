@@ -123,6 +123,36 @@ it('attributes recurring usage to the recurring task, not a thread', () => {
   ]);
 });
 
+it.each(['Daily at 9am', 'Every 2 hours', 'Mon/Wed', '0 9 * * *'])(
+  'returns the cadence %j as displayed',
+  (cadence) => {
+    const [subject] = subjects(report('Recurring:', `${row} · ${cadence}`));
+    expect(subject?.cadence).toBe(cadence);
+  },
+);
+
+it.each(['cache hit none', '1 in / 2 out'])(
+  'does not read the unfamiliar figure %j as a cadence',
+  (detail) => {
+    const result = report('Recurring:', `${row} · ${detail}`);
+    expect(result.observations).toEqual([]);
+    expect(result.skipped).toEqual({ 'malformed-row': 1 });
+  },
+);
+
+it('keeps counts when a derived figure is a dash, a fraction or singular', () => {
+  const result = report(
+    'Threads:',
+    row.replace('95%', '—').replace('17%', '0.5%'),
+    '- Tiny [ModelA]: 1 token (<1%) · 1 in / 0 out / 0 cache read / 0 cache write',
+  );
+  expect(result.skipped).toEqual({});
+  expect(result.observations.map(({ total }) => total.stated)).toEqual([
+    '200K',
+    '1',
+  ]);
+});
+
 it('keeps rows that share a title apart and marks each ambiguous', () => {
   const unreadable = '- Coordinator [ModelA]: lots';
   expect(subjects(report('Threads:', row, row))).toEqual([
@@ -153,6 +183,11 @@ it('keeps every model of a row without dividing its counts', () => {
 
 it.each([
   ['a dash for tokens', '- Idle [ModelA]: — tokens (—)', 'no-stated-usage'],
+  [
+    'a dash for tokens beside stated meters',
+    `- A [ModelA]: — tokens (—) · ${usage}`,
+    'malformed-row',
+  ],
   ['no model', `- Untitled: 200K tokens (17%) · ${usage}`, 'malformed-row'],
   ['an empty model', row.replace('ModelA', 'ModelA, '), 'malformed-row'],
   ['no breakdown', '- A [ModelA]: 200K tokens (17%)', 'malformed-row'],
@@ -178,6 +213,12 @@ it('never reads rows outside a known section as threads', () => {
     'unrecognized-line': 1,
     'unknown-section': 3,
   });
+});
+
+it('drops report totals that their own meters rule out', () => {
+  const result = report(`Tokens: 9M (${usage})`);
+  expect(result.totals).toBeUndefined();
+  expect(result.skipped).toEqual({ 'inconsistent-total': 1 });
 });
 
 it('counts lines it cannot interpret', () => {
@@ -220,6 +261,12 @@ it.each([
   [complete.replace('2030-01-01', '2030-02-30'), 'invalid-as-of'],
   [complete.replace('Project: example-project\n', ''), 'missing-project'],
   [complete + complete, 'multiple-reports'],
+  [
+    complete + complete.replace('Project usage', '> Project usage'),
+    'multiple-reports',
+  ],
+  [`${complete}Project: another-project`, 'multiple-reports'],
+  [`${complete}Threads:\n${row}`, 'multiple-reports'],
 ])('skips text that is not one dated report (%#)', (text, reason) => {
   expect(readReport(text)).toEqual({ kind: 'skip', reason });
 });

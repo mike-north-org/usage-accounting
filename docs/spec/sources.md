@@ -247,8 +247,8 @@ observations and writes nothing to the books. There are three reasons.
 
 How bounded figures enter the books belongs to that later work.
 
-The caller supplies the report text; the reader performs no I/O. The source ID is
-`claude-projects:usage-report`. This name, the package name
+The caller supplies the report text; the reader performs no I/O. The source ID
+is `claude-projects:usage-report`. This name, the package name
 `@usage-accounting/source-claude-projects` and the gap names below are
 **Proposed, pending confirmation**.
 
@@ -256,43 +256,50 @@ The caller supplies the report text; the reader performs no I/O. The source ID i
 
 - The project name and the **as-of instant** from the title line. Text without a
   valid title line and project name yields no observations, with a reason. So
-  does text holding more than one title line (`multiple-reports`), because its
-  rows could be dated by the wrong report.
+  does text that repeats a title line, project line or known section heading
+  (`multiple-reports`): it is probably several reports joined together, whose
+  rows could be dated by the wrong report or counted twice.
 - One observation per row: its subject, models, total, and the four token meters
   `model-usage:input-tokens`, `model-usage:output-tokens`,
   `model-usage:cache-read-input-tokens` and
   `model-usage:cache-creation-input-tokens`.
-- The report's own totals, and its figures per model, when present. These
-  restate the rows and must not be added to them.
+- The report's own totals, and its figures per model, when present. These cover
+  the same usage as the rows and must not be added to them. The reader does not
+  compare them with the rows; a caller can, to notice missing rows.
 - Known gaps, and counts of skipped lines by reason.
 
-A subject is either a **thread** or a **recurring task**. Usage in a recurring row
-belongs to the recurring task and is never attributed to a thread. The reader
-does not claim that recurring rows and thread rows are disjoint. The project's
-coordinating session appears as a thread named `Coordinator`, which the report's
-own thread count may leave out; the count is therefore not used as a check.
+A subject is either a **thread** or a **recurring task**. Usage in a recurring
+row belongs to the recurring task and is never attributed to a thread. The
+reader does not claim that recurring rows and thread rows are disjoint. The
+project's coordinating session appears as a thread named `Coordinator`, which
+the report's own thread count may leave out; the count is therefore not used as
+a check.
 
 Titles are not unique. When rows of one kind share a title, each is returned and
 marked ambiguous; they are never combined. Titles are user-written text: they
 identify a row to the caller and must not be copied into facts.
 
 The model is the display name in the report, such as a model family, not a
-provider model ID. The reader does not translate it. A row naming several models,
-separated by commas, keeps the whole list, since the report does not split the
-row between them.
+provider model ID. The reader does not translate it. A row naming several
+models, separated by commas, keeps the whole list, since the report does not
+split the row between them. Every observed row names its model. In a row that
+did not, a bracketed word at the end of the title would be read as the model.
 
 Percentages (share and cache hit) are derived from the counts, and code-change
-counts are not metered consumption; they are recognized and not returned.
+counts are not metered consumption; they are not returned. The lines `Threads:`,
+`Cache hit:` and `Code changes:` are recognized by label and their values
+ignored.
 
 ### Rounding
 
 Every figure is returned as its stated text and an inclusive range of whole
 tokens, never as one exact number.
 
-- The **step** is one unit of the last digit shown: 100,000 for `1.2M`, 1,000 for
-  `353K`, 1 for `115`. Suffixes are `K`, `M`, `B` and `T`, for powers of 1,000.
-- The true count is **less than one step** from the stated value, on either side:
-  `stated - step < count < stated + step`. As whole tokens the range is
+- The **step** is one unit of the last digit shown: 100,000 for `1.2M`, 1,000
+  for `353K`, 1 for `115`. Suffixes are `K`, `M`, `B` and `T`, for powers of
+  1,000.
+- The true count is **less than one step** from the stated value, on either
+  side: `stated - step < count < stated + step`. As whole tokens the range is
   `stated - step + 1` to `stated + step - 1`, with a lower limit of 0.
 
 | Stated | Step    | Least     | Greatest  |
@@ -307,45 +314,56 @@ One step on each side holds for either, at the cost of a range up to twice as
 wide. Observed reports drop a trailing `.0`, so `353K` probably means `353.0K`;
 the wider range is kept because the text does not state that digit.
 
-Ranges add by adding their ends. A row is skipped as `inconsistent-total` when its
-total's range does not meet the sum of its four meters' ranges: at least one
-figure was misread.
+Ranges add by adding their ends. A row, or the report's `Tokens:` line, is
+skipped as `inconsistent-total` when its total's range does not meet the sum of
+its four meters' ranges: at least one figure was misread.
 
 ### Known gaps
 
-The report's closing note says what its totals leave out. Each stated exclusion is
-returned as a gap: `auto-mode-permission-checks` and `turns-in-progress`. Their
-size is unknown, never zero, so a range bounds what the report counted, not what
-the thread consumed. A report without the note is counted as `missing-note`, which
-can also mean the text was cut short; an exclusion that is not recognized is
-counted as `unrecognized-note`.
+The report's closing note says what its totals leave out. Each stated exclusion
+is returned as a gap: `auto-mode-permission-checks` and `turns-in-progress`.
+Their size is unknown, never zero, so a range bounds what the report counted,
+not what the thread consumed. A report without the note is counted as
+`missing-note`, which can also mean the text was cut short; an exclusion that is
+not recognized is counted as `unrecognized-note`.
 
 ### Skips
 
-Every nonblank line is either interpreted or counted by reason: `malformed-row`,
-`malformed-line`, `duplicate-line`, `inconsistent-total`, `no-stated-usage` (a row
-showing a dash in place of its tokens), `unknown-section` (the heading and each
-row under it), and `unrecognized-line`. Reasons never quote the text.
+Apart from the ignored values above, every nonblank line is either interpreted
+or counted by reason: `malformed-row`, `malformed-line`, `duplicate-line`,
+`inconsistent-total`, `no-stated-usage` (a row showing a dash in place of its
+tokens), `unknown-section` (the heading and each row under it), and
+`unrecognized-line`. Reasons never quote the text.
+
+An unrecognized line ends its section, so rows after it are counted as
+`unrecognized-line` rather than guessed at. A title containing a line break has
+this effect, and one that imitates a section heading can change how later rows
+are read.
 
 ### Recurring rows
 
-The app's usage panel lists recurring tasks with a cadence, tokens and share. The
-observed text report had no such section. The reader accepts a `Recurring:`
+The app's usage panel lists recurring tasks with a cadence, tokens and share.
+The observed text report had no such section. The reader accepts a `Recurring:`
 section whose rows have the thread row's shape, with an optional cadence as one
-more `·` part. This is an assumption until a report containing one is observed;
-a different shape is counted as skipped, not misread as threads.
+more `·` part. The cadence is any one part that is neither a meter list nor a
+cache-hit figure, and is returned as displayed. This is an assumption until a
+report containing one is observed; a different shape is counted as skipped, not
+misread as threads.
 
 ### Relating rows to transcript sessions
 
 A report and a transcript share no identifier. A transcript record names a
-session ([section 2](#2-claude-code-local-sessions)); a row has only a title, which
-can change. The caller must therefore supply the relation, under these rules:
+session ([section 2](#2-claude-code-local-sessions)); a row has only a title,
+which can change. The caller must therefore supply the relation, under these
+rules:
 
-- One thread row can cover several sessions, including subagent usage.
+- One thread row can cover several sessions. Whether it includes subagent usage
+  is not stated by the report and must be confirmed.
 - Only transcript activity at or before the as-of instant can be in the row.
 - A cloud thread usually has no local transcript. Its absence is not zero usage.
-- The four meters mean the same in both sources. Model names do not match
-  directly: the report shows a display name, the transcript a provider model ID.
+- The four meters are assumed to mean the same in both sources, from their
+  labels; this too must be confirmed. Model names do not match directly: the
+  report shows a display name, the transcript a provider model ID.
 - The known gaps may appear in a transcript and not in the row.
 
 Comparing the two, choosing which source wins and reporting disagreements are

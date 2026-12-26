@@ -13,6 +13,6 @@ if (result.kind === 'report') {
 }
 ```
 
-The report rounds its numbers, so `1.2M` is returned as a range (`min` to `max`), never as an exact count. Observations are not ledger lines: nothing is recorded in the books, and a later report replaces an earlier one rather than adding to it. `gaps` lists usage the report says it leaves out. Lines that could not be interpreted are counted by reason in `skipped`.
+The report rounds its numbers, so `1.2M` is returned as a range (`min` to `max`), never as an exact count. Observations are not ledger lines: nothing is recorded in the books, and a later report overlaps an earlier one, so do not add them. `gaps` lists usage the report says it leaves out. Lines that could not be interpreted are counted by reason in `skipped`.
 
 See [section 5 of the reader spec](../../docs/spec/sources.md#5-claude-project-usage-reports) for the rounding rules. This package is pre-release.

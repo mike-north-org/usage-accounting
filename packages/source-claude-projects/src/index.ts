@@ -46,12 +46,12 @@ export interface UsageReport {
   readonly project: string;
   readonly asOf: Instant;
   readonly observations: readonly ReportObservation[];
-  /** The report's own sum. It restates the rows and must not be added to them. */
+  /** The report's own sum. It covers the same usage as the rows and must not be added to them. */
   readonly totals?: {
     readonly total: StatedCount;
     readonly meters: readonly MeterCount[];
   };
-  /** The same usage by model. It restates the rows and must not be added to them. */
+  /** The same usage by model, which must not be added to the rows. */
   readonly byModel: ReadonlyArray<{
     readonly model: string;
     readonly meters: readonly MeterCount[];
@@ -80,7 +80,7 @@ const knownGaps: ReadonlyMap<string, ReportGap> = new Map([
 ]);
 
 const titleLine = /^Project usage report \(([^()]*)\)$/;
-const cacheHit = /^cache hit <?[0-9]{1,3}%$/;
+const cacheHit = /^cache hit (?:<?[0-9]{1,3}(?:\.[0-9]+)?%|[—–-])$/;
 
 type Section = 'models' | 'threads' | 'recurring' | 'unknown';
 
@@ -106,6 +106,21 @@ function parseMeters(text: string): MeterCount[] | undefined {
   return meters;
 }
 
+/** Split `- name [label]: usage` at its last label, since a name may contain the same punctuation. */
+function splitRow(
+  line: string,
+  open: string,
+  close: string,
+): { name: string; label: string; usage: string } | undefined {
+  const end = line.lastIndexOf(`${close}: `);
+  const start = line.lastIndexOf(` ${open}`, end);
+  const name = line.slice(2, Math.max(start, 2));
+  const label = line.slice(start + 2, Math.max(end, 0));
+  if (end < 0 || start < 0 || name === '' || /[[\]()]/.test(label))
+    return undefined;
+  return { name, label, usage: line.slice(end + close.length + 2) };
+}
+
 /** A row's interpretation before titles are compared with other rows. */
 type Row =
   | { kind: 'skip'; reason: string }
@@ -123,9 +138,14 @@ function parseRow(modelText: string, usage: string, recurring: boolean): Row {
   const models = modelText.split(',').map((model) => model.trim());
   if (models.includes('')) return malformed;
   const [head = '', ...details] = usage.split(' · ');
-  if (/^[—–-](?: tokens)?(?: \([—–-]\))?$/.test(head))
+  if (
+    /^[—–-](?: tokens?)?(?: \([—–-]\))?$/.test(head) &&
+    !details.some((detail) => detail.includes(' / '))
+  )
     return { kind: 'skip', reason: 'no-stated-usage' };
-  const stated = /^(\S+) tokens \(<?[0-9]{1,3}%\)$/.exec(head)?.[1];
+  const stated = /^(\S+) tokens? \(<?[0-9]{1,3}(?:\.[0-9]+)?%\)$/.exec(
+    head,
+  )?.[1];
   const total = stated === undefined ? undefined : parseCount(stated);
   if (!total) return malformed;
   let meters: MeterCount[] | undefined;
@@ -135,11 +155,11 @@ function parseRow(modelText: string, usage: string, recurring: boolean): Row {
     const parsed = parseMeters(detail);
     if (parsed && !meters) meters = parsed;
     else if (!hit && cacheHit.test(detail)) hit = true;
-    // A cadence is words only, so an unfamiliar figure cannot pass as one.
+    // A cadence is free text; an unreadable meter list or cache hit must not pass as one.
     else if (
       recurring &&
       cadence === undefined &&
-      /^\p{L}[\p{L} -]*$/u.test(detail)
+      !/ \/ |^cache hit/.test(detail)
     )
       cadence = detail;
     else return malformed;
@@ -188,7 +208,15 @@ export function readReport(text: string): ReadResult {
     .filter((line) => line !== '');
   const title = titleLine.exec(lines.shift() ?? '');
   if (!title) return { kind: 'skip', reason: 'not-a-report' };
-  if (lines.some((line) => titleLine.test(line)))
+  // A repeated part means joined reports, whose rows could be dated wrongly or counted twice.
+  const once = lines.filter(
+    (line) => line.startsWith('Project: ') || sections.has(line),
+  );
+  if (
+    lines.some((line) => titleLine.test(line)) ||
+    once.filter((line) => line.startsWith('Project: ')).length > 1 ||
+    new Set(once).size < once.length
+  )
     return { kind: 'skip', reason: 'multiple-reports' };
   let asOf: Instant;
   try {
@@ -220,18 +248,19 @@ export function readReport(text: string): ReadResult {
     } else if (section === 'unknown') {
       skip('unknown-section');
     } else if (section === 'models') {
-      const match = /^- (.+) \([0-9]+\): (.+)$/.exec(line);
-      const meters = parseMeters(match?.[2] ?? '');
-      if (match?.[1] === undefined || !meters) skip('malformed-row');
-      else byModel.push({ model: match[1], meters });
+      const parts = splitRow(line, '(', ')');
+      const meters = parseMeters(parts?.usage ?? '');
+      if (!parts || !/^[0-9]+$/.test(parts.label) || !meters)
+        skip('malformed-row');
+      else byModel.push({ model: parts.name, meters });
     } else {
       // Titles may contain brackets and colons, so the last bracketed list names the models.
-      const match = /^- (.+) \[([^[\]]+)\]: (.+)$/.exec(line);
-      if (!match) {
+      const parts = splitRow(line, '[', ']');
+      if (!parts) {
         skip('malformed-row');
         return;
       }
-      const [, name = '', models = '', usage = ''] = match;
+      const { name, label: models, usage } = parts;
       const recurring = section === 'recurring';
       rows.push({
         kind: recurring ? 'recurring-task' : 'thread',
@@ -287,6 +316,12 @@ export function readReport(text: string): ReadResult {
   }
   if (!seen.has('Note')) skip('missing-note');
 
+  const titles = new Map<string, number>();
+  const titleKey = (kind: string, name: string) => `${kind}:${name}`;
+  for (const { kind, name } of rows) {
+    const key = titleKey(kind, name);
+    titles.set(key, (titles.get(key) ?? 0) + 1);
+  }
   const observations: ReportObservation[] = [];
   for (const { kind, name, row } of rows) {
     if (row.kind === 'skip') {
@@ -300,9 +335,7 @@ export function readReport(text: string): ReadResult {
       subject: {
         kind,
         name,
-        ambiguous:
-          rows.filter((other) => other.kind === kind && other.name === name)
-            .length > 1,
+        ambiguous: (titles.get(titleKey(kind, name)) ?? 0) > 1,
         ...(row.cadence === undefined ? {} : { cadence: row.cadence }),
       },
       models: row.models,
