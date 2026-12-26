@@ -312,7 +312,7 @@ export function checkEvent(value: unknown): EventCheck {
       !isNativeId(response.vendor) ||
       !isModelName(response.model) ||
       !(response.stopReason === null || isStopReason(response.stopReason)) ||
-      response.complete !== (response.stopReason !== null) ||
+      typeof response.complete !== 'boolean' ||
       (response.sidechain !== undefined &&
         typeof response.sidechain !== 'boolean') ||
       !isCount(usage.input) ||
