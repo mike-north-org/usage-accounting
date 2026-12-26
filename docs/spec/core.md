@@ -59,8 +59,11 @@ _Validation._ Property tests: decimal addition is associative and commutative; `
 A `Meter` is `{ id: MeterId, unit: string, maxScale: number }`.
 
 - `unit` is a free-form unit name (`tokens`, `minutes`, `requests`, `bytes`). Two meters with the same unit are still different meters.
+- Every meter is **additive**. Two quantities of one meter combine by exact addition and in no other way, in every total and breakdown. A measure that does not add up (a peak, a percentage, an elapsed span) is not a meter.
 - `maxScale` is the largest number of fractional digits a quantity of this meter may have (tokens: 0; minutes: 3).
 - A `Quantity` is `{ meter: MeterId, value: Decimal }`. A value whose **normalized** scale exceeds the meter's `maxScale` is rejected with `ScaleExceeded`; core never rounds a measurement. `1.20` is therefore valid for a meter of scale 1, before and after a JSON round trip. Negative quantities are rejected with `NegativeQuantity`.
+
+**Durations.** A duration meter counts time consumed by one activity, in a stated unit, and follows the same rule: durations add even when the activities ran at the same moment. Three CI jobs that run side by side for 60 seconds each total 180 seconds of job time, and a subagent's time adds to that of the agent waiting for it. A total of a duration meter is therefore **consumed time**, never elapsed time, and a presentation must not label it as elapsed. The definition of a duration meter must say whose time it counts. Elapsed time for a set of activities needs the union of their intervals, which facts do not carry; this document defines no such figure.
 
 The `MeterRegistry` holds the meters the books know. Registering a meter identical to one already registered is a no-op; registering a different definition under the same id throws `MeterConflict`. Recording a measurement of an unregistered meter throws `UnknownMeter`.
 
@@ -412,9 +415,11 @@ A report lists every cost object that exists in the cut and has at least one lin
 
 Suspense is reported separately with the same totals plus `oldestOccurredAt` and a histogram of ages relative to a caller-supplied `asOf` instant (buckets: under 1 hour, under 1 day, under 7 days, older). Ages are measured from `occurredAt`.
 
+**Without prices.** Nothing in a report requires a rate card or a currency. When no line is priced, `money` is empty, and `lines`, `quantities`, breakdowns and suspense, including its ages, are what they would be if the same lines were priced. `unknownCost` then counts every line, because core cannot tell a price nobody asked for from one that could not be found.
+
 Totals are exact decimals. There is no rounding in reports; rounding happens only at presentation (pricing.md, section 5).
 
-_Validation._ Property tests: (1) for the same history, reports over cuts that include every record are identical under the three topologies {one ledger; two ledgers split by namespace prefix; one ledger per namespace}; (2) each line counts once per ancestor; (3) suspense never appears in a subtotal; (4) no total ever mixes meters, currencies, bases or pool units; (5) replaying the full history into fresh books gives identical reports; (6) the same cut and options always give the same report, and two cuts that differ only in directory version give the restated tree that version prescribes; (7) invalid and incoherent cuts are rejected, including a position beyond a ledger's head.
+_Validation._ Property tests: (1) for the same history, reports over cuts that include every record are identical under the three topologies {one ledger; two ledgers split by namespace prefix; one ledger per namespace}; (2) each line counts once per ancestor; (3) suspense never appears in a subtotal; (4) no total ever mixes meters, currencies, bases or pool units; (5) replaying the full history into fresh books gives identical reports; (6) the same cut and options always give the same report, and two cuts that differ only in directory version give the restated tree that version prescribes; (7) invalid and incoherent cuts are rejected, including a position beyond a ledger's head; (8) replacing the cost of every measured line with unknown leaves everything in a report except `money` and `unknownCost` unchanged.
 
 ## 14. Errors
 
