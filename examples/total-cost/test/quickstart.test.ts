@@ -329,7 +329,7 @@ it('prints a readable report without folding unknown cost or suspense', () => {
     '2 unknown cost',
   ]);
   expect(rows).toContainEqual([
-    'suspense (matched no task)',
+    'suspense (no single task)',
     '1 line',
     'no known cost',
     '1 unknown cost',

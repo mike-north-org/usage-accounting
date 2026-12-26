@@ -52,8 +52,12 @@ function parseConfig(value: unknown): Config {
     return input as unknown[];
   };
   const root = object(value, 'the file');
-  if (root.asOf !== undefined && typeof root.asOf !== 'string')
-    fail('asOf', 'a UTC timestamp');
+  if (root.asOf !== undefined)
+    try {
+      core.instant(root.asOf as string);
+    } catch {
+      fail('asOf', 'a UTC timestamp such as 2027-01-01T00:00:00Z');
+    }
   const repository = object(root.repository, 'repository');
   if (
     typeof repository.owner !== 'string' ||
@@ -188,6 +192,21 @@ const cardWiring = [
 const promptTiers: ReadonlyMap<string, core.Decimal> = new Map([
   ['claude-haiku-5-5', core.Decimal.parse('100000')],
 ]);
+/**
+ * Selecting a card validates every card, which dominates large replays. The
+ * answer only changes where some card starts or ends, so keep one per interval.
+ */
+const selected = new Map<string, pricing.RateCard | undefined>();
+function cardAt(source: string, at: core.Instant) {
+  const cards =
+    cardWiring.find((entry) => entry.source === source)?.cards ?? [];
+  const interval = cards
+    .flatMap((card) => [card.effectiveFrom, card.effectiveTo])
+    .filter((edge) => edge !== undefined && edge <= at).length;
+  const key = `${source}/${String(interval)}`;
+  if (!selected.has(key)) selected.set(key, pricing.selectCard(cards, at));
+  return selected.get(key);
+}
 function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
   let pricingFacts = facts;
   const boundary = promptTiers.get(facts.dimensions.model ?? '');
@@ -225,10 +244,7 @@ function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
         meters,
       ),
     };
-  const card = pricing.selectCard(
-    cardWiring.find((entry) => entry.source === name)?.cards ?? [],
-    facts.occurredAt,
-  );
+  const card = cardAt(name, facts.occurredAt);
   return {
     ...facts,
     cost: card
@@ -553,7 +569,7 @@ function render(): string {
   }
   if (result.suspense.lines) {
     const { ages, oldestOccurredAt, laterThanAsOf } = result.suspense;
-    out.push(row(0, 'suspense (matched no task)', result.suspense));
+    out.push(row(0, 'suspense (no single task)', result.suspense));
     const buckets = [
       ['later than asOf', laterThanAsOf],
       ['under an hour', ages.underHour - laterThanAsOf],

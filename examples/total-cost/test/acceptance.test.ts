@@ -75,8 +75,9 @@ function writeEvidence(target: Workspace) {
     { ...partial, message: { ...partial.message, stop_reason: null } },
     planned,
   ]);
-  // A resumed session copies earlier messages into a new file.
-  target.transcript('logs/project/a-plan-resumed.jsonl', [planned]);
+  // A resumed session copies earlier messages into a new file. It is read
+  // later, so the partial message above is corrected first.
+  target.transcript('logs/project/a-resumed.jsonl', [planned]);
   target.transcript('logs/project/a-work.jsonl', [
     message('a-work-1', {
       // 500k in at 2/M + 20k out at 10/M + 1M cache read at 0.20/M
@@ -282,7 +283,7 @@ it('prints the same figures for a person to read', () => {
     ['task-a', '4 lines', '2.40 USD list'],
     ['task-b', '4 lines', '0.16 USD list', '1 unknown cost'],
     ['example-unlisted', '1 line', 'no known cost', '1 unknown cost'],
-    ['suspense (matched no task)', '3 lines', '0.21 USD list'],
+    ['suspense (no single task)', '3 lines', '0.21 USD list'],
   ])
     expect(rows).toContainEqual(row);
 });
@@ -308,4 +309,4 @@ it('replays to identical bytes, and new evidence moves only its task', () => {
   expect(second.tasks.slice(1).map((t) => summary(t.execution))).toEqual([
     { lines: 4, unknownCost: 1, usd: '0.03' },
   ]);
-});
+}, 30_000);

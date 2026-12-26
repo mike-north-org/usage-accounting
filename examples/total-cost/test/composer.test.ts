@@ -130,6 +130,28 @@ it('names suspense that is later than the report instant', () => {
   );
 });
 
+it('holds a session claimed by two tasks, even when its branch matches', () => {
+  workspace.transcript('logs/a.jsonl', [
+    message('a', { session: 'session-shared' }),
+  ]);
+  workspace.config([
+    task('task-a', {
+      branches: ['feature/a'],
+      planningSessions: ['session-shared'],
+    }),
+    task('task-b', { planningSessions: ['session-shared'] }),
+  ]);
+  expect(workspace.report()).toMatchObject({
+    tasks: [{ total: { lines: 0 } }, { total: { lines: 0 } }],
+    suspense: { lines: 1 },
+  });
+});
+
+it('names an invalid report instant', () => {
+  workspace.config([], { asOf: '2026-12-25' });
+  expect(() => workspace.run()).toThrow('asOf must be a UTC timestamp');
+});
+
 it.each([
   [[{ id: 'task-a' }], 'tasks[0].branches must be an array of strings'],
   [[task('x'), task('x')], 'tasks[1].id must be a unique, non-empty string'],
