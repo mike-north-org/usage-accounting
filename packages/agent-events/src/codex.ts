@@ -123,7 +123,12 @@ export function createCodexLineParser(): LineParser {
       ) {
         // A settings row that names no provider keeps the one already known.
         if (named !== undefined) provider = named;
-      } else if (owner === undefined && named !== provider) provider = null;
+      } else if (
+        owner === undefined &&
+        named !== undefined &&
+        named !== provider
+      )
+        provider = null;
       return { kind: 'ignored', reason: 'thread_settings_applied' };
     }
     const isUsage = row.type === 'token_usage_record';
