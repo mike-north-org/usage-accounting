@@ -51,9 +51,36 @@ const ordinaryUsage: Readonly<Record<string, readonly unknown[]>> = {
   speed: ['standard'],
   inference_geo: ['global', 'not_available', ''],
 };
-/** Absent, zero and standard values, and subsets of measured counts. */
-function isOrdinaryUsage(key: string, value: unknown): boolean {
+/** Steps of one request that only restate its totals; other kinds may cost extra. */
+function restatesTotals(
+  steps: unknown,
+  totals: Record<string, unknown>,
+): boolean {
+  if (!Array.isArray(steps)) return false;
+  const items = steps as (Record<string, unknown> | null)[];
   return (
+    items.length === 0 ||
+    (items.every((item) => item?.type === 'message') &&
+      [
+        'input_tokens',
+        'output_tokens',
+        'cache_read_input_tokens',
+        'cache_creation_input_tokens',
+      ].every(
+        (key) =>
+          items.reduce((sum, item) => sum + Number(item?.[key] ?? 0), 0) ===
+          totals[key],
+      ))
+  );
+}
+/** Absent, zero and standard values, and restatements of measured counts. */
+function isOrdinaryUsage(
+  key: string,
+  value: unknown,
+  totals: Record<string, unknown>,
+): boolean {
+  return (
+    (key === 'iterations' && restatesTotals(value, totals)) ||
     value === null ||
     value === 0 ||
     key === 'output_tokens_details' ||
@@ -63,7 +90,10 @@ function isOrdinaryUsage(key: string, value: unknown): boolean {
 }
 /** A field name safe to report; anything else could be content. */
 function fieldToken(name: string): string {
-  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name) ? name : 'other';
+  // Inherited names such as `constructor` would corrupt a tally.
+  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name) && !(name in {})
+    ? name
+    : 'other';
 }
 
 /** Restrict provider identifiers to short, single-token ASCII values. */
@@ -130,10 +160,10 @@ export interface ReadSummary {
   superseded: number;
   conflictingHints: number;
   conflictingActivities: string[];
-  /** Labels left out of recorded observations as unusable, by name. */
+  /** Labels left out as unusable, by name, counting every copy read. */
   omitted: Record<string, number>;
   /**
-   * Usage fields of recorded observations that no meter covers, by name. They
+   * Usage fields that no meter covers, by name, counting every copy read. They
    * may change what the usage cost.
    */
   unreadUsage: Record<string, number>;
@@ -534,7 +564,7 @@ export function parseLine(line: string): ParseResult {
         key !== 'cache_creation' &&
         key !== 'server_tool_use' &&
         !fields.some((field) => field === key) &&
-        !isOrdinaryUsage(key, item),
+        !isOrdinaryUsage(key, item, counts),
     )
     .map(([key]) => fieldToken(key));
   const serverUse = counts.server_tool_use;
@@ -550,6 +580,7 @@ export function parseLine(line: string): ParseResult {
       return { kind: 'skip', reason: 'unknown-usage-field' };
     for (const name of toolFields) {
       const count = tools[name];
+      if (count === undefined) continue;
       if (
         typeof count !== 'number' ||
         !Number.isSafeInteger(count) ||

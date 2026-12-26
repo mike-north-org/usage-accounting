@@ -639,10 +639,15 @@ it('omits a long malformed path and records both rows', async () => {
     '"type":"assistant"',
     `"type":"assistant","cwd":"/${'a'.repeat(500)}!"`,
   );
-  const result = await readLines([malformed, line(2)], source);
+  const unread = line(2).replace(
+    '"output_tokens"',
+    '"future_tokens":1,"output_tokens"',
+  );
+  const result = await readLines([malformed, unread], source);
   expect(result).toMatchObject({
     recorded: 2,
     omitted: { project: 1 },
+    unreadUsage: { future_tokens: 1 },
     skipped: {},
   });
   expect(await source.line(activityId('claude-code:message-2'))).toBeDefined();

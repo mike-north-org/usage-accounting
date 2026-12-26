@@ -256,11 +256,28 @@ it('records usage beside unfamiliar record and message fields', () => {
   expect(inspect(result.input, { depth: null })).not.toContain('private');
 });
 
+/** One step of a request, matching the totals of `familiar` by default. */
+const step = (fields: Record<string, unknown>) => ({
+  input_tokens: 1,
+  output_tokens: 2,
+  cache_read_input_tokens: 0,
+  cache_creation_input_tokens: 0,
+  ...fields,
+});
+
 // sources.md 2: usage no meter covers can change the charge, so it is named.
 it.each([
   [{ future_tokens: 3 }, ['future_tokens']],
   [{ service_tier: 'priority' }, ['service_tier']],
   [{ 'private text': 1 }, ['other']],
+  [{ constructor: 1 }, ['other']],
+  [{ iterations: [] }, []],
+  [{ iterations: [step({ type: 'message' })] }, []],
+  [{ iterations: [step({ type: 'compaction' })] }, ['iterations']],
+  [
+    { iterations: [step({ type: 'message', output_tokens: 9 })] },
+    ['iterations'],
+  ],
   [
     {
       service_tier: 'standard',
@@ -272,6 +289,16 @@ it.each([
   ],
 ])('names unread usage in %j', (usage, unreadUsage) => {
   expect(familiar(usage)).toMatchObject({ kind: 'record', unreadUsage });
+});
+
+// sources.md 2: a tool the record does not mention was not used.
+it('records one server-tool count without the other', () => {
+  const result = familiar({ server_tool_use: { web_search_requests: 2 } });
+  if (result.kind !== 'record') throw new Error('expected a record');
+  expect(result.input.facts.measurements.map((q) => q.meter)).toEqual(
+    expect.arrayContaining(['model-usage:web-search-requests']),
+  );
+  expect(result.input.facts.measurements).toHaveLength(5);
 });
 
 // sources.md 2: a label that cannot be used is dropped, not the usage.
