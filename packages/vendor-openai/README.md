@@ -11,8 +11,9 @@ explicit `long` tier selects the long rate; an unrecognized tier is unknown.
 These assumptions can differ from a provider invoice.
 
 Cache writes on GPT-5.6 and later use the 30-minute rate, 1.25 times ordinary
-input. A caller can ask for a 12-hour lifetime at 2.5 times ordinary input; the
-usage evidence does not say which applied, so such writes are understated.
+input. A caller can ask for a 12-hour lifetime at 2.5 times ordinary
+input, but the shared meter holds only the total, so such writes are
+understated.
 Earlier models have no cache-write charge, and written tokens are priced as the
 ordinary input they are. The 5-minute and 1-hour meters have no rate here, so a
 line that carries them is unknown. So is one with web fetches, for which no

@@ -617,6 +617,22 @@ it.each([
   expect(result.amounts[0]?.amount.toString()).toBe(expected);
 });
 
+// The "30m write" columns of the pricing page, checked 2026-12-26.
+it.each([
+  ['gpt-6.3-astra', '10', '20'],
+  ['gpt-6.2-sol', '2.5', '5'],
+  ['gpt-6.1-terra', '1.25', '2.5'],
+  ['gpt-6-luna', '0.125', '0.25'],
+])('matches the published write rates for %s', (model, short, long) => {
+  const rates = card.entries
+    .filter((e) => e.meter === names.cacheWrite && e.match.model === model)
+    .map((e) => [e.match['pricing-tier'], e.unitPrice.toString()]);
+  expect(rates).toEqual([
+    [undefined, short],
+    ['long', long],
+  ]);
+});
+
 it('prices cache writes wherever it prices input', () => {
   const rules = (meter: string) =>
     card.entries
