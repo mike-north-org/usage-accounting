@@ -60,6 +60,10 @@ describe('Codex rollouts', () => {
     // 0.20/M cached and 15/M out.
     [{ input: 272_001 }, '1.088004'],
     [{ input: 272_001, cached: 272_000, output: 1_000 }, '0.069404'],
+    // 900 ordinary at 2/M and 100 written to the cache at 2.50/M.
+    [{ input: 1_000, written: 100 }, '0.00205'],
+    // Written tokens count toward the long rate too: 5/M.
+    [{ input: 272_001, written: 272_001 }, '1.360005'],
     // No published long rate, so the only rate applies: 1.75/M.
     [{ input: 300_000, model: 'gpt-5.2' }, '0.525'],
   ])('prices %j at %s', (fields, exact) => {
@@ -74,7 +78,6 @@ describe('Codex rollouts', () => {
   it.each([
     ['through another provider', { provider: 'example-gateway' }],
     ['from before the rate card', { at: '2026-12-01T00:00:00Z' }],
-    ['with a cache write the card cannot price', { written: 100 }],
   ])('leaves usage %s unknown', (_, fields) => {
     workspace.transcript(
       'codex/sessions/a.jsonl',
