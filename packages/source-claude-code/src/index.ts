@@ -16,6 +16,7 @@ import type {
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { isDeepStrictEqual } from 'node:util';
 import {
   dimensions,
   meters,
@@ -24,7 +25,15 @@ import {
 
 /** Distinguishes an observation from an input that could not be interpreted. */
 export type ParseResult =
-  | { kind: 'record'; input: RecordInput; order: ObservationOrder }
+  | {
+      kind: 'record';
+      input: RecordInput;
+      order: ObservationOrder;
+      /** Attribution labels whose values are not usable, by name. */
+      omitted: readonly string[];
+      /** Usage fields present but not measured, by name. */
+      unreadUsage: readonly string[];
+    }
   | { kind: 'skip'; reason: string };
 
 /** Provider fields that determine which observation best represents a message. */
@@ -35,6 +44,92 @@ export interface ObservationOrder {
   readonly measurementKey?: string;
   readonly factKey?: string;
   readonly uuid: string;
+}
+
+/** Values that mean a request was billed the ordinary way. */
+const ordinaryUsage: Readonly<Record<string, readonly unknown[]>> = {
+  service_tier: ['standard'],
+  speed: ['standard'],
+  inference_geo: ['global', 'not_available', ''],
+};
+const countFields: readonly string[] = [
+  'input_tokens',
+  'output_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+];
+const stepLabels: readonly string[] = [
+  'service_tier',
+  'speed',
+  'inference_geo',
+];
+/**
+ * Steps of one request that provably add nothing to its totals. Anything else
+ * a step says must match the request's own usage, which is read separately.
+ */
+function restatesTotals(
+  steps: unknown,
+  totals: Record<string, unknown>,
+): boolean {
+  if (!Array.isArray(steps)) return false;
+  const sums = new Map(countFields.map((key) => [key, 0]));
+  for (const step of steps as unknown[]) {
+    if (!step || typeof step !== 'object' || Array.isArray(step)) return false;
+    const fields = step as Record<string, unknown>;
+    if (fields.type !== 'message') return false;
+    for (const key of countFields) {
+      const count = fields[key];
+      if (
+        typeof count !== 'number' ||
+        !Number.isSafeInteger(count) ||
+        count < 0
+      )
+        return false;
+      sums.set(key, (sums.get(key) ?? 0) + count);
+    }
+    for (const [key, value] of Object.entries(fields)) {
+      if (key === 'type' || countFields.includes(key)) continue;
+      if (value === null || value === 0) continue;
+      // Amounts repeated by several steps would add up to more than the total.
+      if (steps.length > 1 && !stepLabels.includes(key)) return false;
+      if (!Object.hasOwn(totals, key) || !sameValue(value, totals[key]))
+        return false;
+    }
+  }
+  return (
+    steps.length === 0 ||
+    countFields.every((key) => sums.get(key) === totals[key])
+  );
+}
+/** Values too deep to compare are not the same. */
+function sameValue(a: unknown, b: unknown): boolean {
+  try {
+    return isDeepStrictEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+/** Absent, zero and standard values, and restatements of measured counts. */
+function isOrdinaryUsage(
+  key: string,
+  value: unknown,
+  totals: Record<string, unknown>,
+): boolean {
+  return (
+    (key === 'iterations' && restatesTotals(value, totals)) ||
+    value === null ||
+    value === 0 ||
+    key === 'output_tokens_details' ||
+    (Object.hasOwn(ordinaryUsage, key) &&
+      ordinaryUsage[key]?.includes(value) === true)
+  );
+}
+/** A field name safe to report; anything else could be content. */
+function fieldToken(name: string): string {
+  // Inherited names such as `constructor` would corrupt a tally.
+  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name) && !(name in {})
+    ? name
+    : 'other';
 }
 
 /** Restrict provider identifiers to short, single-token ASCII values. */
@@ -101,6 +196,13 @@ export interface ReadSummary {
   superseded: number;
   conflictingHints: number;
   conflictingActivities: string[];
+  /** Labels left out as unusable, by name, counting every copy read. */
+  omitted: Record<string, number>;
+  /**
+   * Usage fields that no meter covers, by name, counting every copy read. They
+   * may change what the usage cost.
+   */
+  unreadUsage: Record<string, number>;
   skipped: Record<string, number>;
 }
 
@@ -272,6 +374,8 @@ export async function readLines(
     superseded: 0,
     conflictingHints: 0,
     conflictingActivities: [],
+    omitted: {},
+    unreadUsage: {},
     skipped: {},
   };
   for await (const line of lines) {
@@ -280,6 +384,10 @@ export async function readLines(
       result.skipped[parsed.reason] = (result.skipped[parsed.reason] ?? 0) + 1;
       continue;
     }
+    for (const name of parsed.omitted)
+      result.omitted[name] = (result.omitted[name] ?? 0) + 1;
+    for (const name of parsed.unreadUsage)
+      result.unreadUsage[name] = (result.unreadUsage[name] ?? 0) + 1;
     const existing = await source.line(parsed.input.id);
     if (existing && !readEvidence(existing.facts)) {
       result.skipped['unsupported-evidence'] =
@@ -453,23 +561,6 @@ export function parseLine(line: string): ParseResult {
   const record = value as Record<string, unknown>;
   if (record.type !== 'assistant')
     return { kind: 'skip', reason: 'unsupported-type' };
-  // Unrecognized record fields may describe evidence this reader cannot interpret.
-  const recordFields = [
-    'type',
-    'message',
-    'uuid',
-    'timestamp',
-    'sessionId',
-    'cwd',
-    'gitBranch',
-    'parentUuid',
-    'isSidechain',
-    'userType',
-    'version',
-    'requestId',
-  ];
-  if (Object.keys(record).some((key) => !recordFields.includes(key)))
-    return { kind: 'skip', reason: 'unknown-record-field' };
   const message = record.message;
   if (!message || typeof message !== 'object' || Array.isArray(message))
     return { kind: 'skip', reason: 'malformed-record' };
@@ -490,22 +581,6 @@ export function parseLine(line: string): ParseResult {
       !stopReasons.includes(msg.stop_reason))
   )
     return { kind: 'skip', reason: 'malformed-record' };
-  // Content is recognized but never copied to accounting records.
-  const messageFields = [
-    'id',
-    'type',
-    'role',
-    'model',
-    'content',
-    'stop_reason',
-    'stop_sequence',
-    'usage',
-    'container',
-    'diagnostics',
-    'stop_details',
-  ];
-  if (Object.keys(msg).some((key) => !messageFields.includes(key)))
-    return { kind: 'skip', reason: 'unknown-message-field' };
   const usage = msg.usage;
   if (!usage || typeof usage !== 'object' || Array.isArray(usage))
     return { kind: 'skip', reason: 'missing-usage' };
@@ -518,15 +593,16 @@ export function parseLine(line: string): ParseResult {
   ] as const;
   if (fields.some((key) => invalidNumbers.get(counts)?.has(key)))
     return { kind: 'skip', reason: 'malformed-record' };
-  if (
-    Object.keys(counts).some(
-      (key) =>
+  // Usage this reader does not measure can carry its own charge, so name it.
+  const unreadUsage = Object.entries(counts)
+    .filter(
+      ([key, item]) =>
         key !== 'cache_creation' &&
         key !== 'server_tool_use' &&
-        !fields.some((field) => field === key),
+        !fields.some((field) => field === key) &&
+        !isOrdinaryUsage(key, item, counts),
     )
-  )
-    return { kind: 'skip', reason: 'unknown-usage-field' };
+    .map(([key]) => fieldToken(key));
   const serverUse = counts.server_tool_use;
   const serverCounts: Array<{ meter: MeterId; value: number }> = [];
   if (serverUse !== undefined && serverUse !== null) {
@@ -540,6 +616,7 @@ export function parseLine(line: string): ParseResult {
       return { kind: 'skip', reason: 'unknown-usage-field' };
     for (const name of toolFields) {
       const count = tools[name];
+      if (count === undefined) continue;
       if (
         typeof count !== 'number' ||
         !Number.isSafeInteger(count) ||
@@ -600,27 +677,35 @@ export function parseLine(line: string): ParseResult {
     !identifier(msg.id) ||
     !identifier(msg.model) ||
     !identifier(record.uuid) ||
-    !identifier(record.sessionId) ||
-    (record.cwd !== undefined && !projectPath(record.cwd)) ||
-    (record.gitBranch !== undefined && !branchName(record.gitBranch))
+    !identifier(record.sessionId)
   )
     return { kind: 'skip', reason: 'unsafe-identifier' };
+  // Losing a label is better than losing the usage it describes. Outside a
+  // repository the branch is empty, which is not an omission.
+  const cwd = projectPath(record.cwd) ? record.cwd : undefined;
+  const branch = branchName(record.gitBranch) ? record.gitBranch : undefined;
+  const blank = (item: unknown) =>
+    item === undefined || item === null || item === '';
+  const omitted = [
+    ...(cwd === undefined && !blank(record.cwd) ? ['project'] : []),
+    ...(branch === undefined && !blank(record.gitBranch) ? ['branch'] : []),
+  ];
   try {
     const id = activityId(`claude-code:${msg.id}`);
     const at = instant(record.timestamp);
-    const hints = (['sessionId', 'cwd', 'gitBranch'] as const).flatMap((key) =>
-      typeof record[key] === 'string'
-        ? [
-            {
-              kind: `claude-code:${key === 'sessionId' ? 'session' : key === 'cwd' ? 'project' : 'branch'}`,
-              value: record[key],
-              at,
-            },
-          ]
-        : [],
-    );
+    const hints = [
+      { kind: 'claude-code:session', value: record.sessionId, at },
+      ...(cwd === undefined
+        ? []
+        : [{ kind: 'claude-code:project', value: cwd, at }]),
+      ...(branch === undefined
+        ? []
+        : [{ kind: 'claude-code:branch', value: branch, at }]),
+    ];
     const parsed: Extract<ParseResult, { kind: 'record' }> = {
       kind: 'record',
+      omitted,
+      unreadUsage,
       order: {
         complete: msg.stop_reason !== undefined && msg.stop_reason !== null,
         output: counts.output_tokens as number,

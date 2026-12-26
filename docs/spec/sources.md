@@ -85,8 +85,8 @@ vocabulary defines names and types only, with no I/O or pricing behavior.
 The local JSONL session format is undocumented and may change. Relevant observed
 fields include the record `type`, `uuid`, `timestamp`, `sessionId`, `cwd`,
 `gitBranch`, and the assistant `message`'s `id`, `model`, and `usage` token
-counts. Content fields are not ledger data. Unknown record types, unrecognized
-fields, and malformed or insufficient usage records are counted as skips. A changed format can reduce
+counts. Content fields are not ledger data. Unknown record types and malformed
+or insufficient usage records are counted as skips. A changed format can reduce
 coverage, which callers must detect from skip counts.
 
 The provisional source namespace is `claude-code`, with source ID
@@ -134,8 +134,8 @@ breakdown in `model-usage:cache-creation-5m-input-tokens` and
 `model-usage:cache-creation-1h-input-tokens`. These are subsets of the aggregate
 cache-write meter, not additional consumption. The [API cache documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 describes these lifetime fields and their relationship to the aggregate; local
-log compatibility is not documented. Other unfamiliar usage fields are skipped
-as `unknown-usage-field`. The [message API reference](https://platform.claude.com/docs/en/api/messages/create)
+log compatibility is not documented. An unfamiliar lifetime
+or server tool is skipped as `unknown-usage-field`, since the aggregate cannot then be priced. The [message API reference](https://platform.claude.com/docs/en/api/messages/create)
 shows server-tool request counts in API usage; the reader records the recognized
 web search and fetch counts with meters `model-usage:web-search-requests` and
 `model-usage:web-fetch-requests`, unit `requests`, scale 0. The local format's
@@ -143,13 +143,19 @@ relationship to those API fields is not documented. Other observed fields,
 such as `output_tokens_details`, still need representation before the parser
 can claim useful coverage of those records.
 
-Unrecognized top-level assistant record fields are currently counted as
-`unknown-record-field`. This conservative behavior can skip records containing
-additional local metadata and must be accounted for when assessing coverage.
-Unrecognized message fields are counted as `unknown-message-field`.
+Unrecognized record and message fields are ignored, because real transcripts
+carry local metadata and skipping their records would lose usage. Usage fields
+that no meter covers are different, since they can change a charge: the record is
+kept and the field is counted by name in `unreadUsage`, unless its value is null,
+zero or the standard one (`service_tier`, `speed`, `inference_geo`) or it only restates
+measured counts (`output_tokens_details`, and `iterations` whose steps are all messages, add up to
+the totals and say nothing else that differs from them or, across several steps,
+could add to them). A field name that is not
+a plain token is reported as `other`. Both tallies count every copy read.
 Emitted identifiers are bounded ASCII identifier strings; project paths and
-branch names also pass restricted path and ref syntax. Unsafe metadata is
-skipped as `unsafe-identifier`. Measurements require canonical nonnegative
+branch names also pass restricted path and ref syntax. A project or
+branch that does not is omitted and counted by name in `omitted`; a blank one is
+simply absent. Other unsafe metadata is skipped as `unsafe-identifier`. Measurements require canonical nonnegative
 integer JSON literals; fractional or exponent notation is skipped rather than
 being rounded by the runtime. Unknown or malformed stop markers are skipped.
 
