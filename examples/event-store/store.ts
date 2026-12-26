@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS content (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS derived_lines (
   activity_id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
   occurred_at TEXT NOT NULL,
   dimensions TEXT NOT NULL,
   measurements TEXT NOT NULL
@@ -112,7 +113,7 @@ export function pruneContent(db: DatabaseSync, before: string): number {
   );
 }
 
-/** Rebuild the derived lines for the given sources from their facts alone. */
+/** Rebuild the derived lines of the given sources from their facts alone; other sources' lines are kept. */
 export async function rebuildDerived(
   db: DatabaseSync,
   sources: readonly string[],
@@ -144,13 +145,15 @@ export async function rebuildDerived(
   // The write block is synchronous, so no other caller can join the transaction.
   db.exec('BEGIN');
   try {
-    db.exec('DELETE FROM derived_lines');
+    const remove = db.prepare('DELETE FROM derived_lines WHERE source = ?');
+    for (const source of sources) remove.run(source);
     const insert = db.prepare(
-      'INSERT INTO derived_lines (activity_id, occurred_at, dimensions, measurements) VALUES (?, ?, ?, ?)',
+      'INSERT INTO derived_lines (activity_id, source, occurred_at, dimensions, measurements) VALUES (?, ?, ?, ?, ?)',
     );
     for (const line of lines) {
       insert.run(
         line.id,
+        line.id.slice(0, line.id.indexOf(':')),
         line.facts.occurredAt,
         JSON.stringify(line.facts.dimensions),
         JSON.stringify(

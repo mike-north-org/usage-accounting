@@ -78,6 +78,7 @@ it('rebuilds the same derived lines from facts, before and after content ages ou
   const lines = derived(db);
   expect(lines).toEqual([
     {
+      source: 'claude-code',
       activity_id: 'claude-code:m1',
       occurred_at: '2026-01-01T00:00:02.000Z',
       dimensions: '{"vendor":"anthropic","model":"model-a"}',
@@ -85,6 +86,7 @@ it('rebuilds the same derived lines from facts, before and after content ages ou
         '{"model-usage:input-tokens":"10","model-usage:output-tokens":"5","model-usage:cache-read-input-tokens":"0"}',
     },
     {
+      source: 'claude-code',
       activity_id: 'claude-code:m2',
       occurred_at: '2026-01-01T00:00:03.000Z',
       dimensions: '{"vendor":"anthropic","model":"model-a"}',
@@ -92,6 +94,7 @@ it('rebuilds the same derived lines from facts, before and after content ages ou
         '{"model-usage:input-tokens":"10","model-usage:output-tokens":"3","model-usage:cache-read-input-tokens":"0"}',
     },
     {
+      source: 'claude-code',
       activity_id: 'claude-code:turn/session-1/t1',
       occurred_at: '2026-01-01T00:00:04.000Z',
       dimensions: '{"agent":"claude-code"}',
@@ -116,10 +119,10 @@ it('counts invalid events without storing them', async () => {
 it('rebuilds only the requested sources from a mixed store', async () => {
   const db = openStore(':memory:');
   await ingest(db, eventsFromLines(transcript, parseClaudeCodeLine));
+  await rebuildDerived(db, ['claude-code']);
+  expect(derived(db)).toHaveLength(3);
   await expect(rebuildDerived(db, ['codex'])).resolves.toMatchObject({
     recorded: 0,
   });
-  expect(derived(db)).toEqual([]);
-  await rebuildDerived(db, ['claude-code']);
   expect(derived(db)).toHaveLength(3);
 });
