@@ -41,7 +41,7 @@ The example copies token and request counts, model names, timestamps, and the na
 
 The prices in this example are made up so that the arithmetic is easy to check. They are not any vendor's prices.
 
-For published list prices, several tasks and CI jobs, use [`examples/total-cost`](examples/total-cost). Its tasks are declared in a config file, and each is split into planning and execution:
+For published list prices, several tasks and CI jobs, use [`examples/total-cost`](examples/total-cost). It reads Claude Code transcripts, Codex rollouts and recorded GitHub Actions jobs. Its tasks are declared in a config file, and each is split into planning and execution:
 
 ```sh
 node examples/total-cost/compose.ts
@@ -80,10 +80,6 @@ A composer is the application code that wires the libraries together for your se
 Meter and dimension names are proposed and may change before the first release.
 
 ## Still to come
-
-In v0.1 ([tracking issue](https://github.com/mike-north-org/usage-accounting/issues/25)):
-
-- Codex sessions in the total-cost report, priced with the OpenAI list prices ([#17](https://github.com/mike-north-org/usage-accounting/issues/17)).
 
 Later ([v0.2 milestone](https://github.com/mike-north-org/usage-accounting/milestone/2)):
 

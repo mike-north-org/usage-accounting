@@ -6,8 +6,10 @@
   "dependencies": {
     "@usage-accounting/core": "workspace:*",
     "@usage-accounting/source-claude-code": "workspace:*",
+    "@usage-accounting/source-codex": "workspace:*",
     "@usage-accounting/source-github-actions": "workspace:*",
     "@usage-accounting/vendor-anthropic": "workspace:*",
-    "@usage-accounting/vendor-github": "workspace:*"
+    "@usage-accounting/vendor-github": "workspace:*",
+    "@usage-accounting/vendor-openai": "workspace:*"
   }
 }

@@ -17,7 +17,7 @@ it('keeps corrections and separates line buckets from cost components', () => {
   try {
     mkdirSync(join(dir, 'logs'));
     const sample = readFileSync(
-      join(root, 'examples/total-cost/sample/transcript.jsonl'),
+      join(root, 'examples/total-cost/sample/claude-code/transcript.jsonl'),
       'utf8',
     ).split('\n')[0];
     if (!sample) throw new Error('missing fixture');

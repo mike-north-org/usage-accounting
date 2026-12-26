@@ -233,6 +233,9 @@ importers:
       '@usage-accounting/source-claude-code':
         specifier: workspace:*
         version: link:../../packages/source-claude-code
+      '@usage-accounting/source-codex':
+        specifier: workspace:*
+        version: link:../../packages/source-codex
       '@usage-accounting/source-github-actions':
         specifier: workspace:*
         version: link:../../packages/source-github-actions
@@ -242,6 +245,9 @@ importers:
       '@usage-accounting/vendor-github':
         specifier: workspace:*
         version: link:../../packages/vendor-github
+      '@usage-accounting/vendor-openai':
+        specifier: workspace:*
+        version: link:../../packages/vendor-openai
 
   packages/agent-events:
     devDependencies:
