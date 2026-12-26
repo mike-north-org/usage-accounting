@@ -155,27 +155,76 @@ being rounded by the runtime. Unknown or malformed stop markers are skipped.
 
 ## 3. Codex local sessions
 
-The local session log format is undocumented and may change. Observed JSONL
-records include `timestamp`, `type`, `ordinal` and `payload`; a token-count
-payload has `type`, `info` and `rate_limits`. The observed `info` contains
-`last_token_usage`, `total_token_usage`, `last_usage_includes_reasoning` and
-`model_context_window`. Usage objects contain `input_tokens`,
-`cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`,
-`reasoning_output_tokens` and `total_tokens`. The reader must establish native
-event identity, model and session context before recording. A position or
-ordinal alone is not a globally scoped native identity. Cumulative totals are
-not independent per-event measurements and must not simply be summed. Unsupported
-or insufficient records are counted as skips. No endpoint is inferred from the
-local format.
+The Codex CLI writes one JSONL rollout per thread. The format is undocumented
+and may change; this section follows the
+[rollout types](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs)
+in the public Codex source as read on 2026-12-26. Relevant rows are the
+`session_meta` header, with the thread `id`, `session_id`, `cwd`,
+`model_provider` and `git`, and `token_usage_record`, with `thread_id`,
+`session_id`, `response_id`, an optional `model` and the response's `usage`.
+Older rollouts may be compressed as `.jsonl.zst`. One that is not exactly one
+complete Zstandard frame is an I/O error, raised before anything is recorded.
 
-The canonical namespace is `codex`. When a usage event has both a
-native session ID and a stable provider event ID, the local part is
-`<session-id>/<event-id>` with each component UTF-8 percent-encoded, including
-literal percent signs and slashes. The evidence source is `codex:session-log`
-and its reference is the same encoded pair. A usage event lacking either native
-identifier must be counted as `missing-native-id`; an ordinal or file offset is
-not a substitute. The observed token-count shape above has not yet established
-such an event ID, so those records are skipped until a stable native ID is known.
+**Property.** Each response's usage is recorded once and attributed to the
+model that served it. A `token_usage_record` is written when a response
+completes and states that response's own usage, so nothing is inferred from
+running counters. Its `turn_token_usage` and `thread_token_usage`, and the
+`total_token_usage` of `token_count` events, are cumulative and never read.
+
+The namespace is `codex`. The local part is `<thread_id>/<response_id>`, each
+percent-encoded, and is also the evidence reference under source
+`codex:session-log`. Both parts are needed because only the vendor's own
+response identifiers are known to be globally unique.
+
+Native `input_tokens` includes both `cached_input_tokens` and
+`cache_write_input_tokens`
+([prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)).
+The reader emits three disjoint classes: `model-usage:input-tokens` is input
+less cached less written. Reasoning tokens are a subset of output. Counts that
+contradict these relationships are skipped as `invalid-usage`. A rollout
+reports zero cache writes when the provider reports none, so a zero is omitted
+rather than recorded as a measurement.
+
+The `model` dimension is the row's own. The `vendor` dimension is the provider
+in effect: the header's `model_provider`, until a `thread_settings_applied`
+event of this thread names another in `model_provider_id`, as resuming on
+another provider does. It may name a gateway rather than the model's vendor.
+In a fork, an older event without a `thread_id` may be the parent's. If it names
+another provider, the vendor is omitted from there until an event of this thread
+names one.
+Either is omitted, never guessed, when the rollout does not supply a usable
+value. Usage without them is still recorded.
+
+A file is read whole and in order. Its first `session_meta` row is its header.
+A fork can embed its parent's header and rows: later headers are ignored, and a
+usage row naming another thread is skipped as `inherited-record`, since the
+parent's rollout holds it with the parent's attribution. This makes the result
+independent of which rollout is read first.
+
+Hints are `codex:session`, from the row, and `codex:project`, `codex:branch`
+and `codex:commit`, from the header, all at the response's time. They describe
+where the thread started; later changes of directory or branch are not
+followed. A project is an absolute path without control characters, a branch
+satisfies `git check-ref-format`, and a commit is a full hash. A value that
+does not is omitted, because losing a label is better than losing usage. Values
+present but omitted, including vendor and model, are counted by name in
+`omitted`.
+
+Copies of a record normally agree. When they do not, the greater is effective,
+comparing total tokens, output, reasoning, cache writes, cache reads, event
+time, model and vendor in that order, quantities numerically and the rest
+lexically. A line whose evidence is not this reader's for the same activity is
+skipped as `unsupported-evidence`.
+
+Two forms of usage are visible but not recorded. A `token_count` event is
+counted as `cumulative-usage` when its cumulative input plus output grew since
+the previous such event by more than the per-response records between them.
+Older versions wrote only that counter, and current ones can add usage to it
+without a record; it identifies neither response nor model. Usage of an
+automatic reviewer noted in the reviewed thread is counted as `guardian-usage`.
+Both may repeat usage recorded from another rollout, so they mark a possible
+gap, not its size. A record whose counter was never written, because the CLI was
+killed in between, can hide up to its own size of such growth in that interval.
 
 ## 4. GitHub Actions workflow jobs
 
@@ -229,3 +278,147 @@ Recognised labels are exact values: `ubuntu-latest`, `ubuntu-24.04`,
 self-hosted runners unless the recognised third-party label is present.
 Unidentified runners remain unknown. Labels are evidence, not proof of
 billing status.
+
+## 5. Claude project usage reports
+
+A Claude project can copy its usage as text. The report has one row per thread,
+including cloud threads that leave no local transcript. The format is
+undocumented and may change; this section describes observed reports.
+
+### Observations, not ledger lines
+
+This reader departs from the common contract in section 1: it returns
+observations and writes nothing to the books. There are three reasons.
+
+- Its figures are rounded for display. A core `Quantity` is an exact value, so
+  recording `1.2M` as 1,200,000 would state a precision nobody observed.
+- A report is a running total up to its as-of instant. Two reports of one
+  project overlap, and both overlap any detailed evidence for the same threads.
+  Counting each once needs the coverage contract, which is Draft
+  ([core.md](core.md) section 9).
+- Rows carry a display title and no native identifier, so a canonical activity
+  ID cannot be derived from them.
+
+How bounded figures enter the books belongs to that later work.
+
+The caller supplies the report text; the reader performs no I/O. The source ID
+is `claude-projects:usage-report`. This name, the package name
+`@usage-accounting/source-claude-projects` and the gap names below are
+**Proposed, pending confirmation**.
+
+### What a report yields
+
+- The project name and the **as-of instant** from the title line. Text without a
+  valid title line and project name yields no observations, with a reason. So
+  does text that repeats a title line, project line or known section heading
+  (`multiple-reports`): it is probably several reports joined together, whose
+  rows could be dated by the wrong report or counted twice.
+- One observation per row: its subject, models, total, and the four token meters
+  `model-usage:input-tokens`, `model-usage:output-tokens`,
+  `model-usage:cache-read-input-tokens` and
+  `model-usage:cache-creation-input-tokens`.
+- The report's own totals, and its figures per model, when present. These cover
+  the same usage as the rows and must not be added to them. The reader does not
+  compare them with the rows; a caller can, to notice missing rows.
+- Known gaps, and counts of skipped lines by reason.
+
+A subject is either a **thread** or a **recurring task**. Usage in a recurring
+row belongs to the recurring task and is never attributed to a thread. The
+reader does not claim that recurring rows and thread rows are disjoint. The
+project's coordinating session appears as a thread named `Coordinator`, which
+the report's own thread count may leave out; the count is therefore not used as
+a check.
+
+Titles are not unique. When rows of one kind share a title, each is returned and
+marked ambiguous; they are never combined. Titles are user-written text: they
+identify a row to the caller and must not be copied into facts.
+
+The model is the display name in the report, such as a model family, not a
+provider model ID. The reader does not translate it. A row naming several
+models, separated by commas, keeps the whole list, since the report does not
+split the row between them. Every observed row names its model. In a row that
+did not, a bracketed word at the end of the title would be read as the model.
+
+Percentages (share and cache hit) are derived from the counts, and code-change
+counts are not metered consumption; they are not returned. The lines `Threads:`,
+`Cache hit:` and `Code changes:` are recognized by label and their values
+ignored.
+
+### Rounding
+
+Every figure is returned as its stated text and an inclusive range of whole
+tokens, never as one exact number.
+
+- The **step** is one unit of the last digit shown: 100,000 for `1.2M`, 1,000
+  for `353K`, 1 for `115`. Suffixes are `K`, `M`, `B` and `T`, for powers of
+  1,000.
+- The true count is **less than one step** from the stated value, on either
+  side: `stated - step < count < stated + step`. As whole tokens the range is
+  `stated - step + 1` to `stated + step - 1`, with a lower limit of 0.
+
+| Stated | Step    | Least     | Greatest  |
+| ------ | ------- | --------- | --------- |
+| `1.2M` | 100,000 | 1,100,001 | 1,299,999 |
+| `353K` | 1,000   | 352,001   | 353,999   |
+| `115`  | 1       | 115       | 115       |
+| `0`    | 1       | 0         | 0         |
+
+_Rationale._ The report does not say whether it rounds to nearest or truncates.
+One step on each side holds for either, at the cost of a range up to twice as
+wide. Observed reports drop a trailing `.0`, so `353K` probably means `353.0K`;
+the wider range is kept because the text does not state that digit.
+
+Ranges add by adding their ends. A row, or the report's `Tokens:` line, is
+skipped as `inconsistent-total` when its total's range does not meet the sum of
+its four meters' ranges: at least one figure was misread.
+
+### Known gaps
+
+The report's closing note says what its totals leave out. Each stated exclusion
+is returned as a gap: `auto-mode-permission-checks` and `turns-in-progress`.
+Their size is unknown, never zero, so a range bounds what the report counted,
+not what the thread consumed. A report without the note is counted as
+`missing-note`, which can also mean the text was cut short; an exclusion that is
+not recognized is counted as `unrecognized-note`.
+
+### Skips
+
+Apart from the ignored values above, every nonblank line is either interpreted
+or counted by reason: `malformed-row`, `malformed-line`, `duplicate-line`,
+`inconsistent-total`, `no-stated-usage` (a row showing a dash in place of its
+tokens), `unknown-section` (the heading and each row under it), and
+`unrecognized-line`. Reasons never quote the text.
+
+An unrecognized line ends its section, so rows after it are counted as
+`unrecognized-line` rather than guessed at. A title containing a line break has
+this effect, and one that imitates a section heading can change how later rows
+are read.
+
+### Recurring rows
+
+The app's usage panel lists recurring tasks with a cadence, tokens and share.
+The observed text report had no such section. The reader accepts a `Recurring:`
+section whose rows have the thread row's shape, with an optional cadence as one
+more `·` part. The cadence is any one part that is neither a meter list nor a
+cache-hit figure, and is returned as displayed. This is an assumption until a
+report containing one is observed; a different shape is counted as skipped, not
+misread as threads.
+
+### Relating rows to transcript sessions
+
+A report and a transcript share no identifier. A transcript record names a
+session ([section 2](#2-claude-code-local-sessions)); a row has only a title,
+which can change. The caller must therefore supply the relation, under these
+rules:
+
+- One thread row can cover several sessions. Whether it includes subagent usage
+  is not stated by the report and must be confirmed.
+- Only transcript activity at or before the as-of instant can be in the row.
+- A cloud thread usually has no local transcript. Its absence is not zero usage.
+- The four meters are assumed to mean the same in both sources, from their
+  labels; this too must be confirmed. Model names do not match directly: the
+  report shows a display name, the transcript a provider model ID.
+- The known gaps may appear in a transcript and not in the row.
+
+Comparing the two, choosing which source wins and reporting disagreements are
+cross-source reconciliation, which is specified separately.

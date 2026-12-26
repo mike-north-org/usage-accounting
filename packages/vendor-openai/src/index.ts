@@ -13,6 +13,7 @@ import {
 import type {
   PriceableActivity,
   RateCard,
+  RateEntry,
 } from '@usage-accounting/core/pricing';
 import { meters, names } from '@usage-accounting/vocabulary-model-usage';
 
@@ -43,20 +44,30 @@ const rates = [
   ['gpt-5.6-luna', '0.2', '0.02', '1.2', '0.4', '0.04', '1.8'],
 ] as const;
 
+/** A 30-minute cache write costs 1.25 times ordinary input on GPT-5.6 and later.
+ * https://developers.openai.com/api/docs/guides/prompt-caching and
+ * https://developers.openai.com/api/docs/pricing, checked 2026-12-26. */
+const writeMultiplier = Decimal.parse('1.25');
+
+/** Earlier models charge written tokens as the ordinary input they are.
+ * https://developers.openai.com/api/docs/guides/prompt-caching, checked 2026-12-26. */
+const withWritesAsInput = (entries: readonly RateEntry[]): RateEntry[] =>
+  entries.flatMap((entry) =>
+    entry.meter === names.input
+      ? [entry, { ...entry, meter: names.cacheWrite }]
+      : [entry],
+  );
+
 /** The card's entries constrain prices to known models and context tiers. */
 export const card: RateCard = {
   id: rateCardId('openai:list'),
-  version: '2026-12-19',
+  version: '2026-12-26',
   effectiveFrom: instant('2026-12-19T00:00:00Z'),
   currency: 'USD',
   basis: 'list',
   required: [names.input, names.output],
   dimensionValues: { 'pricing-tier': ['short', 'long'] },
   unpriced: [
-    {
-      meter: names.cacheWrite,
-      reason: 'Cache-write pricing is not supported by this card.',
-    },
     ...(
       [
         'gpt-5.4-mini',
@@ -67,20 +78,22 @@ export const card: RateCard = {
         'gpt-5.3-codex',
       ] as const
     ).flatMap((model) =>
-      [names.input, names.output, names.cacheRead].map((meter) => ({
-        meter,
-        match: { vendor: 'openai', model, 'pricing-tier': 'long' },
-        reason: 'No long-context rate is published.',
-      })),
+      [names.input, names.output, names.cacheRead, names.cacheWrite].map(
+        (meter) => ({
+          meter,
+          match: { vendor: 'openai', model, 'pricing-tier': 'long' },
+          reason: 'No long-context rate is published.',
+        }),
+      ),
     ),
     { meter: names.webFetch, reason: 'No separate fetch charge is published.' },
     {
       meter: names.cacheWrite5m,
-      reason: 'Cache-write pricing is not supported by this card.',
+      reason: 'Only the total of cache writes has a rate on this card.',
     },
     {
       meter: names.cacheWrite1h,
-      reason: 'Cache-write pricing is not supported by this card.',
+      reason: 'Only the total of cache writes has a rate on this card.',
     },
   ],
   entries: [
@@ -107,101 +120,117 @@ export const card: RateCard = {
           },
         ]),
     ),
-    // https://developers.openai.com/api/docs/pricing?latest-pricing-expanded=true checked 2026-12-19.
-    ...(
+    ...rates.flatMap(([model, input, , , longInput]) =>
       [
-        [names.input, '21'],
-        [names.output, '168'],
-      ] as const
-    ).map(([meter, value]) => ({
-      meter,
-      match: { vendor: 'openai', model: 'gpt-5.2-pro' },
-      unitPrice: Decimal.parse(value),
-      per: Decimal.parse('1000000'),
-    })),
-    ...(['gpt-5.4-pro', 'gpt-5.5-pro'] as const).flatMap((model) =>
-      (
+        { match: { vendor: 'openai', model }, price: input },
+        {
+          match: { vendor: 'openai', model, 'pricing-tier': 'long' },
+          price: longInput,
+        },
+      ].map(({ match, price }) => ({
+        meter: names.cacheWrite,
+        match,
+        unitPrice: Decimal.parse(price).multiply(writeMultiplier),
+        per: Decimal.parse('1000000'),
+      })),
+    ),
+    ...withWritesAsInput([
+      // https://developers.openai.com/api/docs/pricing?latest-pricing-expanded=true checked 2026-12-19.
+      ...(
         [
-          [names.input, '30', '60'],
-          [names.output, '180', '270'],
+          [names.input, '21'],
+          [names.output, '168'],
+        ] as const
+      ).map(([meter, value]) => ({
+        meter,
+        match: { vendor: 'openai', model: 'gpt-5.2-pro' },
+        unitPrice: Decimal.parse(value),
+        per: Decimal.parse('1000000'),
+      })),
+      ...(['gpt-5.4-pro', 'gpt-5.5-pro'] as const).flatMap((model) =>
+        (
+          [
+            [names.input, '30', '60'],
+            [names.output, '180', '270'],
+          ] as const
+        ).flatMap(([meter, short, long]) => [
+          {
+            meter,
+            match: { vendor: 'openai', model },
+            unitPrice: Decimal.parse(short),
+            per: Decimal.parse('1000000'),
+          },
+          {
+            meter,
+            match: { vendor: 'openai', model, 'pricing-tier': 'long' },
+            unitPrice: Decimal.parse(long),
+            per: Decimal.parse('1000000'),
+          },
+        ]),
+      ),
+      // https://developers.openai.com/api/docs/pricing.md#specialized-models, checked 2026-12-19.
+      ...(
+        [
+          ['gpt-5.4-mini', '0.75', '0.075', '4.50'],
+          ['gpt-5.4-nano', '0.20', '0.02', '1.25'],
+          ['gpt-5.2', '1.75', '0.175', '14'],
+          ['gpt-5.1', '1.25', '0.125', '10'],
+          ['gpt-5.3-codex', '1.75', '0.175', '14'],
+        ] as const
+      ).flatMap(([model, input, cached, output]) =>
+        (
+          [
+            [names.input, input],
+            [names.cacheRead, cached],
+            [names.output, output],
+          ] as const
+        ).map(([meter, value]) => ({
+          meter,
+          match: { vendor: 'openai', model },
+          unitPrice: Decimal.parse(value),
+          per: Decimal.parse('1000000'),
+        })),
+      ),
+      ...(
+        [
+          [names.input, '5', '10'],
+          [names.cacheRead, '0.50', '1'],
+          [names.output, '30', '45'],
         ] as const
       ).flatMap(([meter, short, long]) => [
         {
           meter,
-          match: { vendor: 'openai', model },
+          match: { vendor: 'openai', model: 'gpt-5.5' },
           unitPrice: Decimal.parse(short),
           per: Decimal.parse('1000000'),
         },
         {
           meter,
-          match: { vendor: 'openai', model, 'pricing-tier': 'long' },
+          match: { vendor: 'openai', model: 'gpt-5.5', 'pricing-tier': 'long' },
           unitPrice: Decimal.parse(long),
           per: Decimal.parse('1000000'),
         },
       ]),
-    ),
-    // https://developers.openai.com/api/docs/pricing.md#specialized-models, checked 2026-12-19.
-    ...(
-      [
-        ['gpt-5.4-mini', '0.75', '0.075', '4.50'],
-        ['gpt-5.4-nano', '0.20', '0.02', '1.25'],
-        ['gpt-5.2', '1.75', '0.175', '14'],
-        ['gpt-5.1', '1.25', '0.125', '10'],
-        ['gpt-5.3-codex', '1.75', '0.175', '14'],
-      ] as const
-    ).flatMap(([model, input, cached, output]) =>
-      (
+      ...(
         [
-          [names.input, input],
-          [names.cacheRead, cached],
-          [names.output, output],
+          [names.input, '2.50', '5'],
+          [names.cacheRead, '0.25', '0.50'],
+          [names.output, '15', '22.50'],
         ] as const
-      ).map(([meter, value]) => ({
-        meter,
-        match: { vendor: 'openai', model },
-        unitPrice: Decimal.parse(value),
-        per: Decimal.parse('1000000'),
-      })),
-    ),
-    ...(
-      [
-        [names.input, '5', '10'],
-        [names.cacheRead, '0.50', '1'],
-        [names.output, '30', '45'],
-      ] as const
-    ).flatMap(([meter, short, long]) => [
-      {
-        meter,
-        match: { vendor: 'openai', model: 'gpt-5.5' },
-        unitPrice: Decimal.parse(short),
-        per: Decimal.parse('1000000'),
-      },
-      {
-        meter,
-        match: { vendor: 'openai', model: 'gpt-5.5', 'pricing-tier': 'long' },
-        unitPrice: Decimal.parse(long),
-        per: Decimal.parse('1000000'),
-      },
-    ]),
-    ...(
-      [
-        [names.input, '2.50', '5'],
-        [names.cacheRead, '0.25', '0.50'],
-        [names.output, '15', '22.50'],
-      ] as const
-    ).flatMap(([meter, short, long]) => [
-      {
-        meter,
-        match: { vendor: 'openai', model: 'gpt-5.4' },
-        unitPrice: Decimal.parse(short),
-        per: Decimal.parse('1000000'),
-      },
-      {
-        meter,
-        match: { vendor: 'openai', model: 'gpt-5.4', 'pricing-tier': 'long' },
-        unitPrice: Decimal.parse(long),
-        per: Decimal.parse('1000000'),
-      },
+      ).flatMap(([meter, short, long]) => [
+        {
+          meter,
+          match: { vendor: 'openai', model: 'gpt-5.4' },
+          unitPrice: Decimal.parse(short),
+          per: Decimal.parse('1000000'),
+        },
+        {
+          meter,
+          match: { vendor: 'openai', model: 'gpt-5.4', 'pricing-tier': 'long' },
+          unitPrice: Decimal.parse(long),
+          per: Decimal.parse('1000000'),
+        },
+      ]),
     ]),
     // https://developers.openai.com/api/docs/pricing, checked 2026-12-19.
     {
@@ -218,17 +247,21 @@ export const card: RateCard = {
 export const toolCard: RateCard = {
   ...card,
   id: rateCardId('openai:tool-list'),
-  version: '2026-12-19',
+  version: '2026-12-26',
   required: [names.webSearch],
   entries: card.entries.filter((entry) => entry.meter === names.webSearch),
   unpriced: [
     ...(card.unpriced ?? []).filter((item) => !item.match),
-    ...[names.input, names.output, names.cacheRead, names.reasoning].map(
-      (meter) => ({
-        meter,
-        reason: 'Token measurements require the token pricing card.',
-      }),
-    ),
+    ...[
+      names.input,
+      names.output,
+      names.cacheRead,
+      names.cacheWrite,
+      names.reasoning,
+    ].map((meter) => ({
+      meter,
+      reason: 'Token measurements require the token pricing card.',
+    })),
   ],
 };
 

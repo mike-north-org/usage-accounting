@@ -225,13 +225,85 @@ importers:
         specifier: workspace:*
         version: link:../../packages/vocabulary-model-usage
 
+  examples/total-cost:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@usage-accounting/source-claude-code':
+        specifier: workspace:*
+        version: link:../../packages/source-claude-code
+      '@usage-accounting/source-github-actions':
+        specifier: workspace:*
+        version: link:../../packages/source-github-actions
+      '@usage-accounting/vendor-anthropic':
+        specifier: workspace:*
+        version: link:../../packages/vendor-anthropic
+      '@usage-accounting/vendor-github':
+        specifier: workspace:*
+        version: link:../../packages/vendor-github
+
+  packages/agent-events:
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
   packages/core:
     devDependencies:
       typescript:
         specifier: ~6.0.0
         version: 6.0.3
 
+  packages/source-agent-events:
+    dependencies:
+      '@usage-accounting/agent-events':
+        specifier: workspace:*
+        version: link:../agent-events
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../core
+      '@usage-accounting/vocabulary-agent-time':
+        specifier: workspace:*
+        version: link:../vocabulary-agent-time
+      '@usage-accounting/vocabulary-model-usage':
+        specifier: workspace:*
+        version: link:../vocabulary-model-usage
+    devDependencies:
+      '@usage-accounting/source-claude-code':
+        specifier: workspace:*
+        version: link:../source-claude-code
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
   packages/source-claude-code:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../core
+      '@usage-accounting/vocabulary-model-usage':
+        specifier: workspace:*
+        version: link:../vocabulary-model-usage
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
+  packages/source-claude-projects:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../core
+      '@usage-accounting/vocabulary-model-usage':
+        specifier: workspace:*
+        version: link:../vocabulary-model-usage
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
+  packages/source-codex:
     dependencies:
       '@usage-accounting/core':
         specifier: workspace:*
@@ -291,6 +363,16 @@ importers:
       '@usage-accounting/vocabulary-model-usage':
         specifier: workspace:*
         version: link:../vocabulary-model-usage
+    devDependencies:
+      typescript:
+        specifier: ~6.0.0
+        version: 6.0.3
+
+  packages/vocabulary-agent-time:
+    dependencies:
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../core
     devDependencies:
       typescript:
         specifier: ~6.0.0

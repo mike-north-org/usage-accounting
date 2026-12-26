@@ -1,0 +1,36 @@
+{
+  "name": "@usage-accounting/agent-events",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Provisional stand-in: parsed agent events and local log parsers, expected to move to a separate parser library.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./claude-code": {
+      "types": "./dist/claude-code.d.ts",
+      "default": "./dist/claude-code.js"
+    },
+    "./disk": {
+      "types": "./dist/disk.d.ts",
+      "default": "./dist/disk.js"
+    },
+    "./codex": {
+      "types": "./dist/codex.d.ts",
+      "default": "./dist/codex.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit --declaration false --declarationMap false",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "devDependencies": {
+    "typescript": "~6.0.0"
+  },
+  "engines": {
+    "node": ">=22.14.0"
+  }
+}
