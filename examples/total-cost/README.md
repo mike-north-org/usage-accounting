@@ -12,4 +12,6 @@ The example replays the synthetic config and fixture files into fresh in-memory 
 
 Cards apply only to their documented effective intervals and supported measurements. CI records remain unknown when runner or repository facts do not select a rate. For models priced by prompt length, the tier is selected from the sum of uncached input, cache reads and cache writes. Session rules take precedence over branch and pull request rules. Branch and pull request rules post to execution; conflicting matches at the same precedence go to suspense, as do unmatched records. Configured roots with symbolic links in any path component are skipped and counted; the config directory itself is resolved first. The example uses recorded job observations and does not fetch live data.
 
-If copies of one message appear in two sessions, the line stays with the copy read first, in file name order, and is counted as `conflicting hints`; JSON output lists the affected activities under `conflictingActivities`.
+`asOf` never filters: usage later than it still counts toward its task.
+
+If copies of one message appear in two sessions, the line stays with the copy read first, in the configured order of roots and then by file name. `conflicting hints` counts these, and also harmless copies of one message that differ only in time, such as a partly streamed message and its final form. JSON output lists the affected activities under `conflictingActivities`.

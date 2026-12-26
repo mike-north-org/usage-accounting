@@ -39,7 +39,13 @@ To try your own usage, run the same command with your own Claude Code transcript
 
 The example copies token and request counts, model names, timestamps, and the native message and record identifiers into its records, plus the session ID, working directory and git branch as attribution hints. It never copies conversation content.
 
-The prices in this example are made up so that the arithmetic is easy to check. They are not any vendor's prices. Vendor list-price cards are coming in v0.1 (see below).
+The prices in this example are made up so that the arithmetic is easy to check. They are not any vendor's prices.
+
+For published list prices, several tasks and CI jobs, use [`examples/total-cost`](examples/total-cost). Its tasks are declared in a config file, and each is split into planning and execution:
+
+```sh
+node examples/total-cost/compose.ts
+```
 
 ### Reading the report
 
@@ -77,8 +83,7 @@ Meter and dimension names are proposed and may change before the first release.
 
 In v0.1 ([tracking issue](https://github.com/mike-north-org/usage-accounting/issues/25)):
 
-- Vendor list-price cards for Anthropic, OpenAI and GitHub Actions ([#14](https://github.com/mike-north-org/usage-accounting/issues/14), [#15](https://github.com/mike-north-org/usage-accounting/issues/15), [#16](https://github.com/mike-north-org/usage-accounting/issues/16)). They replace the illustrative card above.
-- The reference composer, `examples/total-cost` ([#17](https://github.com/mike-north-org/usage-accounting/issues/17)): one command over Claude Code, Codex and one GitHub repository, with tasks declared in a config file, each split into planning and execution, broken down by model and CI runner, as a table or JSON. When it lands, this quickstart will switch to it.
+- Codex sessions in the total-cost report, priced with the OpenAI list prices ([#17](https://github.com/mike-north-org/usage-accounting/issues/17)).
 
 Later ([v0.2 milestone](https://github.com/mike-north-org/usage-accounting/milestone/2)):
 
