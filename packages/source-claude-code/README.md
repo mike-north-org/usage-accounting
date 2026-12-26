@@ -2,6 +2,8 @@
 
 Reads local Claude Code transcripts (`.jsonl` files) into unpriced activities: token counts by class, paid tool requests, model and event time, with session, project and branch attribution hints. It never copies conversation content. The working directory and git branch are kept only as attribution hints, never in evidence. Records it cannot interpret are skipped and counted by reason, so callers can see what was not read.
 
+Two more counts qualify recorded usage. `unreadUsage` names usage fields the reader does not measure, such as a non-standard service tier, which can mean the usage cost something other than the standard price. `omitted` names project and branch labels it could not use.
+
 ## Resources measured
 
 | Resource                                            | Unit     |

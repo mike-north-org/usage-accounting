@@ -632,8 +632,8 @@ it('does not persist content disguised as metadata', async () => {
   expect(await books.lines(await books.cut())).toEqual([]);
 });
 
-// sources.md: rejecting a long invalid path must not block later valid usage.
-it('skips a long malformed path and records the next row', async () => {
+// sources.md: a long invalid path costs its label, not its usage.
+it('omits a long malformed path and records both rows', async () => {
   const { source } = fixture();
   const malformed = line(1).replace(
     '"type":"assistant"',
@@ -641,8 +641,9 @@ it('skips a long malformed path and records the next row', async () => {
   );
   const result = await readLines([malformed, line(2)], source);
   expect(result).toMatchObject({
-    recorded: 1,
-    skipped: { 'unsafe-identifier': 1 },
+    recorded: 2,
+    omitted: { project: 1 },
+    skipped: {},
   });
   expect(await source.line(activityId('claude-code:message-2'))).toBeDefined();
 });

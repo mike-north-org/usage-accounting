@@ -571,6 +571,7 @@ interface Counts {
   conflictingHints: number;
   skipped: Record<string, number>;
   omitted?: Record<string, number>;
+  unreadUsage?: Record<string, number>;
 }
 /** Non-zero reader counts, since a skip means the totals may be incomplete. */
 function readRow(read: (typeof result.reads)[number]): string {
@@ -589,6 +590,7 @@ function readRow(read: (typeof result.reads)[number]): string {
     ...('files' in read ? [read.skipped] : []),
     ...parts.map((part) => part.skipped),
   ]);
+  const unread = tally(parts.map((part) => part.unreadUsage ?? {}));
   const omitted = tally(parts.map((part) => part.omitted ?? {}));
   const conflicts = sum((part) => part.conflictingHints);
   return [
@@ -596,6 +598,7 @@ function readRow(read: (typeof result.reads)[number]): string {
     `${String(sum((part) => part.recorded))} recorded`,
     `${String(sum((part) => part.superseded))} repeated`,
     ...(conflicts ? [`${String(conflicts)} conflicting hints`] : []),
+    ...(unread.length ? [`usage not priced: ${unread.join(', ')}`] : []),
     ...(omitted.length ? [`labels omitted: ${omitted.join(', ')}`] : []),
     ...(skipped.length ? [`skipped: ${skipped.join(', ')}`] : []),
   ].join('  ');

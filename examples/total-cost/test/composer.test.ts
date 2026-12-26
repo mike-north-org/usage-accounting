@@ -107,6 +107,31 @@ describe('Codex rollouts', () => {
   });
 });
 
+it('prices records that carry fields the reader does not know', () => {
+  const known = message('a', {
+    usage: {
+      input_tokens: 1_000_000,
+      service_tier: 'priority',
+      future_tokens: 5,
+    },
+  });
+  workspace.transcript('logs/a.jsonl', [
+    {
+      ...known,
+      futureRecordField: { nested: true },
+      message: { ...known.message, futureMessageField: 'x' },
+    },
+  ]);
+  workspace.config([task('task-a', { branches: ['feature/a'] })]);
+  expect(workspace.report().tasks[0]?.total).toMatchObject({
+    lines: 1,
+    money: [{ exact: '2' }],
+  });
+  expect(workspace.run()).toContain(
+    'usage not priced: service_tier 1, future_tokens 1',
+  );
+});
+
 it('leaves usage from before the first rate card unknown', () => {
   workspace.transcript('logs/a.jsonl', [
     message('a', { at: '2026-12-01T00:00:00Z', usage: { input_tokens: 1000 } }),

@@ -65,6 +65,8 @@ it('counts skipped lines and submits each observation', async () => {
     superseded: 0,
     conflictingHints: 0,
     conflictingActivities: [],
+    omitted: {},
+    unreadUsage: {},
     skipped: { 'malformed-json': 1 },
   });
   expect(record).toHaveBeenCalledTimes(2);
@@ -169,6 +171,8 @@ it('reads JSONL and reports missing files as errors', async () => {
       superseded: 0,
       conflictingHints: 0,
       conflictingActivities: [],
+      omitted: {},
+      unreadUsage: {},
       skipped: { 'malformed-json': 1, 'unsupported-type': 1 },
     });
     await expect(
