@@ -1,0 +1,18 @@
+{
+  "asOf": "2027-01-01T00:00:00Z",
+  "repository": {
+    "owner": "example-owner",
+    "repository": "example-repo",
+    "repositoryId": 303
+  },
+  "transcriptRoots": ["sample"],
+  "jobs": "sample/jobs.json",
+  "tasks": [
+    {
+      "id": "task-a",
+      "branches": ["feature/example"],
+      "pullRequests": [],
+      "planningSessions": ["session-plan"]
+    }
+  ]
+}
