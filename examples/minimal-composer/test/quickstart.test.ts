@@ -1,14 +1,15 @@
 /** Every command in the README quickstart is either run here or run by CI. */
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 
 const root = join(import.meta.dirname, '..', '..', '..');
 
 /** The quickstart's shell lines, without comments or blank lines. */
-function quickstartCommands(): string[] {
-  const readme = readFileSync(join(root, 'README.md'), 'utf8');
+function quickstartCommands(directory: string): string[] {
+  const readme = readFileSync(join(directory, 'README.md'), 'utf8');
   const section = readme.split('\n## Quickstart\n')[1]?.split('\n## ')[0];
   const block = section?.match(/```sh\n([\s\S]*?)```/)?.[1];
   if (!block) throw new Error('README has no quickstart shell block');
@@ -30,14 +31,15 @@ function run(command: string): string {
 }
 
 it('documents exactly the commands that are exercised', () => {
-  // Clone and cd are the reader's own; CI runs corepack, install and build on every change.
-  expect(quickstartCommands()).toEqual([
+  // CI exercises the environment setup; this test exercises the remaining commands.
+  expect(quickstartCommands(root)).toEqual([
     'git clone https://github.com/mike-north-org/usage-accounting.git',
     'cd usage-accounting',
     'corepack enable',
     'pnpm install',
     'pnpm build',
-    'node examples/minimal-composer/compose.ts --task login=feature/login examples/minimal-composer/sample/transcript.jsonl',
+    'cp examples/total-cost/config.json examples/total-cost/quickstart.json',
+    'node examples/total-cost/compose.ts examples/total-cost/quickstart.json',
   ]);
 });
 
@@ -51,12 +53,47 @@ const report = (repeated: number, unsupported = 1) =>
   ].join('\n');
 
 it('prints the report shown in the README from the sample transcript', () => {
-  const command = quickstartCommands().find((line) => line.startsWith('node '));
-  if (!command) throw new Error('README has no node command');
-  const output = run(command);
-  expect(output).toBe(report(1));
-  const readme = readFileSync(join(root, 'README.md'), 'utf8');
-  expect(readme).toContain('```text\n' + output + '```');
+  const fixture = mkdtempSync(join(tmpdir(), 'quickstart-'));
+  try {
+    const commands = quickstartCommands(root);
+    const clone = commands[0]?.split(/\s+/);
+    const cd = commands[1]?.split(/\s+/);
+    if (
+      !clone ||
+      !cd ||
+      clone[0] !== 'git' ||
+      clone[1] !== 'clone' ||
+      cd[0] !== 'cd' ||
+      !cd[1]
+    )
+      throw new Error('README has no clone and cd commands');
+    execFileSync(clone[0], [clone[1], root, cd[1]], { cwd: fixture });
+    const checkout = join(fixture, cd[1]);
+    const clonedCommands = quickstartCommands(checkout);
+    const command = clonedCommands.find((line) => line.startsWith('node '));
+    if (!command) throw new Error('README has no node command');
+    // Reuse installed packages and their built outputs; setup and builds belong to CI,
+    // and must not rebuild the workspace while this test is running.
+    symlinkSync(
+      join(root, 'examples/total-cost/node_modules'),
+      join(checkout, 'examples/total-cost/node_modules'),
+      'dir',
+    );
+    const copyCommand = clonedCommands.find((line) => line.startsWith('cp '));
+    if (!copyCommand) throw new Error('README has no copy command');
+    const output = execFileSync(
+      'sh',
+      ['-c', `${cd.join(' ')} && ${copyCommand} && ${command}`],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+      },
+    );
+    const readme = readFileSync(join(checkout, 'README.md'), 'utf8');
+    expect(readme).toContain('```text\n' + output + '```');
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 it('counts a message once when it appears in another file or is read again', () => {

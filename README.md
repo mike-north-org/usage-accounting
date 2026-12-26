@@ -24,35 +24,45 @@ cd usage-accounting
 corepack enable
 pnpm install
 pnpm build
-node examples/minimal-composer/compose.ts --task login=feature/login examples/minimal-composer/sample/transcript.jsonl
+cp examples/total-cost/config.json examples/total-cost/quickstart.json
+node examples/total-cost/compose.ts examples/total-cost/quickstart.json
 ```
 
-The last command reads a small synthetic Claude Code transcript, prices it with an illustrative rate card, posts every line on the `feature/login` branch to a task called `login`, and prints:
+The copied config points to synthetic Claude Code, Codex and GitHub Actions evidence. The report is:
 
 ```text
-read  3 recorded  1 repeated  skipped: unsupported-type 1
-task:login    2 lines  $0.90 list  0 unknown
-suspense      1 line  $0.01 list  0 unknown
+task-a                                4 lines  0.04 USD list  2 unknown cost
+  planning                             1 line  0.01 USD list
+  execution                           3 lines  0.03 USD list  2 unknown cost
+  by model
+    (model n/a)                        1 line  no known cost  1 unknown cost
+    claude-sonnet-4-5                  1 line  0.01 USD list
+    gpt-6.2-sol                        1 line  0.03 USD list
+    unknown-example                    1 line  no known cost  1 unknown cost
+  by runner-vendor
+    (runner-vendor n/a)               3 lines  0.04 USD list  1 unknown cost
+    github-hosted                      1 line  no known cost  1 unknown cost
+  by runner-class
+    (runner-class n/a)                3 lines  0.04 USD list  1 unknown cost
+    actions_linux                      1 line  no known cost  1 unknown cost
+
+suspense (no single task)              1 line  no known cost  1 unknown cost
+  age: 1 a week or more; oldest 2026-12-20T00:00:00.000Z
+read claude-code                    3 recorded  0 repeated
+read codex                          1 recorded  0 repeated  skipped: context-record 1
+read github-actions                 1 recorded  0 repeated
 ```
 
-To try your own usage, run the same command with your own Claude Code transcripts in place of the sample. They are the `.jsonl` files under `~/.claude/projects/`, including its subdirectories. Pass one `--task <name>=<git branch>` for each piece of work you want to see. A task with no matching usage is left out of the report.
+To use your own evidence, edit the copied config: set `transcriptRoots` to your local Claude Code projects directory, `codexRoots` to your Codex sessions and archived sessions directories, and `jobs` to a recorded GitHub Actions jobs JSON file. Paths are relative to the config file. Set `repository` to the repository's owner, name and numeric ID, and define tasks with branches, pull requests and planning session IDs. Remove `asOf` to use the current time. There is no command yet to record GitHub jobs ([#65](https://github.com/mike-north-org/usage-accounting/issues/65)); the example reads recorded observations and does not fetch them. See the [example README](examples/total-cost/README.md) for the input and pricing details.
 
-The example copies token and request counts, model names, timestamps, and the native message and record identifiers into its records, plus the session ID, working directory and git branch as attribution hints. It never copies conversation content.
-
-The prices in this example are made up so that the arithmetic is easy to check. They are not any vendor's prices.
-
-For published list prices, several tasks and CI jobs, use [`examples/total-cost`](examples/total-cost). It reads Claude Code transcripts, Codex rollouts and recorded GitHub Actions jobs. Its tasks are declared in a config file, and each is split into planning and execution:
-
-```sh
-node examples/total-cost/compose.ts
-```
+The example uses vendor list-price cards for supported measurements and effective intervals. Session rules take precedence; branch and pull request matches go to execution, while planning sessions go to planning.
 
 ### Reading the report
 
-- **read**: what the reader did with each record. `recorded` counts new lines, and also corrections when a more complete copy of a message arrives, so it can be larger than the number of lines. `repeated` counts copies that added nothing. `skipped` gives reasons: transcripts contain many records without usage, such as your own messages, so `unsupported-type` is normal. Any other skip reason means usage the reader could not interpret, and every total is a lower bound; please [open an issue](https://github.com/mike-north-org/usage-accounting/issues) with the reason and the Claude Code version. If copies of one message disagree about session or branch, the line stays where it was first posted and a `conflicting hints` count is added.
+- **read**: counts recorded, repeated and skipped evidence, as well as conflicts and usage not priced where present. Review these counts for incomplete evidence.
 - **list**: money computed from a published price list, not from an invoice. What you were actually billed can differ, for example because of a subscription or included minutes. Funding comes later (see below).
 - **unknown**: lines that could not be priced, for example a model with no rate in the card. They are counted, never treated as zero, so a total with unknown lines is a lower bound.
-- **suspense**: lines that no cost object claimed. Here, that is usage on a branch you did not name with `--task`, or with no branch at all. Suspense is reported next to the tasks rather than hidden, so the sum of tasks plus suspense is everything that was read.
+- **suspense**: unmatched lines and lines with conflicting matches. Their ages appear alongside task totals.
 - Running the same input twice gives the same numbers. A message seen twice, in one file or in several, is counted once.
 
 ## Write your own composer
