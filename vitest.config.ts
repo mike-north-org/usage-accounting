@@ -42,6 +42,12 @@ export default defineConfig({
       },
       {
         test: {
+          name: 'source-claude-projects',
+          include: ['packages/source-claude-projects/test/**/*.test.ts'],
+        },
+      },
+      {
+        test: {
           name: 'source-github-actions',
           include: ['packages/source-github-actions/test/**/*.test.ts'],
         },
