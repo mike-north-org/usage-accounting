@@ -48,6 +48,12 @@ export default defineConfig({
       },
       {
         test: {
+          name: 'source-codex',
+          include: ['packages/source-codex/test/**/*.test.ts'],
+        },
+      },
+      {
+        test: {
           name: 'source-claude-projects',
           include: ['packages/source-claude-projects/test/**/*.test.ts'],
         },
