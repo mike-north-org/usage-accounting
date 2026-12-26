@@ -157,7 +157,8 @@ in the public Codex source as read on 2026-12-26. Relevant rows are the
 `session_meta` header, with the thread `id`, `session_id`, `cwd`,
 `model_provider` and `git`, and `token_usage_record`, with `thread_id`,
 `session_id`, `response_id`, an optional `model` and the response's `usage`.
-Older rollouts may be compressed as `.jsonl.zst`.
+Older rollouts may be compressed as `.jsonl.zst`. One that is not exactly one
+complete Zstandard frame is an I/O error, raised before anything is recorded.
 
 **Property.** Each response's usage is recorded once and attributed to the
 model that served it. A `token_usage_record` is written when a response
@@ -183,6 +184,8 @@ The `model` dimension is the row's own. The `vendor` dimension is the provider
 in effect: the header's `model_provider`, until a `thread_settings_applied`
 event of this thread names another in `model_provider_id`, as resuming on
 another provider does. It may name a gateway rather than the model's vendor.
+In a fork, an older event without a `thread_id` may be the parent's, so the
+vendor is unknown from there until an event of this thread names it.
 Either is omitted, never guessed, when the rollout does not supply a usable
 value. Usage without them is still recorded.
 
@@ -214,7 +217,8 @@ Older versions wrote only that counter, and current ones can add usage to it
 without a record; it identifies neither response nor model. Usage of an
 automatic reviewer noted in the reviewed thread is counted as `guardian-usage`.
 Both may repeat usage recorded from another rollout, so they mark a possible
-gap, not its size.
+gap, not its size. A record whose counter was never written, because the CLI was
+killed in between, can hide up to its own size of such growth in that interval.
 
 ## 4. GitHub Actions workflow jobs
 

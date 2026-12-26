@@ -1,7 +1,7 @@
 /** Record local Codex usage, one activity per model response. */
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { readdir } from 'node:fs/promises';
+import { readFile as readBytes, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createZstdDecompress } from 'node:zlib';
@@ -14,6 +14,7 @@ import type {
 } from '@usage-accounting/core';
 import { meters, names } from '@usage-accounting/vocabulary-model-usage';
 import { SOURCE, createRolloutParser } from './parse.js';
+import { isCompleteFrame } from './zstd.js';
 
 export { createRolloutParser } from './parse.js';
 export type { ParseResult } from './parse.js';
@@ -223,10 +224,14 @@ async function readFileInto(
 ): Promise<void> {
   const consume = (input: AsyncIterable<Buffer>) =>
     readInto(splitLines(input), source, summary);
-  const file = createReadStream(path);
-  if (path.endsWith('.zst'))
-    await pipeline(file, createZstdDecompress(), consume);
-  else await pipeline(file, consume);
+  if (!path.endsWith('.zst')) {
+    await pipeline(createReadStream(path), consume);
+    return;
+  }
+  const bytes = await readBytes(path);
+  if (!isCompleteFrame(bytes))
+    throw new Error(`Incomplete or damaged compressed rollout: ${path}`);
+  await pipeline([bytes], createZstdDecompress(), consume);
 }
 
 /** Read the lines of one whole rollout, in file order. */

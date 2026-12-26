@@ -291,13 +291,13 @@ export function createRolloutParser(): (line: string) => ParseResult {
     if (payload.type === 'raw_response_completed' && object(payload.guardian))
       return skip('guardian-usage');
     if (payload.type === 'thread_settings_applied' && header) {
-      // Resuming can change the provider. A fork also holds its parent's rows.
-      const own =
-        payload.thread_id === undefined || payload.thread_id === null
-          ? !header.forked
-          : payload.thread_id === header.thread;
+      // Resuming can change the provider. A fork also holds its parent's rows,
+      // and older rows do not say whose they are.
+      const owner = payload.thread_id ?? undefined;
       const settings = object(payload.thread_settings);
-      if (own && settings) provider = settings.model_provider_id;
+      if (owner === header.thread || (owner === undefined && !header.forked))
+        provider = settings?.model_provider_id;
+      else if (owner === undefined) provider = undefined;
       return skip('context-record');
     }
     return skip('unsupported-type');

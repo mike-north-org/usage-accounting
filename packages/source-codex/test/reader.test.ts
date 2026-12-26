@@ -2,7 +2,7 @@
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import { constants, zstdCompressSync } from 'node:zlib';
 import fc from 'fast-check';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { AccountingError, activityId, sourceId } from '@usage-accounting/core';
@@ -297,6 +297,50 @@ it('reports I/O failures rather than an empty result', async () => {
   await expect(readRoot(join(root, 'absent'), source)).rejects.toThrow(
     /ENOENT/,
   );
-  await writeFile(join(root, 'broken.jsonl.zst'), 'not compressed');
-  await expect(readRoot(root, source)).rejects.toThrow();
+});
+
+it('rejects a damaged compressed rollout instead of reading less of it', async () => {
+  const path = join(root, 'a.jsonl.zst');
+  const text = [header(), usage('resp_1'), usage('resp_2')].join('\n');
+  for (const params of [
+    {},
+    { [constants.ZSTD_c_checksumFlag]: 1 },
+    { [constants.ZSTD_c_contentSizeFlag]: 0 },
+  ]) {
+    const whole = zstdCompressSync(text, { params });
+    await writeFile(path, whole);
+    const complete = fixture();
+    expect(await readRoot(root, complete.source)).toMatchObject({
+      recorded: 2,
+    });
+    const damaged = [
+      ...Array.from({ length: whole.length }, (_, end) =>
+        whole.subarray(0, end),
+      ),
+      Buffer.concat([whole, whole]),
+      Buffer.from('not compressed'),
+    ];
+    for (const bytes of damaged) {
+      await writeFile(path, bytes);
+      const { source, totals } = fixture();
+      await expect(readRoot(root, source)).rejects.toThrow(
+        /compressed rollout: .*a\.jsonl\.zst$/,
+      );
+      expect(await totals()).toEqual({});
+    }
+  }
+});
+
+it('reads a compressed rollout of many blocks', async () => {
+  const { source } = fixture();
+  // Repetitive filler gives run-length blocks among the ordinary ones.
+  const lines = Array.from({ length: 300 }, (_, i) =>
+    usage(`resp_${String(i)}`),
+  );
+  const filler = JSON.stringify({ type: 'filler', text: 'x'.repeat(400_000) });
+  await writeFile(
+    join(root, 'a.jsonl.zst'),
+    zstdCompressSync([header(), filler, ...lines, filler].join('\n')),
+  );
+  expect(await readRoot(root, source)).toMatchObject({ recorded: 300 });
 });

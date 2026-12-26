@@ -135,7 +135,7 @@ it.each([
     'unowned settings in a fork',
     header({ forked_from_id: 'thread-parent' }),
     settings('vendor-b'),
-    'vendor-a',
+    undefined,
   ],
 ])('takes the vendor in effect after %s', (_name, first, event, vendor) => {
   expect(
