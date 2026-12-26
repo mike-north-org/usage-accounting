@@ -30,7 +30,11 @@ export interface Report {
     oldestOccurredAt?: string;
     laterThanAsOf: number;
   };
-  reads: { source: string; skipped: Record<string, number> }[];
+  reads: {
+    source: string;
+    skipped: Record<string, number>;
+    files?: { skipped: Record<string, number> }[];
+  }[];
 }
 
 /** One completed assistant message; usage overrides replace the zero counts. */
@@ -63,6 +67,64 @@ export function message(
       },
     },
   };
+}
+
+/** One Codex rollout holding a single response; `input` includes `cached` and `written`. */
+export function rollout(
+  id: string,
+  fields: {
+    model?: string;
+    provider?: string;
+    session?: string;
+    branch?: string;
+    at?: string;
+    input?: number;
+    cached?: number;
+    written?: number;
+    output?: number;
+    reasoning?: number;
+  } = {},
+) {
+  const timestamp = fields.at ?? '2026-12-20T00:00:00Z';
+  const session = fields.session ?? 'session-work';
+  const {
+    input = 0,
+    cached = 0,
+    written = 0,
+    output = 0,
+    reasoning = 0,
+  } = fields;
+  return [
+    {
+      timestamp,
+      type: 'session_meta',
+      payload: {
+        id: `thread-${id}`,
+        session_id: session,
+        cwd: '/work/example',
+        model_provider: fields.provider ?? 'openai',
+        git: { branch: fields.branch ?? 'feature/a' },
+      },
+    },
+    {
+      timestamp,
+      type: 'token_usage_record',
+      payload: {
+        thread_id: `thread-${id}`,
+        session_id: session,
+        response_id: `response-${id}`,
+        model: fields.model ?? 'gpt-6.2-sol',
+        usage: {
+          input_tokens: input,
+          cached_input_tokens: cached,
+          cache_write_input_tokens: written,
+          output_tokens: output,
+          reasoning_output_tokens: reasoning,
+          total_tokens: input + output,
+        },
+      },
+    },
+  ];
 }
 
 /** A task whose rules default to matching nothing. */

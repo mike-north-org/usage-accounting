@@ -1,4 +1,5 @@
 /** Replay configured evidence into fresh books and display its known and unknown costs. */
+import { existsSync } from 'node:fs';
 import { readFile, readdir, lstat, realpath } from 'node:fs/promises';
 import { dirname, join, resolve, parse, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,16 +7,21 @@ import * as core from '@usage-accounting/core';
 import * as testing from '@usage-accounting/core/testing';
 import * as pricing from '@usage-accounting/core/pricing';
 import * as transcripts from '@usage-accounting/source-claude-code';
+import * as codex from '@usage-accounting/source-codex';
 import * as jobs from '@usage-accounting/source-github-actions';
 import { cards as anthropicCards } from '@usage-accounting/vendor-anthropic';
 import * as github from '@usage-accounting/vendor-github';
+import * as openai from '@usage-accounting/vendor-openai';
 
 /** Configuration is local to the file, so invocation does not depend on the working directory. */
 interface Config {
   /** Omitted means now; fix it to make reruns byte-identical. */
   asOf?: string;
   repository: { owner: string; repository: string; repositoryId: number };
+  /** Directories of Claude Code transcripts. */
   transcriptRoots: string[];
+  /** Directories of Codex rollouts; omitted means none. */
+  codexRoots?: string[];
   jobs: string;
   tasks: {
     id: string;
@@ -66,6 +72,8 @@ function parseConfig(value: unknown): Config {
   )
     fail('repository', 'an owner, a repository and a numeric repositoryId');
   list(root.transcriptRoots, 'transcriptRoots', 'string');
+  if (root.codexRoots !== undefined)
+    list(root.codexRoots, 'codexRoots', 'string');
   if (typeof root.jobs !== 'string') fail('jobs', 'a path');
   const ids = new Set<unknown>();
   list(root.tasks, 'tasks', 'object').forEach((item, index) => {
@@ -82,11 +90,12 @@ function parseConfig(value: unknown): Config {
 }
 
 /**
- * Enumerate ordinary JSONL files in lexical order. Symbolic links are not
+ * Enumerate ordinary log files in lexical order. Symbolic links are not
  * followed; each is counted, since it may hide evidence.
  */
-async function transcriptPaths(
+async function logPaths(
   root: string,
+  name: RegExp,
   onSymlink: () => void,
 ): Promise<string[]> {
   const entries = await readdir(root, { withFileTypes: true });
@@ -96,10 +105,36 @@ async function transcriptPaths(
     const path = join(root, entry.name);
     if (entry.isSymbolicLink()) onSymlink();
     else if (entry.isDirectory())
-      paths.push(...(await transcriptPaths(path, onSymlink)));
-    else if (entry.isFile() && entry.name.endsWith('.jsonl')) paths.push(path);
+      paths.push(...(await logPaths(path, name, onSymlink)));
+    else if (entry.isFile() && name.test(entry.name)) paths.push(path);
   }
   return paths;
+}
+/** Read every matching file below the configured roots, one summary per file. */
+async function readRoots<T>(
+  roots: readonly string[],
+  name: RegExp,
+  read: (path: string) => Promise<T>,
+) {
+  const files: T[] = [];
+  let symlink = 0;
+  let missingRoot = 0;
+  for (const root of roots) {
+    const path = resolve(base, root);
+    // Codex creates some directories only when needed, so a missing root is
+    // counted rather than fatal.
+    if (!existsSync(path)) {
+      missingRoot++;
+      continue;
+    }
+    if (await hasSymlink(path)) {
+      symlink++;
+      continue;
+    }
+    for (const file of await logPaths(path, name, () => symlink++))
+      files.push(await read(file));
+  }
+  return { skipped: { symlink, 'missing-root': missingRoot }, files };
 }
 /** Check each component before traversal, including configured roots. */
 async function hasSymlink(path: string): Promise<boolean> {
@@ -160,9 +195,14 @@ for (const task of config.tasks) {
   const planning = phaseId(task.id, 'planning');
   const execution = phaseId(task.id, 'execution');
   for (const session of task.planningSessions)
-    directory.addRule('claude-code:session', session, planning);
+    for (const kind of ['claude-code:session', 'codex:session'])
+      directory.addRule(kind, session, planning);
   for (const branch of task.branches)
-    for (const kind of ['claude-code:branch', 'github-actions:branch'])
+    for (const kind of [
+      'claude-code:branch',
+      'codex:branch',
+      'github-actions:branch',
+    ])
       directory.addRule(kind, branch, execution);
   for (const pr of task.pullRequests)
     directory.addRule('github-actions:pull-request', String(pr), execution);
@@ -180,26 +220,41 @@ const books = core.createBooks({
 
 /** Cards are selected only for their source and effective interval; absent rates remain unknown. */
 const cardWiring = [
-  { source: 'claude-code', cards: anthropicCards },
-  { source: 'github-actions', cards: [github.card] },
-  // TODO: OpenAI card.
+  { source: 'claude-code', cards: anthropicCards, price: pricing.price },
+  { source: 'codex', cards: [openai.card], price: openai.price },
+  { source: 'github-actions', cards: [github.card], price: pricing.price },
 ];
 /**
- * Models whose published price depends on prompt length, with the largest
- * prompt that still pays the standard rate. Cache reads and writes count.
- * https://platform.claude.com/docs/en/about-claude/pricing checked 2026-12-26.
+ * Models whose published price depends on prompt length: the largest prompt
+ * that still pays the standard rate, and the card's name for longer ones.
+ * Cached tokens count, and the rate applies to the whole request.
+ * https://platform.claude.com/docs/en/about-claude/pricing and
+ * https://developers.openai.com/api/docs/pricing checked 2026-12-26.
  */
-const promptTiers: ReadonlyMap<string, core.Decimal> = new Map([
-  ['claude-haiku-5-5', core.Decimal.parse('100000')],
+const promptTiers = new Map([
+  [
+    'claude-haiku-5-5',
+    { upTo: core.Decimal.parse('100000'), longer: 'long-context' },
+  ],
+  ...openai.card.entries
+    .filter((entry) => entry.match['pricing-tier'] === 'long')
+    .map(
+      (entry) =>
+        [
+          entry.match.model ?? '',
+          { upTo: core.Decimal.parse('272000'), longer: 'long' },
+        ] as const,
+    ),
 ]);
+const wiringOf = (source: string) =>
+  cardWiring.find((entry) => entry.source === source);
 /**
  * Selecting a card validates every card, which dominates large replays. The
  * answer only changes where some card starts or ends, so keep one per interval.
  */
 const selected = new Map<string, pricing.RateCard | undefined>();
 function cardAt(source: string, at: core.Instant) {
-  const cards =
-    cardWiring.find((entry) => entry.source === source)?.cards ?? [];
+  const cards = wiringOf(source)?.cards ?? [];
   const interval = cards
     .flatMap((card) => [card.effectiveFrom, card.effectiveTo])
     .filter((edge) => edge !== undefined && edge <= at).length;
@@ -207,32 +262,25 @@ function cardAt(source: string, at: core.Instant) {
   if (!selected.has(key)) selected.set(key, pricing.selectCard(cards, at));
   return selected.get(key);
 }
+const promptMeters: readonly string[] = [
+  'model-usage:input-tokens',
+  'model-usage:cache-read-input-tokens',
+  'model-usage:cache-creation-input-tokens',
+];
 function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
   let pricingFacts = facts;
-  const boundary = promptTiers.get(facts.dimensions.model ?? '');
-  if (name === 'claude-code' && boundary) {
-    let prompt = core.Decimal.parse('0');
-    for (const meter of [
-      'model-usage:input-tokens',
-      'model-usage:cache-read-input-tokens',
-      'model-usage:cache-creation-input-tokens',
-    ]) {
-      const quantity = facts.measurements.find((q) => q.meter === meter);
-      if (!quantity)
-        return {
-          ...facts,
-          cost: { kind: 'unknown', reason: 'prompt tier cannot be determined' },
-        };
-      prompt = prompt.add(quantity.value);
-    }
-    pricingFacts = {
-      ...facts,
-      dimensions: {
-        ...facts.dimensions,
-        'pricing-tier':
-          prompt.compare(boundary) > 0 ? 'long-context' : 'standard',
-      },
-    };
+  const tier = promptTiers.get(facts.dimensions.model ?? '');
+  if (tier) {
+    // Readers report these as disjoint parts of one prompt; an absent class
+    // was not used, and cards decide which classes they require.
+    const prompt = facts.measurements
+      .filter(({ meter }) => promptMeters.includes(meter))
+      .reduce((sum, { value }) => sum.add(value), core.Decimal.parse('0'));
+    if (prompt.compare(tier.upTo) > 0)
+      pricingFacts = {
+        ...facts,
+        dimensions: { ...facts.dimensions, 'pricing-tier': tier.longer },
+      };
   }
   if (name === 'github-actions')
     pricingFacts = {
@@ -245,11 +293,13 @@ function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
       ),
     };
   const card = cardAt(name, facts.occurredAt);
+  const price = wiringOf(name)?.price;
   return {
     ...facts,
-    cost: card
-      ? pricing.price(pricingFacts, card)
-      : { kind: 'unknown', reason: 'no rate card in effect at event time' },
+    cost:
+      card && price
+        ? price(pricingFacts, card)
+        : { kind: 'unknown', reason: 'no rate card in effect at event time' },
   };
 }
 /** Each source gets only its own authority, with pricing applied before every write. */
@@ -273,20 +323,21 @@ const sourceWiring = [
   {
     name: 'claude-code',
     register: transcripts.registerMeters,
-    read: async () => {
-      const result = [];
+    read: () => {
       const source = sink('claude-code', 'claude-code:session-log');
-      let symlink = 0;
-      for (const root of config.transcriptRoots) {
-        const path = resolve(base, root);
-        if (await hasSymlink(path)) {
-          symlink++;
-          continue;
-        }
-        for (const file of await transcriptPaths(path, () => symlink++))
-          result.push(await transcripts.readFile(file, source));
-      }
-      return { skipped: { symlink }, files: result };
+      return readRoots(config.transcriptRoots, /\.jsonl$/, (path) =>
+        transcripts.readFile(path, source),
+      );
+    },
+  },
+  {
+    name: 'codex',
+    register: codex.registerMeters,
+    read: () => {
+      const source = sink('codex', 'codex:session-log');
+      return readRoots(config.codexRoots ?? [], /\.jsonl(?:\.zst)?$/, (path) =>
+        codex.readFile(path, source),
+      );
     },
   },
   {
@@ -363,7 +414,6 @@ const sourceWiring = [
       };
     },
   },
-  // TODO: Codex reader.
 ];
 for (const source of sourceWiring) source.register(meters);
 for (const meter of github.meters) meters.register(meter);
@@ -514,28 +564,40 @@ const row = (depth: number, label: string, value: Totals) =>
     value.lines ? amounts(value.money) : '-',
     ...(value.unknownCost ? [`${String(value.unknownCost)} unknown cost`] : []),
   ].join('  ');
+/** What every reader reports; only some count labels they left out. */
+interface Counts {
+  recorded: number;
+  superseded: number;
+  conflictingHints: number;
+  skipped: Record<string, number>;
+  omitted?: Record<string, number>;
+}
 /** Non-zero reader counts, since a skip means the totals may be incomplete. */
 function readRow(read: (typeof result.reads)[number]): string {
-  const parts = 'files' in read ? read.files : [read];
-  const sum = (pick: (part: (typeof parts)[number]) => number) =>
+  const parts: Counts[] = 'files' in read ? read.files : [read];
+  const sum = (pick: (part: Counts) => number) =>
     parts.reduce((total, part) => total + pick(part), 0);
-  const skipped = new Map<string, number>();
-  for (const counts of new Set([read.skipped, ...parts.map((p) => p.skipped)]))
-    for (const [reason, n] of Object.entries(counts))
-      if (n) skipped.set(reason, (skipped.get(reason) ?? 0) + n);
+  const tally = (groups: Iterable<Record<string, number>>) => {
+    const counts = new Map<string, number>();
+    for (const group of groups)
+      for (const [reason, n] of Object.entries(group))
+        if (n) counts.set(reason, (counts.get(reason) ?? 0) + n);
+    return [...counts].map(([reason, n]) => `${reason} ${String(n)}`);
+  };
+  // A single-part read is its own summary; count it once.
+  const skipped = tally([
+    ...('files' in read ? [read.skipped] : []),
+    ...parts.map((part) => part.skipped),
+  ]);
+  const omitted = tally(parts.map((part) => part.omitted ?? {}));
   const conflicts = sum((part) => part.conflictingHints);
   return [
     `read ${read.source}`.padEnd(34),
     `${String(sum((part) => part.recorded))} recorded`,
     `${String(sum((part) => part.superseded))} repeated`,
     ...(conflicts ? [`${String(conflicts)} conflicting hints`] : []),
-    ...(skipped.size
-      ? [
-          `skipped: ${[...skipped]
-            .map(([reason, n]) => `${reason} ${String(n)}`)
-            .join(', ')}`,
-        ]
-      : []),
+    ...(omitted.length ? [`labels omitted: ${omitted.join(', ')}`] : []),
+    ...(skipped.length ? [`skipped: ${skipped.join(', ')}`] : []),
   ].join('  ');
 }
 /** The same result as `--json`, laid out for a terminal. */

@@ -1,12 +1,13 @@
 /**
- * The first usable version is done when this passes: two tasks, local agent
- * transcripts and recorded CI jobs in, one report out. Expected amounts are
+ * The first usable version is done when this passes: two tasks, local Claude
+ * Code and Codex sessions and recorded CI jobs in, one report out. Expected amounts are
  * worked out by hand from the published list prices, beside each fixture.
  */
 import { Decimal } from '@usage-accounting/core';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import {
   message,
+  rollout,
   task,
   Workspace,
   type Report,
@@ -110,6 +111,41 @@ function writeEvidence(target: Workspace) {
     }),
   ]);
   target.transcript('logs/project/b-work.jsonl', workB);
+  target.transcript(
+    'codex/sessions/a-work.jsonl',
+    rollout('a-work', {
+      // Over 272k of prompt, so all at the long rate: 100k in at 4/M
+      // + 200k cached at 0.20/M + 10k out at 15/M = 0.40 + 0.04 + 0.15 = 0.59
+      model: 'gpt-6.2-sol',
+      session: 'session-a-codex',
+      input: 300_000,
+      cached: 200_000,
+      output: 10_000,
+    }),
+  );
+  target.transcript(
+    'codex/archived/b-plan.jsonl',
+    rollout('b-plan', {
+      // 100k in at 1/M + 4k out at 5/M = 0.10 + 0.02 = 0.12
+      model: 'gpt-6.1-terra',
+      session: 'session-b-codex-plan',
+      branch: 'feature/b',
+      input: 100_000,
+      output: 4_000,
+      reasoning: 1_000,
+    }),
+  );
+  target.transcript(
+    'codex/sessions/unclaimed.jsonl',
+    rollout('unclaimed', {
+      // 10k in at 0.10/M = 0.001, half an hour before the report
+      model: 'gpt-6-luna',
+      session: 'session-other-codex',
+      branch: 'main',
+      at: '2026-12-24T23:30:00Z',
+      input: 10_000,
+    }),
+  );
   target.transcript('logs/other/unclaimed.jsonl', [
     message('other', {
       // 100k in at 2/M = 0.20, half a day before the report
@@ -149,18 +185,21 @@ function writeEvidence(target: Workspace) {
       completed_at: null,
     }),
   ]);
-  target.config([
-    task('task-a', {
-      branches: ['feature/a'],
-      pullRequests: [11],
-      planningSessions: ['session-a-plan'],
-    }),
-    task('task-b', {
-      branches: ['feature/b'],
-      pullRequests: [12],
-      planningSessions: ['session-b-plan'],
-    }),
-  ]);
+  target.config(
+    [
+      task('task-a', {
+        branches: ['feature/a'],
+        pullRequests: [11],
+        planningSessions: ['session-a-plan'],
+      }),
+      task('task-b', {
+        branches: ['feature/b'],
+        pullRequests: [12],
+        planningSessions: ['session-b-plan', 'session-b-codex-plan'],
+      }),
+    ],
+    { codexRoots: ['codex/sessions', 'codex/archived'] },
+  );
 }
 
 /** Exact sum of list-price USD, the only money these fixtures produce. */
@@ -197,15 +236,15 @@ it('reports what each task cost, split into planning and execution', () => {
   ).toEqual([
     {
       id: 'task-a',
-      total: { lines: 4, unknownCost: 0, usd: '2.4005' },
+      total: { lines: 5, unknownCost: 0, usd: '2.9905' },
       // The planning session ran on the task's own branch.
       planning: { lines: 1, unknownCost: 0, usd: '0.6' },
-      execution: { lines: 3, unknownCost: 0, usd: '1.8005' },
+      execution: { lines: 4, unknownCost: 0, usd: '2.3905' },
     },
     {
       id: 'task-b',
-      total: { lines: 4, unknownCost: 1, usd: '0.16' },
-      planning: { lines: 1, unknownCost: 0, usd: '0.15' },
+      total: { lines: 5, unknownCost: 1, usd: '0.28' },
+      planning: { lines: 2, unknownCost: 0, usd: '0.27' },
       execution: { lines: 3, unknownCost: 1, usd: '0.01' },
     },
   ]);
@@ -214,6 +253,7 @@ it('reports what each task cost, split into planning and execution', () => {
     'claude-haiku-5-5': { lines: 1, unknownCost: 0, usd: '0.1025' },
     'claude-opus-5-5': { lines: 1, unknownCost: 0, usd: '0.6' },
     'claude-sonnet-5': { lines: 1, unknownCost: 0, usd: '1.68' },
+    'gpt-6.2-sol': { lines: 1, unknownCost: 0, usd: '0.59' },
   });
   expect(byValue(report.tasks[1], 'model')).toMatchObject({
     'example-unlisted': { lines: 1, unknownCost: 1, usd: '0' },
@@ -225,7 +265,7 @@ it('reports what each task cost, split into planning and execution', () => {
       ?.money,
   ).toEqual([]);
   expect(byValue(report.tasks[1], 'runner-class')).toEqual({
-    '(absent)': { lines: 2, unknownCost: 1, usd: '0.15' },
+    '(absent)': { lines: 3, unknownCost: 1, usd: '0.27' },
     actions_linux: { lines: 1, unknownCost: 0, usd: '0' },
     actions_windows: { lines: 1, unknownCost: 0, usd: '0.01' },
   });
@@ -251,25 +291,29 @@ it('adds up exactly along every split', () => {
 it('holds evidence that matches no task in suspense, with its age', () => {
   const { suspense, reads } = workspace.report();
   expect(summary(suspense)).toEqual({
-    lines: 3,
+    lines: 4,
     unknownCost: 0,
-    usd: '0.2061',
+    usd: '0.2071',
   });
   expect(suspense.ages).toEqual({
-    underHour: 1,
+    underHour: 2,
     underDay: 1,
     underWeek: 1,
     older: 0,
   });
   expect(suspense.oldestOccurredAt).toBe('2026-12-19T12:00:00.000Z');
-  // Nothing else went missing: the unfinished job is the only skip.
+  // Nothing went missing: Codex session headers carry no usage, and the
+  // unfinished job is not yet a cost.
   expect(
-    reads.map(({ source, skipped }) => [
-      source,
-      Object.values(skipped).reduce((sum, n) => sum + n, 0),
+    reads.map((read) => [
+      read.source,
+      [read, ...(read.files ?? [])]
+        .flatMap(({ skipped }) => Object.values(skipped))
+        .reduce((sum, n) => sum + n, 0),
     ]),
   ).toEqual([
     ['claude-code', 0],
+    ['codex', 3],
     ['github-actions', 1],
   ]);
 });
@@ -280,10 +324,10 @@ it('prints the same figures for a person to read', () => {
     .split('\n')
     .map((line) => line.trim().split(/\s{2,}/));
   for (const row of [
-    ['task-a', '4 lines', '2.40 USD list'],
-    ['task-b', '4 lines', '0.16 USD list', '1 unknown cost'],
+    ['task-a', '5 lines', '2.99 USD list'],
+    ['task-b', '5 lines', '0.28 USD list', '1 unknown cost'],
     ['example-unlisted', '1 line', 'no known cost', '1 unknown cost'],
-    ['suspense (no single task)', '3 lines', '0.21 USD list'],
+    ['suspense (no single task)', '4 lines', '0.21 USD list'],
   ])
     expect(rows).toContainEqual(row);
 });

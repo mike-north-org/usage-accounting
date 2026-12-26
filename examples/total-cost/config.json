@@ -5,7 +5,8 @@
     "repository": "example-repo",
     "repositoryId": 303
   },
-  "transcriptRoots": ["sample"],
+  "transcriptRoots": ["sample/claude-code"],
+  "codexRoots": ["sample/codex"],
   "jobs": "sample/jobs.json",
   "tasks": [
     {

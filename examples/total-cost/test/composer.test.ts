@@ -1,8 +1,9 @@
 /** Pricing, coverage and presentation rules owned by the example itself. */
-import { symlinkSync } from 'node:fs';
+import { symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { message, task, Workspace } from './fixture.ts';
+import { message, rollout, task, Workspace } from './fixture.ts';
 
 let workspace: Workspace;
 beforeEach(() => {
@@ -43,6 +44,69 @@ describe('prompt-length tiers', () => {
   });
 });
 
+describe('Codex rollouts', () => {
+  const roots = { codexRoots: ['codex/sessions', 'codex/archived'] };
+  const total = () => workspace.report().tasks[0]?.total;
+  beforeEach(() => {
+    workspace.transcript('codex/archived/empty.jsonl', []);
+    workspace.config([task('task-a', { branches: ['feature/a'] })], roots);
+  });
+
+  it.each([
+    // 272k is still the short rate: 2/M. Reasoning is part of the output.
+    [{ input: 272_000 }, '0.544'],
+    [{ input: 0, output: 1_000, reasoning: 900 }, '0.01'],
+    // One more token, cached or not, moves the whole request to 4/M in,
+    // 0.20/M cached and 15/M out.
+    [{ input: 272_001 }, '1.088004'],
+    [{ input: 272_001, cached: 272_000, output: 1_000 }, '0.069404'],
+    // 900 ordinary at 2/M and 100 written to the cache at 2.50/M.
+    [{ input: 1_000, written: 100 }, '0.00205'],
+    // Written tokens count toward the long rate too: 5/M.
+    [{ input: 272_001, written: 272_001 }, '1.360005'],
+    // No published long rate, so the only rate applies: 1.75/M.
+    [{ input: 300_000, model: 'gpt-5.2' }, '0.525'],
+  ])('prices %j at %s', (fields, exact) => {
+    workspace.transcript('codex/sessions/a.jsonl', rollout('a', fields));
+    expect(total()).toMatchObject({
+      lines: 1,
+      unknownCost: 0,
+      money: [{ exact }],
+    });
+  });
+
+  it.each([
+    ['through another provider', { provider: 'example-gateway' }],
+    ['from before the rate card', { at: '2026-12-01T00:00:00Z' }],
+  ])('leaves usage %s unknown', (_, fields) => {
+    workspace.transcript(
+      'codex/sessions/a.jsonl',
+      rollout('a', { input: 1_000, ...fields }),
+    );
+    expect(total()).toMatchObject({ unknownCost: 1, money: [] });
+  });
+
+  it('reads compressed rollouts and counts a root that does not exist', () => {
+    const rows = rollout('a', { input: 1_000 });
+    writeFileSync(
+      join(workspace.dir, 'codex/archived/a.jsonl.zst'),
+      zstdCompressSync(rows.map((row) => JSON.stringify(row) + '\n').join('')),
+    );
+    expect(total()).toMatchObject({ lines: 1, money: [{ exact: '0.002' }] });
+    expect(workspace.run()).toMatch(/read codex .*missing-root 1/);
+  });
+
+  it('counts an archived copy once and shows labels it had to omit', () => {
+    const rows = rollout('a', { input: 1_000_000, branch: 'not a branch' });
+    workspace.transcript('codex/sessions/2026/a.jsonl', rows);
+    workspace.transcript('codex/archived/a.jsonl', rows);
+    expect(workspace.report().suspense.lines).toBe(1);
+    expect(workspace.run()).toMatch(
+      /read codex +1 recorded {2}1 repeated {2}labels omitted: branch 2 {2}skipped: context-record 2/,
+    );
+  });
+});
+
 it('leaves usage from before the first rate card unknown', () => {
   workspace.transcript('logs/a.jsonl', [
     message('a', { at: '2026-12-01T00:00:00Z', usage: { input_tokens: 1000 } }),
@@ -68,7 +132,7 @@ it('counts symbolic links found inside a root', () => {
   workspace.config([task('task-a', { branches: ['feature/a'] })]);
   expect(workspace.report()).toMatchObject({
     tasks: [{ total: { lines: 1 } }],
-    reads: [{ source: 'claude-code', skipped: { symlink: 2 } }, {}],
+    reads: [{ source: 'claude-code', skipped: { symlink: 2 } }, {}, {}],
   });
   expect(workspace.run()).toContain('skipped: symlink 2');
 });

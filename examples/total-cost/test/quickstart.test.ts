@@ -29,12 +29,12 @@ it('replays deterministically and reports attribution and uncertainty', () => {
       {
         id: 'task-a',
         total: {
-          lines: 3,
+          lines: 4,
           unknownCost: 2,
-          money: [{ exact: '0.0081', formatted: '0.01' }],
+          money: [{ exact: '0.0381', formatted: '0.04' }],
         },
         planning: { lines: 1 },
-        execution: { lines: 2, unknownCost: 2 },
+        execution: { lines: 3, unknownCost: 2, money: [{ exact: '0.03' }] },
       },
     ],
     suspense: { lines: 1, ages: { older: 1 } },
@@ -46,7 +46,7 @@ it('discovers nested transcript roots and attributes pull requests', () => {
   try {
     mkdirSync(join(dir, 'logs', 'nested'), { recursive: true });
     copyFileSync(
-      join(root, 'examples/total-cost/sample/transcript.jsonl'),
+      join(root, 'examples/total-cost/sample/claude-code/transcript.jsonl'),
       join(dir, 'logs', 'nested', 'sample.jsonl'),
     );
     writeFileSync(
@@ -260,6 +260,7 @@ it('discovers nested transcript roots and attributes pull requests', () => {
       suspense: { lines: 0 },
       reads: [
         { skipped: { symlink: 1 } },
+        { source: 'codex', files: [] },
         { skipped: { 'malformed-envelope': 1 } },
       ],
     });
@@ -317,15 +318,15 @@ it('prints a readable report without folding unknown cost or suspense', () => {
   const rows = text.split('\n').map((line) => line.trim().split(/\s{2,}/));
   expect(rows).toContainEqual([
     'task-a',
-    '3 lines',
-    '0.01 USD list',
+    '4 lines',
+    '0.04 USD list',
     '2 unknown cost',
   ]);
   expect(rows).toContainEqual(['planning', '1 line', '0.01 USD list']);
   expect(rows).toContainEqual([
     'execution',
-    '2 lines',
-    'no known cost',
+    '3 lines',
+    '0.03 USD list',
     '2 unknown cost',
   ]);
   expect(rows).toContainEqual([

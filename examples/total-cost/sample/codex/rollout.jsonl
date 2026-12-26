@@ -1,0 +1,2 @@
+{"timestamp":"2026-12-20T00:00:00Z","type":"session_meta","payload":{"id":"thread-a","session_id":"thread-a","cwd":"/work/example","model_provider":"openai","git":{"branch":"feature/example"}}}
+{"timestamp":"2026-12-20T00:00:05Z","type":"token_usage_record","payload":{"thread_id":"thread-a","session_id":"thread-a","response_id":"response-a","model":"gpt-6.2-sol","usage":{"input_tokens":10000,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":1000,"reasoning_output_tokens":0,"total_tokens":11000}}}
