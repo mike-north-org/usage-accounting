@@ -1,0 +1,275 @@
+/** Interpret Codex rollout rows without copying transcript content. */
+import { Decimal, activityId, instant, sourceId } from '@usage-accounting/core';
+import type { Instant, RecordInput } from '@usage-accounting/core';
+import { dimensions, names } from '@usage-accounting/vocabulary-model-usage';
+
+/** The evidence source this reader writes under. */
+export const SOURCE = sourceId('codex:session-log');
+
+/** An observation ready to record, or the reason a row yields none. */
+export type ParseResult =
+  | {
+      readonly kind: 'record';
+      readonly input: RecordInput;
+      /** Attribution fields the rollout carried but no hint could represent. */
+      readonly omittedHints: readonly string[];
+    }
+  | { readonly kind: 'skip'; readonly reason: string };
+
+type Row = Record<string, unknown>;
+
+/** Session facts from the rollout's own header, applied to the rows after it. */
+interface Header {
+  readonly thread: string;
+  readonly session: unknown;
+  readonly vendor: string | undefined;
+  readonly attribution: readonly { kind: string; value: string }[];
+  readonly omitted: readonly string[];
+}
+
+const usageFields = [
+  'input_tokens',
+  'cached_input_tokens',
+  'cache_write_input_tokens',
+  'output_tokens',
+  'reasoning_output_tokens',
+] as const;
+
+const skip = (reason: string): ParseResult => ({ kind: 'skip', reason });
+
+function object(value: unknown): Row | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Row)
+    : undefined;
+}
+
+/** Native identifiers are bounded single ASCII tokens, never free text. */
+function identifier(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 128 &&
+    /^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(value)
+  );
+}
+
+/** Model names may also be qualified by a provider path. */
+function modelName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 128 &&
+    /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(value)
+  );
+}
+
+/** An absolute POSIX or Windows path on one line; spaces are ordinary in paths. */
+function absolutePath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 1024 &&
+    /^(?:\/|\\\\|[A-Za-z]:[\\/])/.test(value) &&
+    !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)
+  );
+}
+
+/** The rules of `git check-ref-format` for a branch name. */
+function branchName(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= 255 &&
+    !/[\s\p{Cc}~^:?*[\\]|\.\.|@\{|\/\/|^[-/]|[/.]$|^@$/u.test(value) &&
+    !value
+      .split('/')
+      .some((part) => part.startsWith('.') || part.endsWith('.lock'))
+  );
+}
+
+function commitHash(value: unknown): value is string {
+  return (
+    typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)
+  );
+}
+
+function parseHeader(payload: Row | undefined): Header | undefined {
+  if (!payload || !identifier(payload.id)) return undefined;
+  const git = object(payload.git);
+  const attribution: { kind: string; value: string }[] = [];
+  const omitted: string[] = [];
+  const candidates: [string, unknown, (value: unknown) => value is string][] = [
+    ['project', payload.cwd, absolutePath],
+    ['branch', git?.branch, branchName],
+    ['commit', git?.commit_hash, commitHash],
+  ];
+  for (const [name, value, valid] of candidates) {
+    if (value === undefined || value === null) continue;
+    if (valid(value)) attribution.push({ kind: `codex:${name}`, value });
+    else omitted.push(name);
+  }
+  return {
+    thread: payload.id,
+    session: payload.session_id ?? payload.id,
+    vendor: identifier(payload.model_provider)
+      ? payload.model_provider
+      : undefined,
+    attribution,
+    omitted,
+  };
+}
+
+/** Read counts from their literals, so a rounded number is never recorded. */
+function exactCounts(line: string): number[] | undefined {
+  const inexact = new WeakMap<object, Set<string>>();
+  const row = object(
+    JSON.parse(
+      line,
+      function (
+        this: object,
+        key: string,
+        item: unknown,
+        context?: { source?: string },
+      ) {
+        if (
+          typeof item === 'number' &&
+          !/^(?:0|[1-9][0-9]*)$/.test(context?.source ?? '')
+        )
+          inexact.set(this, (inexact.get(this) ?? new Set()).add(key));
+        return item;
+      },
+    ) as unknown,
+  );
+  const usage = object(object(row?.payload)?.usage);
+  if (!usage) return undefined;
+  const counts: number[] = [];
+  for (const field of usageFields) {
+    // Rollouts written before cache writes were reported lack this counter.
+    const value =
+      field === 'cache_write_input_tokens' ? (usage[field] ?? 0) : usage[field];
+    if (
+      typeof value !== 'number' ||
+      !Number.isSafeInteger(value) ||
+      value < 0 ||
+      inexact.get(usage)?.has(field)
+    )
+      return undefined;
+    counts.push(value);
+  }
+  return counts;
+}
+
+function parseUsage(
+  line: string,
+  row: Row,
+  payload: Row,
+  header: Header,
+): ParseResult {
+  if (payload.response_id === undefined || payload.thread_id === undefined)
+    return skip('missing-native-id');
+  if (!identifier(payload.response_id) || !identifier(payload.thread_id))
+    return skip('unsafe-identifier');
+  // A fork can begin with its parent's rows; the parent's own rollout has them.
+  if (payload.thread_id !== header.thread) return skip('inherited-record');
+  const session = payload.session_id ?? header.session;
+  if (!identifier(session)) return skip('unsafe-identifier');
+  const model = payload.model ?? undefined;
+  if (model !== undefined && !modelName(model))
+    return skip('unsafe-identifier');
+  let at: Instant;
+  try {
+    at = instant(row.timestamp as string);
+  } catch {
+    return skip('malformed-record');
+  }
+  const counts = exactCounts(line);
+  if (!counts) return skip('invalid-usage');
+  const [input = 0, cached = 0, written = 0, output = 0, reasoning = 0] =
+    counts;
+  // Cached and written tokens are disjoint parts of input; reasoning of output.
+  const ordinary = input - cached - written;
+  if (ordinary < 0 || reasoning > output) return skip('invalid-usage');
+  const local = [payload.thread_id, payload.response_id]
+    .map(encodeURIComponent)
+    .join('/');
+  return {
+    kind: 'record',
+    omittedHints: header.omitted,
+    input: {
+      id: activityId(`codex:${local}`),
+      hints: [
+        { kind: 'codex:session', value: session },
+        ...header.attribution,
+      ].map((hint) => ({ ...hint, at })),
+      facts: {
+        occurredAt: at,
+        measurements: (
+          [
+            [names.input, ordinary],
+            [names.cacheRead, cached],
+            // Zero is also what a rollout reports when the provider says nothing.
+            ...(written === 0 ? [] : [[names.cacheWrite, written] as const]),
+            [names.output, output],
+            [names.reasoning, reasoning],
+          ] as const
+        ).map(([meter, value]) => ({
+          meter,
+          value: Decimal.parse(String(value)),
+        })),
+        dimensions: {
+          ...(header.vendor === undefined
+            ? {}
+            : { [dimensions.vendor]: header.vendor }),
+          ...(model === undefined ? {} : { [dimensions.model]: model }),
+        },
+        cost: { kind: 'unknown', reason: 'not priced by source' },
+        funding: { kind: 'unknown', reason: 'not observed' },
+        evidence: [{ source: SOURCE, ref: local }],
+        evidenceRank: 1,
+      },
+    },
+  };
+}
+
+/**
+ * Create a parser for one rollout, fed its lines in file order. The first
+ * `session_meta` row is the rollout's own header; later ones, such as a fork
+ * parent's, do not replace it.
+ */
+export function createRolloutParser(): (line: string) => ParseResult {
+  let header: Header | undefined;
+  let headerSeen = false;
+  let perResponse = false;
+  return (line) => {
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      return skip('malformed-json');
+    }
+    const row = object(value);
+    if (!row || typeof row.type !== 'string') return skip('malformed-record');
+    const payload = object(row.payload);
+    if (row.type === 'session_meta') {
+      if (headerSeen) return skip('context-record');
+      headerSeen = true;
+      header = parseHeader(payload);
+      return skip(header ? 'context-record' : 'malformed-context');
+    }
+    if (row.type === 'token_usage_record') {
+      if (!payload) return skip('malformed-record');
+      if (!header) return skip('missing-session');
+      if (payload.thread_id === header.thread) perResponse = true;
+      return parseUsage(line, row, payload, header);
+    }
+    if (row.type === 'event_msg') {
+      // Usage seen only as a running counter cannot be tied to a response.
+      if (
+        payload?.type === 'token_count' &&
+        object(payload.info) &&
+        !perResponse
+      )
+        return skip('cumulative-usage');
+      if (payload?.type === 'raw_response_completed' && payload.guardian)
+        return skip('guardian-usage');
+    }
+    return skip('unsupported-type');
+  };
+}
