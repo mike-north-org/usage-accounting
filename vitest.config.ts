@@ -15,6 +15,18 @@ export default defineConfig({
           include: ['packages/vendor-github/test/**/*.test.ts'],
         },
       },
+      {
+        test: {
+          name: 'agent-events',
+          include: ['packages/agent-events/test/**/*.test.ts'],
+        },
+      },
+      {
+        test: {
+          name: 'source-agent-events',
+          include: ['packages/source-agent-events/test/**/*.test.ts'],
+        },
+      },
       { test: { name: 'core', include: ['packages/core/test/**/*.test.ts'] } },
       {
         test: {
@@ -32,6 +44,18 @@ export default defineConfig({
         test: {
           name: 'source-claude-code',
           include: ['packages/source-claude-code/test/**/*.test.ts'],
+        },
+      },
+      {
+        test: {
+          name: 'source-codex',
+          include: ['packages/source-codex/test/**/*.test.ts'],
+        },
+      },
+      {
+        test: {
+          name: 'source-claude-projects',
+          include: ['packages/source-claude-projects/test/**/*.test.ts'],
         },
       },
       {

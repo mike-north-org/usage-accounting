@@ -1,0 +1,27 @@
+{
+  "name": "@usage-accounting/source-agent-events",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit --declaration false --declarationMap false",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@usage-accounting/agent-events": "workspace:*",
+    "@usage-accounting/core": "workspace:*",
+    "@usage-accounting/vocabulary-agent-time": "workspace:*",
+    "@usage-accounting/vocabulary-model-usage": "workspace:*"
+  },
+  "devDependencies": {
+    "@usage-accounting/source-claude-code": "workspace:*",
+    "typescript": "~6.0.0"
+  }
+}

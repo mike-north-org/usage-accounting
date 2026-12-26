@@ -2,6 +2,8 @@
 
 TypeScript libraries that observe metered usage and keep the books for it: what was consumed, against which meter, by which cost object, from which source of funding, and what it cost.
 
+The books count any resource: tokens, time, requests. Money is an optional view on top. Without a rate card you still get every quantity per task, per meter and per dimension.
+
 The goal of the first usable version (v0.1) is the total cost of each piece of development work: coding-agent usage and CI jobs, priced at list price, per task.
 
 ## What the libraries do, and what they do not
@@ -63,6 +65,8 @@ A composer is the application code that wires the libraries together for your se
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | [`@usage-accounting/core`](packages/core)                                     | Books, ledgers, cost objects, reports, and generic pricing (`./pricing`) |
 | [`@usage-accounting/source-claude-code`](packages/source-claude-code)         | Reads local Claude Code transcripts                                      |
+| [`@usage-accounting/source-codex`](packages/source-codex)                     | Reads local Codex CLI rollouts                                           |
+| [`@usage-accounting/source-claude-projects`](packages/source-claude-projects) | Reads usage reports copied from Claude projects, as rounded ranges       |
 | [`@usage-accounting/source-github-actions`](packages/source-github-actions)   | Reads a repository's GitHub Actions jobs                                 |
 | [`@usage-accounting/vocabulary-model-usage`](packages/vocabulary-model-usage) | Shared meter IDs and dimension keys for model usage                      |
 | [`@usage-accounting/vocabulary-ci`](packages/vocabulary-ci)                   | Shared meter IDs and dimension keys for CI                               |
@@ -73,7 +77,6 @@ Meter and dimension names are proposed and may change before the first release.
 
 In v0.1 ([tracking issue](https://github.com/mike-north-org/usage-accounting/issues/25)):
 
-- A reader for local Codex sessions ([#12](https://github.com/mike-north-org/usage-accounting/issues/12)).
 - Vendor list-price cards for Anthropic, OpenAI and GitHub Actions ([#14](https://github.com/mike-north-org/usage-accounting/issues/14), [#15](https://github.com/mike-north-org/usage-accounting/issues/15), [#16](https://github.com/mike-north-org/usage-accounting/issues/16)). They replace the illustrative card above.
 - The reference composer, `examples/total-cost` ([#17](https://github.com/mike-north-org/usage-accounting/issues/17)): one command over Claude Code, Codex and one GitHub repository, with tasks declared in a config file, each split into planning and execution, broken down by model and CI runner, as a table or JSON. When it lands, this quickstart will switch to it.
 
