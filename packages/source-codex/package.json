@@ -1,0 +1,27 @@
+{
+  "name": "@usage-accounting/source-codex",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit --declaration false --declarationMap false",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@usage-accounting/core": "workspace:*",
+    "@usage-accounting/vocabulary-model-usage": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "~6.0.0"
+  }
+}

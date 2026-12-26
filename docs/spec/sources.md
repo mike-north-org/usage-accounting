@@ -155,27 +155,76 @@ being rounded by the runtime. Unknown or malformed stop markers are skipped.
 
 ## 3. Codex local sessions
 
-The local session log format is undocumented and may change. Observed JSONL
-records include `timestamp`, `type`, `ordinal` and `payload`; a token-count
-payload has `type`, `info` and `rate_limits`. The observed `info` contains
-`last_token_usage`, `total_token_usage`, `last_usage_includes_reasoning` and
-`model_context_window`. Usage objects contain `input_tokens`,
-`cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`,
-`reasoning_output_tokens` and `total_tokens`. The reader must establish native
-event identity, model and session context before recording. A position or
-ordinal alone is not a globally scoped native identity. Cumulative totals are
-not independent per-event measurements and must not simply be summed. Unsupported
-or insufficient records are counted as skips. No endpoint is inferred from the
-local format.
+The Codex CLI writes one JSONL rollout per thread. The format is undocumented
+and may change; this section follows the
+[rollout types](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs)
+in the public Codex source as read on 2026-12-26. Relevant rows are the
+`session_meta` header, with the thread `id`, `session_id`, `cwd`,
+`model_provider` and `git`, and `token_usage_record`, with `thread_id`,
+`session_id`, `response_id`, an optional `model` and the response's `usage`.
+Older rollouts may be compressed as `.jsonl.zst`. One that is not exactly one
+complete Zstandard frame is an I/O error, raised before anything is recorded.
 
-The canonical namespace is `codex`. When a usage event has both a
-native session ID and a stable provider event ID, the local part is
-`<session-id>/<event-id>` with each component UTF-8 percent-encoded, including
-literal percent signs and slashes. The evidence source is `codex:session-log`
-and its reference is the same encoded pair. A usage event lacking either native
-identifier must be counted as `missing-native-id`; an ordinal or file offset is
-not a substitute. The observed token-count shape above has not yet established
-such an event ID, so those records are skipped until a stable native ID is known.
+**Property.** Each response's usage is recorded once and attributed to the
+model that served it. A `token_usage_record` is written when a response
+completes and states that response's own usage, so nothing is inferred from
+running counters. Its `turn_token_usage` and `thread_token_usage`, and the
+`total_token_usage` of `token_count` events, are cumulative and never read.
+
+The namespace is `codex`. The local part is `<thread_id>/<response_id>`, each
+percent-encoded, and is also the evidence reference under source
+`codex:session-log`. Both parts are needed because only the vendor's own
+response identifiers are known to be globally unique.
+
+Native `input_tokens` includes both `cached_input_tokens` and
+`cache_write_input_tokens`
+([prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)).
+The reader emits three disjoint classes: `model-usage:input-tokens` is input
+less cached less written. Reasoning tokens are a subset of output. Counts that
+contradict these relationships are skipped as `invalid-usage`. A rollout
+reports zero cache writes when the provider reports none, so a zero is omitted
+rather than recorded as a measurement.
+
+The `model` dimension is the row's own. The `vendor` dimension is the provider
+in effect: the header's `model_provider`, until a `thread_settings_applied`
+event of this thread names another in `model_provider_id`, as resuming on
+another provider does. It may name a gateway rather than the model's vendor.
+In a fork, an older event without a `thread_id` may be the parent's. If it names
+another provider, the vendor is omitted from there until an event of this thread
+names one.
+Either is omitted, never guessed, when the rollout does not supply a usable
+value. Usage without them is still recorded.
+
+A file is read whole and in order. Its first `session_meta` row is its header.
+A fork can embed its parent's header and rows: later headers are ignored, and a
+usage row naming another thread is skipped as `inherited-record`, since the
+parent's rollout holds it with the parent's attribution. This makes the result
+independent of which rollout is read first.
+
+Hints are `codex:session`, from the row, and `codex:project`, `codex:branch`
+and `codex:commit`, from the header, all at the response's time. They describe
+where the thread started; later changes of directory or branch are not
+followed. A project is an absolute path without control characters, a branch
+satisfies `git check-ref-format`, and a commit is a full hash. A value that
+does not is omitted, because losing a label is better than losing usage. Values
+present but omitted, including vendor and model, are counted by name in
+`omitted`.
+
+Copies of a record normally agree. When they do not, the greater is effective,
+comparing total tokens, output, reasoning, cache writes, cache reads, event
+time, model and vendor in that order, quantities numerically and the rest
+lexically. A line whose evidence is not this reader's for the same activity is
+skipped as `unsupported-evidence`.
+
+Two forms of usage are visible but not recorded. A `token_count` event is
+counted as `cumulative-usage` when its cumulative input plus output grew since
+the previous such event by more than the per-response records between them.
+Older versions wrote only that counter, and current ones can add usage to it
+without a record; it identifies neither response nor model. Usage of an
+automatic reviewer noted in the reviewed thread is counted as `guardian-usage`.
+Both may repeat usage recorded from another rollout, so they mark a possible
+gap, not its size. A record whose counter was never written, because the CLI was
+killed in between, can hide up to its own size of such growth in that interval.
 
 ## 4. GitHub Actions workflow jobs
 

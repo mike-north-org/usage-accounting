@@ -16,6 +16,10 @@
     "./disk": {
       "types": "./dist/disk.d.ts",
       "default": "./dist/disk.js"
+    },
+    "./codex": {
+      "types": "./dist/codex.d.ts",
+      "default": "./dist/codex.js"
     }
   },
   "scripts": {
