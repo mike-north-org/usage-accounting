@@ -274,6 +274,29 @@ it.each([
   [{ iterations: [] }, []],
   [{ iterations: [step({ type: 'message' })] }, []],
   [{ iterations: [step({ type: 'compaction' })] }, ['iterations']],
+  // Each step claims the one search that the totals count.
+  [
+    {
+      server_tool_use: { web_search_requests: 1 },
+      iterations: [{}, { input_tokens: 0, output_tokens: 0 }].map((counts) =>
+        step({
+          type: 'message',
+          server_tool_use: { web_search_requests: 1 },
+          ...counts,
+        }),
+      ),
+    },
+    ['iterations'],
+  ],
+  [
+    {
+      speed: 'standard',
+      iterations: [{}, { input_tokens: 0, output_tokens: 0 }].map((counts) =>
+        step({ type: 'message', speed: 'standard', ...counts }),
+      ),
+    },
+    [],
+  ],
   [
     { iterations: [step({ type: 'message', future_tokens: 5 })] },
     ['iterations'],

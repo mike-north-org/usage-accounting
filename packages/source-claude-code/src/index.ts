@@ -16,6 +16,7 @@ import type {
 import { createReadStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { isDeepStrictEqual } from 'node:util';
 import {
   dimensions,
   meters,
@@ -57,6 +58,11 @@ const countFields: readonly string[] = [
   'cache_read_input_tokens',
   'cache_creation_input_tokens',
 ];
+const stepLabels: readonly string[] = [
+  'service_tier',
+  'speed',
+  'inference_geo',
+];
 /**
  * Steps of one request that provably add nothing to its totals. Anything else
  * a step says must match the request's own usage, which is read separately.
@@ -84,7 +90,9 @@ function restatesTotals(
     for (const [key, value] of Object.entries(fields)) {
       if (key === 'type' || countFields.includes(key)) continue;
       if (value === null || value === 0) continue;
-      if (!Object.hasOwn(totals, key) || !sameJson(value, totals[key]))
+      // Amounts repeated by several steps would add up to more than the total.
+      if (steps.length > 1 && !stepLabels.includes(key)) return false;
+      if (!Object.hasOwn(totals, key) || !sameValue(value, totals[key]))
         return false;
     }
   }
@@ -93,10 +101,10 @@ function restatesTotals(
     countFields.every((key) => sums.get(key) === totals[key])
   );
 }
-/** Equal as written; values too deep to compare are not. */
-function sameJson(a: unknown, b: unknown): boolean {
+/** Values too deep to compare are not the same. */
+function sameValue(a: unknown, b: unknown): boolean {
   try {
-    return JSON.stringify(a) === JSON.stringify(b);
+    return isDeepStrictEqual(a, b);
   } catch {
     return false;
   }
