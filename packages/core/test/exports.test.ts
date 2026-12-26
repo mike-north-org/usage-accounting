@@ -1,5 +1,4 @@
 /** Packaged entry points and source capabilities. @see ../../../docs/spec/core.md */
-import { execFileSync } from 'node:child_process';
 import { expect, expectTypeOf, it } from 'vitest';
 import type { Books, SourceContext } from '../src/index.js';
 import {
@@ -42,9 +41,8 @@ it('constructs a positive revision using the package entry point', () => {
 
 // core.md 1, 9, and 12: built package entry points expose only supported capabilities.
 it('resolves the built package surface without draft capabilities', async () => {
-  execFileSync('pnpm', ['--filter', '@usage-accounting/core', 'build'], {
-    stdio: 'pipe',
-  });
+  // Built before the tests run (`pnpm check`). Building here would rewrite the
+  // files that other test processes are importing at the same moment.
   const rootName = '@usage-accounting/core';
   const testingName = '@usage-accounting/core/testing';
   const pricingName = '@usage-accounting/core/pricing';
