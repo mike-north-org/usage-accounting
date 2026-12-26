@@ -27,7 +27,7 @@ The libraries never construct a ledger, never mint a cost-object id, and never i
 | ------------------------------- | ------------------------------------ | ----------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------- |
 | Model call by a coding agent    | An agent transcript or rollout entry | The model vendor: per model, per token class, sometimes by context tier | A subscription allowance window, a model sub-allowance, or API credit | The agent session                     |
 | Paid tool call made by an agent | The same transcript entry            | The tool's vendor: per call, or a reported charge                       | API credit or card                                                    | The agent session                     |
-| CI job on vendor-hosted runners | A CI provider's jobs API row         | The runner vendor: per billable minute, by runner class                 | Included minutes, then paid overflow                                  | Repository, pull request, head commit |
+| CI job on vendor-hosted runners | A CI provider's jobs API row         | The runner vendor: per billable minute, by runner class                 | An included allowance, then paid overflow                             | Repository, pull request, head commit |
 
 Two things vary, and they vary independently: **where the evidence comes from** and **which vendor charges for it**. A CI provider's jobs API reports a job whichever vendor supplied the runner; an agent transcript reports a tool call that a third vendor charges for.
 
@@ -49,34 +49,35 @@ _Rationale._ Splitting by product family (agents vs CI) instead would put a CI p
 
 ## 5. Concepts and owners
 
-| Concept                                  | Meaning                                                                                                                         | Owner                                                           |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| Meter                                    | A named measured quantity with a unit and a maximum decimal scale                                                               | Core defines the form; sources and vendors declare meters       |
-| Quantity                                 | An exact decimal amount of one meter                                                                                            | Core                                                            |
-| Derived meter                            | A meter produced from another by a declared conversion (billable minutes from wall minutes)                                     | Pricing defines the form; vendors declare them                  |
-| Observation                              | Raw evidence from a source. Not a ledger line                                                                                   | Sources                                                         |
-| Activity (ledger line)                   | One immutable record that something consumed resources: canonical id, evidence references, measurements, cost, funding, posting | Core                                                            |
-| Correction                               | A full replacement revision of a line's facts                                                                                   | Core                                                            |
-| Merge                                    | A record that one line is the same activity as another                                                                          | Core                                                            |
-| Assignment                               | A record that moves a line to a cost object                                                                                     | Core                                                            |
-| Suspense                                 | Where lines go when no cost object can be found yet                                                                             | Core                                                            |
-| Cost                                     | Priced amounts (exact decimal, currency, basis, rate-card reference), or unknown                                                | Core                                                            |
-| Rate card                                | A versioned, dated, dimensional price list for meters                                                                           | Pricing defines the form; vendors publish cards                 |
-| Draw                                     | The funding side of an activity: pool, amount in the pool's unit, basis                                                         | Core                                                            |
-| Pool, window, reading, grant, pool event | Sources of funding and what was observed about them                                                                             | Funding defines the form; vendors supply plan rules and readers |
-| Split inference                          | Allocating a demand across pools in a window, in provider evidence order                                                        | Funding                                                         |
-| Cost object                              | Anything that gathers lines; single parent; acyclic                                                                             | Composer, behind a core-defined port                            |
-| Attribution hint                         | Scoped evidence (a session id, a pull request number) with an event time                                                        | Sources emit; the composer resolves                             |
-| Coverage                                 | A declaration that a detailed source fully observed a scope over an interval                                                    | Sources declare; core applies                                   |
-| Ledger, identity index                   | Append-only stores behind core-defined ports                                                                                    | Core defines the ports; the composer supplies storage           |
-| Reporting cut                            | A consistent read position across all ledgers, the directory and the identity index                                             | Core                                                            |
+| Concept                             | Meaning                                                                                                                         | Owner                                                           |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| Meter                               | A named measured quantity with a unit and a maximum decimal scale                                                               | Core defines the form; sources and vendors declare meters       |
+| Quantity                            | An exact decimal amount of one meter                                                                                            | Core                                                            |
+| Derived meter                       | A meter produced from another by a declared conversion (billable minutes from wall minutes)                                     | Pricing defines the form; vendors declare them                  |
+| Observation                         | Raw evidence from a source. Not a ledger line                                                                                   | Sources                                                         |
+| Activity (ledger line)              | One immutable record that something consumed resources: canonical id, evidence references, measurements, cost, funding, posting | Core                                                            |
+| Correction                          | A full replacement revision of a line's facts                                                                                   | Core                                                            |
+| Merge                               | A record that one line is the same activity as another                                                                          | Core                                                            |
+| Assignment                          | A record that moves a line to a cost object                                                                                     | Core                                                            |
+| Suspense                            | Where lines go when no cost object can be found yet                                                                             | Core                                                            |
+| Cost                                | Priced amounts (exact decimal, currency, basis, rate-card reference), or unknown                                                | Core                                                            |
+| Rate card                           | A versioned, dated, dimensional price list for meters                                                                           | Pricing defines the form; vendors publish cards                 |
+| Draw                                | The funding side of an activity: pool and amount in the pool's unit                                                             | Core                                                            |
+| Pool, window, grant, reset, reading | Sources of funding and what was observed about them                                                                             | Funding defines the form; vendors supply plan rules and readers |
+| Arrangement                         | Which pools pay for which lines, under which vendor rule                                                                        | Funding defines the form; the composer declares it              |
+| Split inference                     | Working out, when read, which pools a line drew from, in the provider's billing order                                           | Funding                                                         |
+| Cost object                         | Anything that gathers lines; single parent; acyclic                                                                             | Composer, behind a core-defined port                            |
+| Attribution hint                    | Scoped evidence (a session id, a pull request number) with an event time                                                        | Sources emit; the composer resolves                             |
+| Coverage                            | A declaration that a detailed source fully observed a scope over an interval                                                    | Sources declare; core applies                                   |
+| Ledger, identity index              | Append-only stores behind core-defined ports                                                                                    | Core defines the ports; the composer supplies storage           |
+| Reporting cut                       | A consistent read position across all ledgers, the directory and the identity index                                             | Core                                                            |
 
 ## 6. System-wide invariants
 
 Each has a property test in core (see the Validation notes in core.md). Invariants that depend on Draft parts (merges, coverage, migration) are tested when those parts are specified.
 
 1. **One line per canonical activity** across all ledgers, whatever the topology.
-2. **Append-only.** Nothing is edited or deleted. Corrections, merges, assignments, funding resolutions and coverage are appended.
+2. **Append-only.** Nothing is edited or deleted. Corrections, merges, assignments and coverage are appended.
 3. **Everything is booked.** Every effective line is posted to a cost object or to suspense.
 4. **No mixed sums.** Quantities sum only within one meter; money only within one currency and basis; draws only within one pool and unit.
 5. **Unknown is not zero.** Unknown cost and unknown funding are distinct states and are counted, never summed as zero.
