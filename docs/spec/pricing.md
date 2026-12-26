@@ -51,9 +51,10 @@ interface RateEntry {
 
 ## 3. Pricing an activity
 
-`price({ measurements, dimensions, occurredAt }, card)` returns a `Cost` (core.md 5.1):
+`price({ measurements, unknownMeasurements?, dimensions, occurredAt }, card)` returns a `Cost` (core.md 5.1):
 
 - The card **bills** the meters that appear in at least one of its entries. Measurements of other meters are ignored (a card that bills billable minutes ignores wall minutes).
+- If a meter in `unknownMeasurements` is billed by the card, listed in `unpricedMeters`, or matched by an `unpriced` rule, the result is unknown and names the meter and its reason, whether or not the meter is required. An unseen quantity of a meter the card ignores does not affect the price.
 - If a measurement appears in `unpriced` and its optional dimensional match applies, the result is unknown and names that meter and its reason. An unconditional unpriced meter cannot also have a rate entry; a conditional unpriced rule takes precedence over rates.
 - If a dimension listed in `dimensionValues` is present with a value outside its permitted list, the result is unknown and names the dimension. Absence does not impose a value.
 - `required` lists the billed meters every priced activity must measure (input and output tokens for a model card). A billed meter that is not required and is absent counts as zero (cached input on a request that had none). A required meter that is absent makes the cost unknown: the source did not see it, which is not the same as zero.
@@ -80,7 +81,7 @@ interface Conversion {
 }
 ```
 
-`derive(measurements, dimensions, conversions, meters)` returns the input measurements plus one derived quantity per applicable conversion. `meters` is a read-only `MeterRegistry` (core.md section 4): a target it does not hold throws `UnknownMeter`, and a result that does not fit the target's `maxScale` throws `ScaleExceeded`. Two applicable conversions with the same target, or a target already present in the measurements, throw `ConversionConflict`; derivation never sums or overwrites a quantity. Derived meters are ordinary meters registered by the vendor package. Core never infers a conversion.
+`derive(measurements, dimensions, conversions, meters)` returns the input measurements plus one derived quantity per applicable conversion. `meters` is a read-only `MeterRegistry` (core.md section 4): a target it does not hold throws `UnknownMeter`, and a result that does not fit the target's `maxScale` throws `ScaleExceeded`. Two applicable conversions with the same target, or a target already present in the measurements, throw `ConversionConflict`; derivation never sums or overwrites a quantity. Derived meters are ordinary meters registered by the vendor package. Core never infers a conversion. `derive` reads known quantities only: a source quantity that is unknown gives no derived quantity, so a card that requires the derived meter prices the line as unknown.
 
 Exact terminating quotients are returned without allocating the requested rounding precision. Inexact division is limited to 10,000 fractional digits and rejects greater precision before scaling.
 

@@ -81,7 +81,7 @@ Each has a property test in core (see the Validation notes in core.md). Invarian
 2. **Append-only.** Nothing is edited or deleted. Corrections, merges, assignments, funding resolutions and coverage are appended.
 3. **Everything is booked.** Every effective line is posted to a cost object or to suspense.
 4. **No mixed sums.** Quantities sum only within one meter, by addition (core.md section 4); money only within one currency and basis; draws only within one pool and unit.
-5. **Unknown is not zero.** Unknown cost and unknown funding are distinct states and are counted, never summed as zero.
+5. **Unknown is not zero.** Unknown quantity, unknown cost and unknown funding are distinct states and are counted, never summed as zero.
 6. **Replays are no-ops.** Recording the same facts again changes nothing.
 7. **Topology does not change totals.** A report at a cut gives the same totals whether the composer uses one ledger, two, or one per namespace.
 8. **Observe only.** No API lets a caller choose, hold, limit or steer.

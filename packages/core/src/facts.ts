@@ -50,6 +50,7 @@ export function validateFacts(
       'occurredAt',
       'evidence',
       'measurements',
+      'unknownMeasurements',
       'dimensions',
       'cost',
       'funding',
@@ -70,7 +71,18 @@ export function validateFacts(
   if (!Number.isSafeInteger(facts.evidenceRank) || facts.evidenceRank < 0)
     invalid('evidence rank');
   if (!denseArray(facts.measurements)) invalid('measurements');
-  if (!facts.measurements.length && facts.cost?.kind !== 'priced')
+  const unknown = facts.unknownMeasurements ?? [];
+  // An empty list would be a second encoding of the same facts.
+  if (
+    Object.hasOwn(facts, 'unknownMeasurements') &&
+    (!denseArray(unknown) || unknown.length === 0)
+  )
+    invalid('unknown measurements');
+  if (
+    !facts.measurements.length &&
+    !unknown.length &&
+    facts.cost?.kind !== 'priced'
+  )
     invalid('unmeasured activity');
   const quantities = new Set<string>();
   for (const quantity of facts.measurements) {
@@ -80,6 +92,20 @@ export function validateFacts(
       invalid('measurement');
     quantities.add(quantity.meter);
     meters.validate(quantity);
+  }
+  // Sharing the measured set rejects a meter that is both known and unknown.
+  for (const quantity of unknown) {
+    if (!shape(quantity, ['meter', 'reason'])) invalid('unknown measurement');
+    meterId(quantity.meter);
+    if (
+      typeof quantity.reason !== 'string' ||
+      !quantity.reason ||
+      quantities.has(quantity.meter)
+    )
+      invalid('unknown measurement');
+    quantities.add(quantity.meter);
+    if (!meters.get(quantity.meter))
+      throw new AccountingError('UnknownMeter', { meter: quantity.meter });
   }
   if (
     !shape(facts.dimensions, Object.keys(facts.dimensions ?? {})) ||

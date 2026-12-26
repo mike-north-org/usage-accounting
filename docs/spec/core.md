@@ -81,8 +81,10 @@ interface ActivityFacts {
   occurredAt: Instant;
   /** Where this activity was observed. At least one. */
   evidence: readonly EvidenceRef[]; // { source: SourceId; ref: string }
-  /** At most one quantity per meter. May be empty only when cost is priced (a reported charge with no metered quantity). */
+  /** At most one quantity per meter. May be empty only when cost is priced (a reported charge with no metered quantity) or some measurement is unknown. */
   measurements: readonly Quantity[];
+  /** Meters that apply to this activity but whose quantity could not be observed. Omitted when there are none; an empty list is rejected. Proposed name, pending confirmation. */
+  unknownMeasurements?: readonly { meter: MeterId; reason: string }[];
   /** Dimensions used for pricing and grouping: model, runner class, context tier. Keys and values are plain strings in Unicode NFC. */
   dimensions: Readonly<Record<string, string>>;
   cost: Cost;
@@ -116,6 +118,7 @@ interface Draw {
 Rules (violations throw `InvalidActivity` naming the rule):
 
 - `basis` of a priced amount: `reported` is what the vendor charged; `estimate` is computed from a rate card; `list` is a list-price value of something paid another way; `included` means covered by an allowance at zero marginal cost. Several amounts may coexist, at most one per (currency, basis). An `included` amount must be zero.
+- A quantity the source knows applies but could not observe goes in `unknownMeasurements`, with a non-empty reason, never in `measurements` as zero. The meter must be registered, and a meter appears at most once across the two lists. A meter in neither list says nothing: the activity may not use that resource, or the source may not measure it. A source records an unknown only from evidence that the resource was used.
 - An empty `draws` array means nothing was drawn. Unknown funding is `{ kind: 'unknown' }`, never an empty array. At most one draw per (pool, unit).
 - In this slice a draw is an observation the source or vendor evidence supplied. Core checks its shape only; it does not check the pool exists or that the unit matches a pool definition (funding.md, which is Draft, will).
 - Facts never contain conversation text, prompts, file contents or credentials. Core cannot check this; it is a rule for every source package and is checked in their reviews.
@@ -406,6 +409,7 @@ For each cost object, a report gives **direct** totals (lines whose effective de
 
 - `lines`: count;
 - `quantities`: per meter;
+- `unknownQuantities`: per meter, the count of lines that list it in `unknownMeasurements`. When it is not zero, that meter's total in `quantities` is a lower bound; a meter that is only ever unknown has a count here and no entry in `quantities`;
 - `money`: per (currency, basis);
 - `unknownCost`: count of lines with unknown cost;
 - `draws`: per (pool, unit);
@@ -415,11 +419,11 @@ A report lists every cost object that exists in the cut and has at least one lin
 
 Suspense is reported separately with the same totals plus `oldestOccurredAt` and a histogram of ages relative to a caller-supplied `asOf` instant (buckets: under 1 hour, under 1 day, under 7 days, older). Ages are measured from `occurredAt`.
 
-**Without prices.** Nothing in a report requires a rate card or a currency. When no line is priced, `money` is empty, and `lines`, `quantities`, breakdowns and suspense, including its ages, are what they would be if the same lines, with the same measurements, were priced. (Pricing may need a derived meter, pricing.md section 4; its quantities appear only when the composer derives them.) `unknownCost` then counts every line, because core cannot tell a price nobody asked for from one that could not be found.
+**Without prices.** Nothing in a report requires a rate card or a currency. When no line is priced, `money` is empty, and `lines`, `quantities`, `unknownQuantities`, breakdowns and suspense, including its ages, are what they would be if the same lines, with the same measurements, were priced. (Pricing may need a derived meter, pricing.md section 4; its quantities appear only when the composer derives them.) `unknownCost` then counts every line, because core cannot tell a price nobody asked for from one that could not be found.
 
 Totals are exact decimals. There is no rounding in reports; rounding happens only at presentation (pricing.md, section 5).
 
-_Validation._ Property tests: (1) for the same history, reports over cuts that include every record are identical under the three topologies {one ledger; two ledgers split by namespace prefix; one ledger per namespace}; (2) each line counts once per ancestor; (3) suspense never appears in a subtotal; (4) no total ever mixes meters, currencies, bases or pool units; (5) replaying the full history into fresh books gives identical reports; (6) the same cut and options always give the same report, and two cuts that differ only in directory version give the restated tree that version prescribes; (7) invalid and incoherent cuts are rejected, including a position beyond a ledger's head; (8) replacing the cost of every measured line with unknown leaves everything in a report except `money` and `unknownCost` unchanged.
+_Validation._ Property tests: (1) for the same history, reports over cuts that include every record are identical under the three topologies {one ledger; two ledgers split by namespace prefix; one ledger per namespace}; (2) each line counts once per ancestor; (3) suspense never appears in a subtotal; (4) no total ever mixes meters, currencies, bases or pool units; (5) replaying the full history into fresh books gives identical reports; (6) the same cut and options always give the same report, and two cuts that differ only in directory version give the restated tree that version prescribes; (7) invalid and incoherent cuts are rejected, including a position beyond a ledger's head; (8) replacing the cost of every measured line with unknown leaves everything in a report except `money` and `unknownCost` unchanged; (9) an unknown quantity is counted once per line at every level and never changes a sum.
 
 ## 14. Errors
 

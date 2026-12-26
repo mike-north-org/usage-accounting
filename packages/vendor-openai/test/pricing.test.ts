@@ -689,3 +689,24 @@ it('prices the published long-context rates for the general coding entry', () =>
   if (result.kind === 'priced')
     expect(result.amounts[0]?.amount.toString()).toBe('0.01275');
 });
+
+// pricing.md section 3: an unseen quantity must not yield a lower price.
+it('does not price around an unknown quantity', () => {
+  const activity = {
+    occurredAt: instant('2026-12-19T12:00:00Z'),
+    dimensions: { vendor: 'openai', model: 'gpt-5.4' },
+    measurements: [
+      { meter: names.input, value: Decimal.parse('1000') },
+      { meter: names.output, value: Decimal.parse('300') },
+    ],
+  };
+  expect(price(activity).kind).toBe('priced');
+  for (const meter of [names.cacheRead, names.webFetch]) {
+    const result = price({
+      ...activity,
+      unknownMeasurements: [{ meter, reason: 'not logged' }],
+    });
+    expect(result.kind).toBe('unknown');
+    if (result.kind === 'unknown') expect(result.reason).toContain(meter);
+  }
+});

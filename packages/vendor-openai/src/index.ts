@@ -5,12 +5,15 @@ import {
   instant,
   rateCardId,
 } from '@usage-accounting/core';
-import type { ActivityFacts, Cost } from '@usage-accounting/core';
+import type { Cost } from '@usage-accounting/core';
 import {
   capturePricing,
   price as corePrice,
 } from '@usage-accounting/core/pricing';
-import type { RateCard } from '@usage-accounting/core/pricing';
+import type {
+  PriceableActivity,
+  RateCard,
+} from '@usage-accounting/core/pricing';
 import { meters, names } from '@usage-accounting/vocabulary-model-usage';
 
 /** Reasoning is included in the output quantity and must not be added again.
@@ -230,10 +233,7 @@ export const toolCard: RateCard = {
 };
 
 /** Refuse a partial total when a measured quantity has no rule in this card. */
-export function price(
-  activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
-  selected?: RateCard,
-): Cost {
+export function price(activity: PriceableActivity, selected?: RateCard): Cost {
   const explicit = selected !== undefined;
   try {
     ({ activity, card: selected } = capturePricing(
@@ -272,7 +272,10 @@ export function price(
       kind: 'unknown',
       reason: `${names.reasoning} exceeds ${names.output}`,
     };
-  const unknown = activity.measurements.findLast(
+  const unknown = [
+    ...(activity.unknownMeasurements ?? []),
+    ...activity.measurements,
+  ].findLast(
     ({ meter }) =>
       !selected.entries.some((entry) => entry.meter === meter) &&
       !Object.hasOwn(includedIn, meter),
