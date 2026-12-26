@@ -1,6 +1,7 @@
 /** Every command in the README quickstart is either run here or run by CI. */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 
@@ -30,7 +31,7 @@ function run(command: string): string {
 }
 
 it('documents exactly the commands that are exercised', () => {
-  // Clone and cd are the reader's own; CI runs corepack, install and build on every change.
+  // CI exercises the environment setup; this test exercises the remaining commands.
   expect(quickstartCommands()).toEqual([
     'git clone https://github.com/mike-north-org/usage-accounting.git',
     'cd usage-accounting',
@@ -54,20 +55,46 @@ const report = (repeated: number, unsupported = 1) =>
 it('prints the report shown in the README from the sample transcript', () => {
   const command = quickstartCommands().find((line) => line.startsWith('node '));
   if (!command) throw new Error('README has no node command');
-  const copy = join(root, 'examples/total-cost/quickstart.json');
+  const fixture = mkdtempSync(join(tmpdir(), 'quickstart-'));
   try {
+    const commands = quickstartCommands();
+    const clone = commands[0]?.split(/\s+/);
+    const cd = commands[1]?.split(/\s+/);
+    if (
+      !clone ||
+      !cd ||
+      clone[0] !== 'git' ||
+      clone[1] !== 'clone' ||
+      cd[0] !== 'cd' ||
+      !cd[1]
+    )
+      throw new Error('README has no clone and cd commands');
+    execFileSync(clone[0], [clone[1], root, cd[1]], { cwd: fixture });
+    const checkout = join(fixture, cd[1]);
+    // Reuse installed packages and their built outputs; setup and builds belong to CI,
+    // and must not rebuild the workspace while this test is running.
+    symlinkSync(
+      join(root, 'examples/total-cost/node_modules'),
+      join(checkout, 'examples/total-cost/node_modules'),
+      'dir',
+    );
     const copyCommand = quickstartCommands().find((line) =>
       line.startsWith('cp '),
     );
     if (!copyCommand) throw new Error('README has no copy command');
     const [program, ...args] = copyCommand.split(/\s+/);
     if (!program) throw new Error('README has an empty copy command');
-    execFileSync(program, args, { cwd: root });
-    const output = run(command);
+    execFileSync(program, args, { cwd: checkout });
+    const [node, ...nodeArgs] = command.split(/\s+/);
+    expect(node).toBe('node');
+    const output = execFileSync(process.execPath, nodeArgs, {
+      cwd: checkout,
+      encoding: 'utf8',
+    });
     const readme = readFileSync(join(root, 'README.md'), 'utf8');
     expect(readme).toContain('```text\n' + output + '```');
   } finally {
-    rmSync(copy, { force: true });
+    rmSync(fixture, { recursive: true, force: true });
   }
 });
 
