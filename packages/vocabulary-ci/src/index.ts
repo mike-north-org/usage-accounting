@@ -1,8 +1,8 @@
 /** Shared CI measurement names; no provider or source behavior. */
 import { meterId } from '@usage-accounting/core';
-/** Elapsed wall time, before any vendor-specific billing conversion. */
+/** Time each job ran, before any vendor-specific billing conversion. Parallel jobs add up: a total is job time, not elapsed time. */
 export const names = { wallSeconds: meterId('ci:wall-seconds') } as const;
-/** The elapsed-time meter is integral and provider independent. */
+/** The job-time meter is integral and provider independent. */
 export const meters = [{ id: names.wallSeconds, unit: 'seconds', maxScale: 0 }];
 /** Keys for runner identity and the repository associated with a job. */
 export const dimensions = {
