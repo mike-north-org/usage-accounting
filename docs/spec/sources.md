@@ -77,7 +77,7 @@ The `@usage-accounting/vocabulary-ci` module declares `ci:wall-seconds`, the
 time one job ran, with unit `seconds` and scale 0. Its total over several jobs
 is job time: parallel jobs add up, so it is not how long a pipeline took
 (core.md section 4). The module also declares dimensions `runner-vendor`,
-`runner-class`, `repository`, and `os` (proposed, pending confirmation). A
+`runner-class`, `repository`, `repository-visibility`, and `os` (proposed, pending confirmation). A
 vocabulary defines names and types only, with no I/O or pricing behavior.
 
 ## 2. Claude Code local sessions

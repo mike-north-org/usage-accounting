@@ -8,6 +8,7 @@ import {
   costObjectId,
   ledgerId,
   meterId,
+  poolId,
   sourceId,
 } from '../src/ids.js';
 import { instant } from '../src/instant.js';
@@ -30,6 +31,7 @@ interface Line {
   tokens?: string | undefined;
   kind: string;
   day: number;
+  draw?: string | undefined;
 }
 
 /** Record the lines in fresh books and report on them, split by kind. */
@@ -82,7 +84,19 @@ async function reportOf(
         ],
         dimensions: { kind: line.kind },
         cost: costOf(line),
-        funding: { kind: 'drawn', draws: [] },
+        funding:
+          line.draw === undefined
+            ? { kind: 'unknown', reason: 'not observed' }
+            : {
+                kind: 'drawn',
+                draws: [
+                  {
+                    pool: poolId('source-a:pool'),
+                    unit: 'units',
+                    amount: Decimal.parse(line.draw),
+                  },
+                ],
+              },
         evidenceRank: 0,
       },
     });
@@ -136,6 +150,10 @@ it('changes only money and unknown cost when prices are removed', async () => {
     ),
     kind: fc.constantFrom('agent', 'ci'),
     day: fc.integer({ min: 1, max: 9 }),
+    draw: fc.option(
+      fc.integer({ min: 1, max: 99 }).map((n) => String(n)),
+      { nil: undefined },
+    ),
   });
   const withoutMoney = (report: Report): unknown =>
     JSON.parse(
@@ -163,6 +181,17 @@ it('changes only money and unknown cost when prices are removed', async () => {
         }));
         const unpriced = await reportOf(lines, unknown);
         expect(withoutMoney(unpriced)).toEqual(withoutMoney(priced));
+        const totals = [
+          unpriced.suspense,
+          ...(unpriced.suspense.breakdown?.[0]?.buckets ?? []).map(
+            (bucket) => bucket.totals,
+          ),
+          ...unpriced.objects.flatMap((object) => [
+            object.direct,
+            object.rolledUp,
+          ]),
+        ];
+        for (const total of totals) expect(total.unknownCost).toBe(total.lines);
       },
     ),
     { numRuns: 60 },

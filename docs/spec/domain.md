@@ -6,7 +6,7 @@ Status: Proposed.
 
 Account for **the resources a piece of software development work consumed**: the planning that defined it, the agent work that carried it out, paid tool calls the agents made, the funding pools all of that drew from, and the CI that tested it, wherever it ran.
 
-A resource is anything a meter can count: tokens, time, requests. Money is one more view, derived from metered quantities by pricing them. The books work the same with no rate card and no currency: a consumer who cares only about time records, attributes and reports time, and never configures a price. The most common question, and the first one the libraries answered, is the total money cost of a task.
+A resource is anything a meter can count: tokens, time, requests. Money is one more view: computed from metered quantities by pricing them, or reported by the vendor. The books work the same with no rate card and no currency: a consumer who cares only about time records, attributes and reports time, and never configures a price. The most common question, and the first one the libraries answered, is the total money cost of a task.
 
 The libraries turn **evidence that something consumed a metered resource** into **immutable, attributable ledger lines, priced and tied to their funding where that is known**, and answer read-only questions over them.
 
@@ -85,12 +85,12 @@ Each has a property test in core (see the Validation notes in core.md). Invarian
 6. **Replays are no-ops.** Recording the same facts again changes nothing.
 7. **Topology does not change totals.** A report at a cut gives the same totals whether the composer uses one ledger, two, or one per namespace.
 8. **Observe only.** No API lets a caller choose, hold, limit or steer.
-9. **Money is optional.** Recording, attribution and every quantity in a report work without a rate card or a currency, and a line's price never changes its measured quantities.
+9. **Money is optional.** Recording and attributing a measured activity, and every quantity in a report, work without a rate card or a currency, and a line's price never changes its measured quantities.
 
 ## 7. Questions the libraries must answer
 
 - What did this task cost in total, split into planning and execution, by model, tool and CI?
-- How many tokens, requests and seconds of agent and CI time did this task use, with no prices configured?
+- How much of each meter (tokens, requests, CI job time, and agent time once a reader measures it) did this task use, with no prices configured?
 - What did this pull request's CI cost, by runner vendor and class, and how much came from included minutes versus paid?
 - How much of this allowance window has been drawn, by which cost objects, and what reading did we last see?
 - What is in suspense, how much, and how old? Which costs are estimates or unknown?

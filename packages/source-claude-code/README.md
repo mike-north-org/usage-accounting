@@ -4,12 +4,12 @@ Reads local Claude Code transcripts (`.jsonl` files) into unpriced activities: t
 
 ## Resources measured
 
-| Resource                                                                                      | Unit     |
-| --------------------------------------------------------------------------------------------- | -------- |
-| Input, output, cache-read and cache-creation tokens, plus the 5-minute and 1-hour cache parts | tokens   |
-| Web search and web fetch requests                                                             | requests |
+| Resource                                            | Unit     |
+| --------------------------------------------------- | -------- |
+| Input, output, cache-read and cache-creation tokens | tokens   |
+| Web search and web fetch requests                   | requests |
 
-These are recorded and reported with or without prices. The reader does not measure time yet: turn-duration records in a transcript are skipped as `unsupported-type`.
+The 5-minute and 1-hour cache meters split the cache-creation count; do not add them to it. These are recorded and reported with or without prices. The reader does not measure time yet: turn-duration records in a transcript are skipped as `unsupported-type`.
 
 ## Pricing
 

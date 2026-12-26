@@ -1,6 +1,6 @@
 # GitHub Actions source
 
-Reads a repository's GitHub Actions jobs into unpriced activities: wall-clock seconds per job, with runner vendor, runner class and operating system dimensions, and repository, run, workflow, commit, branch and pull request attribution hints.
+Reads a repository's GitHub Actions jobs into unpriced activities: wall-clock seconds per job, with runner vendor, runner class, repository visibility and operating system dimensions, and repository, run, workflow, commit, branch and pull request attribution hints.
 
 ## Resources measured
 
