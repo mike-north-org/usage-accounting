@@ -89,10 +89,19 @@ export async function ingest(
 }
 
 /** Facts in event-time order, then id: never arrival order. */
-export function* replay(db: DatabaseSync): Generator<AgentEvent> {
-  const rows = db
-    .prepare('SELECT event FROM facts ORDER BY occurred_at, id')
-    .iterate() as Iterable<{ event: string }>;
+export function* replay(
+  db: DatabaseSync,
+  sources?: readonly string[],
+): Generator<AgentEvent> {
+  const rows = (
+    sources
+      ? db
+          .prepare(
+            `SELECT event FROM facts WHERE source IN (${sources.map(() => '?').join(',') || 'NULL'}) ORDER BY occurred_at, id`,
+          )
+          .iterate(...sources)
+      : db.prepare('SELECT event FROM facts ORDER BY occurred_at, id').iterate()
+  ) as Iterable<{ event: string }>;
   for (const row of rows) yield JSON.parse(row.event) as AgentEvent;
 }
 
@@ -103,7 +112,7 @@ export function pruneContent(db: DatabaseSync, before: string): number {
   );
 }
 
-/** Rebuild the derived ledger from facts alone. */
+/** Rebuild the derived lines for the given sources from their facts alone. */
 export async function rebuildDerived(
   db: DatabaseSync,
   sources: readonly string[],
@@ -123,21 +132,25 @@ export async function rebuildDerived(
     sources: sources.map(eventSourceId),
     namespaces: [...sources],
   });
-  const summary = await recordEvents(replay(db), handle);
+  const summary = await recordEvents(replay(db, sources), handle);
   const ids = new Set<ActivityId>();
   for await (const { record } of ledger.read(0, await ledger.head()))
     ids.add(record.lineId);
+  const lines = [];
+  for (const id of [...ids].sort()) {
+    const line = await handle.line(id);
+    if (line) lines.push(line);
+  }
+  // The write block is synchronous, so no other caller can join the transaction.
   db.exec('BEGIN');
   try {
     db.exec('DELETE FROM derived_lines');
     const insert = db.prepare(
       'INSERT INTO derived_lines (activity_id, occurred_at, dimensions, measurements) VALUES (?, ?, ?, ?)',
     );
-    for (const id of [...ids].sort()) {
-      const line = await handle.line(id);
-      if (!line) continue;
+    for (const line of lines) {
       insert.run(
-        id,
+        line.id,
         line.facts.occurredAt,
         JSON.stringify(line.facts.dimensions),
         JSON.stringify(

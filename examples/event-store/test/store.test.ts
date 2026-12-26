@@ -99,6 +99,7 @@ it('rebuilds the same derived lines from facts, before and after content ages ou
     },
   ]);
   expect(pruneContent(db, '2027-01-01T00:00:00.000Z')).toBe(1);
+  db.exec('DELETE FROM derived_lines');
   await rebuildDerived(db, ['claude-code']);
   expect(derived(db)).toEqual(lines);
 });
@@ -110,4 +111,15 @@ it('counts invalid events without storing them', async () => {
     duplicate: 0,
     invalid: 1,
   });
+});
+
+it('rebuilds only the requested sources from a mixed store', async () => {
+  const db = openStore(':memory:');
+  await ingest(db, eventsFromLines(transcript, parseClaudeCodeLine));
+  await expect(rebuildDerived(db, ['codex'])).resolves.toMatchObject({
+    recorded: 0,
+  });
+  expect(derived(db)).toEqual([]);
+  await rebuildDerived(db, ['claude-code']);
+  expect(derived(db)).toHaveLength(3);
 });
