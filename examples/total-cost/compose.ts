@@ -12,7 +12,8 @@ import * as github from '@usage-accounting/vendor-github';
 
 /** Configuration is local to the file, so invocation does not depend on the working directory. */
 interface Config {
-  asOf: string;
+  /** Omitted means now; fix it to make reruns byte-identical. */
+  asOf?: string;
   repository: { owner: string; repository: string; repositoryId: number };
   transcriptRoots: string[];
   jobs: string;
@@ -29,17 +30,69 @@ const configPath = resolve(
     fileURLToPath(new URL('./config.json', import.meta.url)),
 );
 const base = await realpath(dirname(configPath));
-const config = JSON.parse(await readFile(configPath, 'utf8')) as Config;
-const asOf = core.instant(config.asOf);
+const config = parseConfig(JSON.parse(await readFile(configPath, 'utf8')));
+const asOf = core.instant(config.asOf ?? new Date().toISOString());
 
-/** Enumerate ordinary JSONL files in lexical order without following symlinks. */
-async function transcriptPaths(root: string): Promise<string[]> {
+/** Name the offending field, since a config is written by hand. */
+function parseConfig(value: unknown): Config {
+  const fail = (field: string, expected: string): never => {
+    throw new Error(`Invalid config: ${field} must be ${expected}`);
+  };
+  const object = (input: unknown, field: string) =>
+    input && typeof input === 'object' && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : fail(field, 'an object');
+  const list = (
+    input: unknown,
+    field: string,
+    type: 'string' | 'number' | 'object',
+  ) => {
+    if (!Array.isArray(input) || input.some((item) => typeof item !== type))
+      fail(field, `an array of ${type}s`);
+    return input as unknown[];
+  };
+  const root = object(value, 'the file');
+  if (root.asOf !== undefined && typeof root.asOf !== 'string')
+    fail('asOf', 'a UTC timestamp');
+  const repository = object(root.repository, 'repository');
+  if (
+    typeof repository.owner !== 'string' ||
+    typeof repository.repository !== 'string' ||
+    !Number.isSafeInteger(repository.repositoryId)
+  )
+    fail('repository', 'an owner, a repository and a numeric repositoryId');
+  list(root.transcriptRoots, 'transcriptRoots', 'string');
+  if (typeof root.jobs !== 'string') fail('jobs', 'a path');
+  const ids = new Set<unknown>();
+  list(root.tasks, 'tasks', 'object').forEach((item, index) => {
+    const field = `tasks[${String(index)}]`;
+    const task = object(item, field);
+    if (typeof task.id !== 'string' || !task.id || ids.has(task.id))
+      fail(`${field}.id`, 'a unique, non-empty string');
+    ids.add(task.id);
+    list(task.branches, `${field}.branches`, 'string');
+    list(task.pullRequests, `${field}.pullRequests`, 'number');
+    list(task.planningSessions, `${field}.planningSessions`, 'string');
+  });
+  return value as Config;
+}
+
+/**
+ * Enumerate ordinary JSONL files in lexical order. Symbolic links are not
+ * followed; each is counted, since it may hide evidence.
+ */
+async function transcriptPaths(
+  root: string,
+  onSymlink: () => void,
+): Promise<string[]> {
   const entries = await readdir(root, { withFileTypes: true });
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const paths: string[] = [];
   for (const entry of entries) {
     const path = join(root, entry.name);
-    if (entry.isDirectory()) paths.push(...(await transcriptPaths(path)));
+    if (entry.isSymbolicLink()) onSymlink();
+    else if (entry.isDirectory())
+      paths.push(...(await transcriptPaths(path, onSymlink)));
     else if (entry.isFile() && entry.name.endsWith('.jsonl')) paths.push(path);
   }
   return paths;
@@ -88,7 +141,8 @@ class Directory extends testing.MemoryCostObjectDirectory {
   }
 }
 const directory = new Directory();
-const taskId = (id: string) => core.costObjectId(`task:${id}`);
+const taskId = (id: string) =>
+  core.costObjectId(`task:${encodeURIComponent(id)}`);
 const phaseId = (id: string, phase: string) =>
   core.costObjectId(`phase:${encodeURIComponent(id)}/${phase}`);
 for (const task of config.tasks) {
@@ -126,31 +180,38 @@ const cardWiring = [
   { source: 'github-actions', cards: [github.card] },
   // TODO: OpenAI card.
 ];
+/**
+ * Models whose published price depends on prompt length, with the largest
+ * prompt that still pays the standard rate. Cache reads and writes count.
+ * https://platform.claude.com/docs/en/about-claude/pricing checked 2026-12-26.
+ */
+const promptTiers: ReadonlyMap<string, core.Decimal> = new Map([
+  ['claude-haiku-5-5', core.Decimal.parse('100000')],
+]);
 function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
   let pricingFacts = facts;
-  if (name === 'claude-code') {
-    const prompt = [
+  const boundary = promptTiers.get(facts.dimensions.model ?? '');
+  if (name === 'claude-code' && boundary) {
+    let prompt = core.Decimal.parse('0');
+    for (const meter of [
       'model-usage:input-tokens',
       'model-usage:cache-read-input-tokens',
       'model-usage:cache-creation-input-tokens',
-    ].map((id) => facts.measurements.find((q) => q.meter === id)?.value);
-    if (prompt.some((value) => value === undefined))
-      return {
-        ...facts,
-        cost: { kind: 'unknown', reason: 'prompt tier cannot be determined' },
-      };
-    const sum = prompt.reduce<core.Decimal>(
-      (total, value) => total.add(value ?? core.Decimal.parse('0')),
-      core.Decimal.parse('0'),
-    );
+    ]) {
+      const quantity = facts.measurements.find((q) => q.meter === meter);
+      if (!quantity)
+        return {
+          ...facts,
+          cost: { kind: 'unknown', reason: 'prompt tier cannot be determined' },
+        };
+      prompt = prompt.add(quantity.value);
+    }
     pricingFacts = {
       ...facts,
       dimensions: {
         ...facts.dimensions,
         'pricing-tier':
-          sum.compare(core.Decimal.parse('100000')) > 0
-            ? 'long-context'
-            : 'standard',
+          prompt.compare(boundary) > 0 ? 'long-context' : 'standard',
       },
     };
   }
@@ -164,14 +225,16 @@ function priced(facts: core.ActivityFacts, name: string): core.ActivityFacts {
         meters,
       ),
     };
-  const card = cardWiring
-    .find((entry) => entry.source === name)
-    ?.cards.find(
-      (item) =>
-        item.effectiveFrom <= facts.occurredAt &&
-        (!item.effectiveTo || facts.occurredAt < item.effectiveTo),
-    );
-  return card ? { ...facts, cost: pricing.price(pricingFacts, card) } : facts;
+  const card = pricing.selectCard(
+    cardWiring.find((entry) => entry.source === name)?.cards ?? [],
+    facts.occurredAt,
+  );
+  return {
+    ...facts,
+    cost: card
+      ? pricing.price(pricingFacts, card)
+      : { kind: 'unknown', reason: 'no rate card in effect at event time' },
+  };
 }
 /** Each source gets only its own authority, with pricing applied before every write. */
 function sink(name: string, sourceName: string) {
@@ -204,7 +267,7 @@ const sourceWiring = [
           symlink++;
           continue;
         }
-        for (const file of await transcriptPaths(path))
+        for (const file of await transcriptPaths(path, () => symlink++))
           result.push(await transcripts.readFile(file, source));
       }
       return { skipped: { symlink }, files: result };
@@ -361,6 +424,7 @@ function toolBreakdown(id: string) {
           entry.meter === meter && Object.keys(entry.match).length === 0,
       );
       if (!quantity || !rate) continue;
+      if (quantity.value.compare(core.Decimal.parse('0')) === 0) continue;
       const product = quantity.value.multiply(rate.unitPrice);
       const amount = core.divideToScale(
         product,
@@ -408,6 +472,11 @@ const result = {
     ...totals(report.suspense),
     ages: report.suspense.ages,
     oldestOccurredAt: report.suspense.oldestOccurredAt,
+    /** Core ages these as new; they mean `asOf` predates the evidence. */
+    laterThanAsOf: lines.filter(
+      (line) =>
+        line.destination.kind === 'suspense' && line.facts.occurredAt > asOf,
+    ).length,
   },
   reads,
 };
@@ -483,10 +552,11 @@ function render(): string {
     out.push('');
   }
   if (result.suspense.lines) {
-    const { ages, oldestOccurredAt } = result.suspense;
+    const { ages, oldestOccurredAt, laterThanAsOf } = result.suspense;
     out.push(row(0, 'suspense (matched no task)', result.suspense));
     const buckets = [
-      ['under an hour', ages.underHour],
+      ['later than asOf', laterThanAsOf],
+      ['under an hour', ages.underHour - laterThanAsOf],
       ['under a day', ages.underDay],
       ['under a week', ages.underWeek],
       ['a week or more', ages.older],
