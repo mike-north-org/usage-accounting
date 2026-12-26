@@ -352,6 +352,19 @@ describe('pricing.md section 3: unknown quantities', () => {
       expect(price(unseenPart(seconds), optionalParent).kind).toBe('unknown');
     });
 
+    it('is unknown when an unmeasured parent is itself part of a billed whole', () => {
+      const middle = meterId('source-a:middle');
+      const nested = {
+        ...card,
+        required: [seconds],
+        subsets: [
+          { child: part, parent: middle },
+          { child: middle, parent: tokens },
+        ],
+      };
+      expect(price(unseenPart(seconds), nested).kind).toBe('unknown');
+    });
+
     it('is unknown when the required companion is not measured', () => {
       expect(price(unseenPart(tokens), subsetCard(seconds)).kind).toBe(
         'unknown',

@@ -566,21 +566,19 @@ export function price(activity: PriceableActivity, card: RateCard): Cost {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, value]) => `${key}=${value}`)
     .join(', ');
-  const billsMeter = (meter: MeterId) =>
-    card.entries.some((entry) => entry.meter === meter);
   const measured = (meter: MeterId) =>
     activity.measurements.some((q) => q.meter === meter);
   // A charge that depends on an unseen quantity is unknown, never a lower price.
   const unseen = (activity.unknownMeasurements ?? []).filter(
     ({ meter }) =>
-      billsMeter(meter) ||
+      card.entries.some((entry) => entry.meter === meter) ||
       card.unpricedMeters?.includes(meter) ||
       // An unseen part shows that its whole, and any companion rate, applied.
       card.subsets?.some(
         ({ child, parent, requires }) =>
           child === meter &&
           ((requires !== undefined && !measured(requires)) ||
-            (billsMeter(parent) && !measured(parent))),
+            !measured(parent)),
       ) ||
       card.unpriced?.some(
         (item) =>
