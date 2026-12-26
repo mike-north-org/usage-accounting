@@ -1,0 +1,11 @@
+{
+  "name": "@usage-accounting/example-event-store",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@usage-accounting/agent-events": "workspace:*",
+    "@usage-accounting/core": "workspace:*",
+    "@usage-accounting/source-agent-events": "workspace:*"
+  }
+}
