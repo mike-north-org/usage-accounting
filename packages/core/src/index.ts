@@ -23,7 +23,7 @@ export type {
 export { instant } from './instant.js';
 export type { Instant } from './instant.js';
 export { MeterRegistry } from './meters.js';
-export type { Meter, Quantity } from './meters.js';
+export type { Meter, Quantity, UnknownQuantity } from './meters.js';
 export { encodeRecord, decodeRecord, correctionRevision } from './records.js';
 export type {
   ActivityFacts,

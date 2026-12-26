@@ -16,6 +16,12 @@ export interface Quantity {
   readonly value: Decimal;
 }
 
+/** A meter that applies to an activity whose quantity could not be observed. */
+export interface UnknownQuantity {
+  readonly meter: MeterId;
+  readonly reason: string;
+}
+
 /** Capture a meter's declared fields once before registering its definition. */
 function parseMeter(input: Meter): Meter {
   try {

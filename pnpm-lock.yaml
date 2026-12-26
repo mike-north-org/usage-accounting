@@ -213,6 +213,18 @@ importers:
         specifier: ^5.0.0
         version: 5.1.2(@types/node@24.19.5)(vite@8.4.4(@types/node@24.19.5))
 
+  examples/event-store:
+    dependencies:
+      '@usage-accounting/agent-events':
+        specifier: workspace:*
+        version: link:../../packages/agent-events
+      '@usage-accounting/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@usage-accounting/source-agent-events':
+        specifier: workspace:*
+        version: link:../../packages/source-agent-events
+
   examples/minimal-composer:
     dependencies:
       '@usage-accounting/core':
