@@ -22,7 +22,7 @@ const usage = (responseId: string, extra: Record<string, unknown> = {}) =>
     ordinal: 3,
     type: 'token_usage_record',
     payload: {
-      thread_id: 'thread-1',
+      thread_id: 'session-c',
       turn_id: 'turn-1',
       session_id: 'session-c',
       root_turn_id: 'turn-1',
@@ -114,11 +114,6 @@ describe('createCodexLineParser', () => {
 
   it.each([
     [[usage('resp_1')], 'missing-session'],
-    [[meta(), meta('session-other')], 'conflicting-header'],
-    [
-      [meta(), usage('resp_1', { session_id: 'session-other' })],
-      'conflicting-session',
-    ],
     [[meta(), usage('resp 1')], 'unsafe-identifier'],
     [
       [
@@ -153,5 +148,89 @@ describe('createCodexLineParser', () => {
     const { events, counts } = await read(lines);
     expect(events).toEqual([]);
     expect(Object.keys(counts.skipped)).toEqual([reason]);
+  });
+
+  it('reads a fork as its own thread only', async () => {
+    const parent = usage('resp_parent', { thread_id: 'session-parent' });
+    const own = usage('resp_own', { thread_id: 'session-c' });
+    const { events, counts } = await read([
+      meta('session-c'),
+      meta('session-parent'),
+      parent,
+      own,
+    ]);
+    expect(
+      events.map((e) => e.kind === 'model-response' && e.response.id),
+    ).toEqual(['resp_own']);
+    expect({ ...counts.ignored }).toMatchObject({ 'inherited-header': 1 });
+    expect({ ...counts.skipped }).toEqual({ 'inherited-record': 1 });
+  });
+
+  it('takes the provider from the header and settings, never a default', async () => {
+    const noProvider = JSON.stringify({
+      timestamp: '2026-02-01T10:00:00.000Z',
+      type: 'session_meta',
+      payload: { id: 'session-c' },
+    });
+    const settings = (provider: string, thread?: string) =>
+      JSON.stringify({
+        timestamp: '2026-02-01T10:00:01.000Z',
+        type: 'event_msg',
+        payload: {
+          type: 'thread_settings_applied',
+          ...(thread ? { thread_id: thread } : {}),
+          thread_settings: { model_provider_id: provider },
+        },
+      });
+    const first = await read([noProvider, usage('resp_1')]);
+    expect({ ...first.counts.skipped }).toEqual({ 'unknown-provider': 1 });
+    const resumed = await read([
+      noProvider,
+      settings('Gateway', 'session-c'),
+      usage('resp_1'),
+    ]);
+    expect(
+      resumed.events[0]?.kind === 'model-response' &&
+        resumed.events[0].response.vendor,
+    ).toBe('gateway');
+    const missingModel = await read([
+      meta(),
+      usage('resp_1', { model: undefined }),
+    ]);
+    expect({ ...missingModel.counts.skipped }).toEqual({ 'missing-model': 1 });
+  });
+
+  it('never lets a later header replace a malformed first one, or counts unowned rows in a fork', async () => {
+    const badFirst = JSON.stringify({
+      timestamp: '2026-02-01T10:00:00.000Z',
+      type: 'session_meta',
+      payload: { id: '', forked_from_id: 'session-parent' },
+    });
+    const takeover = await read([
+      badFirst,
+      meta('session-parent'),
+      usage('resp_1', { thread_id: 'session-parent' }),
+    ]);
+    expect(takeover.events).toEqual([]);
+    const fork = JSON.stringify({
+      timestamp: '2026-02-01T10:00:00.000Z',
+      type: 'session_meta',
+      payload: {
+        id: 'session-c',
+        forked_from_id: 'session-parent',
+        model_provider: 'openai',
+      },
+    });
+    const unowned = await read([
+      fork,
+      meta('session-parent'),
+      usage('resp_1', { thread_id: undefined }),
+      complete,
+    ]);
+    expect(unowned.events).toEqual([]);
+    expect({ ...unowned.counts.skipped }).toEqual({
+      'missing-thread': 1,
+      'unattributable-turn': 1,
+    });
   });
 });
