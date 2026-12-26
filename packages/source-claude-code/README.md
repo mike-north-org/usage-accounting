@@ -9,7 +9,7 @@ Reads local Claude Code transcripts (`.jsonl` files) into unpriced activities: t
 | Input, output, cache-read and cache-creation tokens | tokens   |
 | Web search and web fetch requests                   | requests |
 
-The 5-minute and 1-hour cache meters split the cache-creation count; do not add them to it. These are recorded and reported with or without prices. The reader does not measure time yet: turn-duration records in a transcript are skipped as `unsupported-type`.
+The 5-minute and 1-hour cache meters split the cache-creation count; do not add them to it. These are recorded and reported with or without prices. The reader does not measure time: turn-duration records in a transcript are skipped as `unsupported-type`. [`@usage-accounting/source-agent-events`](../source-agent-events) records them.
 
 ## Pricing
 
