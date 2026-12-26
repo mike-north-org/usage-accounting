@@ -328,3 +328,27 @@ it('does not guess a legacy long-context rate', () => {
     expect(cost.reason).toContain('region=example-region');
   }
 });
+
+// pricing.md section 3: the one-hour part costs more, so an unseen split has no known price.
+it('does not assume five-minute cache writes when the split is unknown', () => {
+  const card = cards[0];
+  if (!card) throw new Error('missing card');
+  const activity = {
+    occurredAt: instant('2026-12-19T00:00:00Z'),
+    dimensions: { model: 'claude-opus-5' },
+    measurements: [
+      { meter: names.input, value: Decimal.parse('0') },
+      { meter: names.output, value: Decimal.parse('0') },
+      { meter: names.cacheRead, value: Decimal.parse('0') },
+      { meter: names.cacheWrite, value: Decimal.parse('1000000') },
+    ],
+  };
+  expect(price(activity, card).kind).toBe('priced');
+  for (const meter of [names.cacheWrite5m, names.cacheWrite1h])
+    expect(
+      price(
+        { ...activity, unknownMeasurements: [{ meter, reason: 'not split' }] },
+        card,
+      ).kind,
+    ).toBe('unknown');
+});

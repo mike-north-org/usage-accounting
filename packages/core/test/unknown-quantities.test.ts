@@ -14,10 +14,10 @@ import {
 } from '../src/ids.js';
 import { instant } from '../src/instant.js';
 import { MeterRegistry } from '../src/meters.js';
-import { price, type RateCard } from '../src/pricing/index.js';
+import { derive, price, type RateCard } from '../src/pricing/index.js';
 import { decodeRecord, encodeRecord } from '../src/records.js';
 import type { ActivityFacts, LedgerRecord } from '../src/records.js';
-import type { Totals } from '../src/reporting.js';
+import type { BreakdownBucket, Totals } from '../src/reporting.js';
 import { MemoryIdentityIndex } from '../src/testing/identity-index.js';
 import { MemoryLedger } from '../src/testing/ledger.js';
 import { FixtureDirectory } from './fixture-directory.js';
@@ -153,6 +153,27 @@ describe('core.md 13.3: unknown quantities in reports', () => {
     });
   });
 
+  it('orders unknown meters independently of evidence order', async () => {
+    const { books, source } = await setUp();
+    await source.record({
+      id: activityId('source-a:one'),
+      hints: [],
+      facts: {
+        ...known,
+        measurements: [],
+        unknownMeasurements: [
+          { meter: tokens, reason: 'x' },
+          { meter: seconds, reason: 'x' },
+        ],
+      },
+    });
+    const report = await books.report(await books.cut(), { asOf: now });
+    expect(report.suspense.unknownQuantities).toEqual([
+      { meter: seconds, lines: 1 },
+      { meter: tokens, lines: 1 },
+    ]);
+  });
+
   it('counts each unknown once per level and never changes a sum', async () => {
     await fc.assert(
       fc.asyncProperty(
@@ -205,22 +226,33 @@ describe('core.md 13.3: unknown quantities in reports', () => {
             );
           };
           const posted = lines.filter((l) => l.posted);
-          check(
-            report.suspense,
-            lines.filter((l) => !l.posted),
-          );
-          expect(report.objects).toHaveLength(posted.length ? 2 : 0);
-          for (const object of report.objects) {
-            check(object.rolledUp, posted);
-            for (const bucket of object.breakdown?.[0]?.rolledUp ?? []) {
-              const { value } = bucket;
+          const suspended = lines.filter((l) => !l.posted);
+          const checkBuckets = (
+            buckets: readonly BreakdownBucket[] | undefined,
+            expected: typeof lines,
+          ) => {
+            expect(buckets?.map((b) => b.value)).toEqual(
+              [...new Set(expected.map((l) => l.group))]
+                .sort()
+                .map((value) => ({ kind: 'present', value })),
+            );
+            for (const { value, totals } of buckets ?? [])
               check(
-                bucket.totals,
-                posted.filter(
+                totals,
+                expected.filter(
                   (l) => value.kind === 'present' && l.group === value.value,
                 ),
               );
-            }
+          };
+          check(report.suspense, suspended);
+          checkBuckets(report.suspense.breakdown?.[0]?.buckets, suspended);
+          expect(report.objects).toHaveLength(posted.length ? 2 : 0);
+          for (const object of report.objects) {
+            const direct = object.id === child ? posted : [];
+            check(object.direct, direct);
+            check(object.rolledUp, posted);
+            checkBuckets(object.breakdown?.[0]?.direct, direct);
+            checkBuckets(object.breakdown?.[0]?.rolledUp, posted);
           }
         },
       ),
@@ -267,6 +299,80 @@ describe('pricing.md section 3: unknown quantities', () => {
       { ...only, unpriced: [{ meter: seconds, reason: 'no list price' }] },
     ])
       expect(price(base, constrained)).toMatchObject({ kind: 'unknown' });
+  });
+
+  it('applies a conditional unpriced rule only where it matches', () => {
+    const conditional = {
+      ...card,
+      entries: [rate(tokens)],
+      unpriced: [
+        { meter: seconds, reason: 'no list price', match: { mode: 'fast' } },
+      ],
+    };
+    expect(price(base, conditional).kind).toBe('priced');
+    const fast = { ...base, dimensions: { mode: 'fast' } };
+    expect(price(fast, conditional).kind).toBe('unknown');
+  });
+
+  it('accepts an explicitly undefined list as none', () => {
+    // The types forbid this; untyped callers can still send it.
+    const input = {
+      ...known,
+      unknownMeasurements: undefined,
+    } as unknown as ActivityFacts;
+    expect(price(input, card).kind).toBe('priced');
+  });
+
+  describe('with a subset whose child is unknown', () => {
+    const part = meterId('source-a:part');
+    const subsetCard = (requires?: typeof seconds): RateCard => ({
+      ...card,
+      subsets: [
+        { child: part, parent: tokens, ...(requires ? { requires } : {}) },
+      ],
+    });
+    const unseenPart = (...measured: (typeof tokens)[]) => ({
+      ...known,
+      measurements: measured.map((meter) => ({
+        meter,
+        value: Decimal.parse('5'),
+      })),
+      unknownMeasurements: [{ meter: part, reason: 'not split out' }],
+    });
+
+    it('prices from a measured parent', () => {
+      expect(price(unseenPart(tokens), subsetCard())).toMatchObject({
+        kind: 'priced',
+        amounts: [{ amount: Decimal.parse('10') }],
+      });
+    });
+
+    it('is unknown when the billed parent is not measured', () => {
+      const optionalParent = { ...subsetCard(), required: [seconds] };
+      expect(price(unseenPart(seconds), optionalParent).kind).toBe('unknown');
+    });
+
+    it('is unknown when the required companion is not measured', () => {
+      expect(price(unseenPart(tokens), subsetCard(seconds)).kind).toBe(
+        'unknown',
+      );
+      expect(price(unseenPart(tokens, seconds), subsetCard(seconds)).kind).toBe(
+        'priced',
+      );
+    });
+  });
+
+  it('derives nothing from an unknown source quantity', () => {
+    const conversion = {
+      from: seconds,
+      to: tokens,
+      factor: Decimal.parse('1'),
+    };
+    const derived = derive([], {}, [conversion], meters);
+    expect(derived).toEqual([]);
+    expect(price({ ...base, measurements: derived }, card).kind).toBe(
+      'unknown',
+    );
   });
 
   it('rejects a meter that is both measured and unknown', () => {

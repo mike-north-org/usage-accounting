@@ -1,6 +1,11 @@
 /** List pricing covers the shared vocabulary without dropping measurements. */
 import { expect, it } from 'vitest';
-import { Decimal, instant, MeterRegistry } from '@usage-accounting/core';
+import {
+  Decimal,
+  instant,
+  meterId,
+  MeterRegistry,
+} from '@usage-accounting/core';
 import {
   price as corePrice,
   selectCard,
@@ -701,12 +706,16 @@ it('does not price around an unknown quantity', () => {
     ],
   };
   expect(price(activity).kind).toBe('priced');
-  for (const meter of [names.cacheRead, names.webFetch]) {
+  const unmentioned = meterId('source-a:unmentioned');
+  for (const meter of [names.cacheRead, names.webFetch, unmentioned]) {
     const result = price({
       ...activity,
       unknownMeasurements: [{ meter, reason: 'not logged' }],
     });
     expect(result.kind).toBe('unknown');
-    if (result.kind === 'unknown') expect(result.reason).toContain(meter);
+    if (result.kind === 'unknown') {
+      expect(result.reason).toContain(meter);
+      expect(result.reason).toContain('not logged');
+    }
   }
 });

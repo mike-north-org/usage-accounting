@@ -5,7 +5,7 @@ import {
   instant,
   rateCardId,
 } from '@usage-accounting/core';
-import type { Cost } from '@usage-accounting/core';
+import type { Cost, MeterId } from '@usage-accounting/core';
 import {
   capturePricing,
   price as corePrice,
@@ -272,20 +272,23 @@ export function price(activity: PriceableActivity, selected?: RateCard): Cost {
       kind: 'unknown',
       reason: `${names.reasoning} exceeds ${names.output}`,
     };
-  const unknown = [
-    ...(activity.unknownMeasurements ?? []),
-    ...activity.measurements,
-  ].findLast(
-    ({ meter }) =>
-      !selected.entries.some((entry) => entry.meter === meter) &&
-      !Object.hasOwn(includedIn, meter),
-  );
+  const billed = selected.entries;
+  const outsideCard = ({ meter }: { readonly meter: MeterId }) =>
+    !billed.some((entry) => entry.meter === meter) &&
+    !Object.hasOwn(includedIn, meter);
+  const unknown = activity.measurements.findLast(outsideCard);
   if (unknown)
     return {
       kind: 'unknown',
       reason: `No rate for ${unknown.meter}; model=${activity.dimensions.model ?? 'missing'}`,
     };
   const result = corePrice(activity, selected);
+  const unseen = activity.unknownMeasurements?.find(outsideCard);
+  if (result.kind === 'priced' && unseen)
+    return {
+      kind: 'unknown',
+      reason: `Unknown quantity of ${unseen.meter} (${unseen.reason}); model=${activity.dimensions.model ?? 'missing'}`,
+    };
   return result.kind === 'unknown'
     ? {
         kind: 'unknown',
