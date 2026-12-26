@@ -63,6 +63,7 @@ A composer is the application code that wires the libraries together for your se
 | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | [`@usage-accounting/core`](packages/core)                                     | Books, ledgers, cost objects, reports, and generic pricing (`./pricing`) |
 | [`@usage-accounting/source-claude-code`](packages/source-claude-code)         | Reads local Claude Code transcripts                                      |
+| [`@usage-accounting/source-claude-projects`](packages/source-claude-projects) | Reads usage reports copied from Claude projects, as rounded ranges       |
 | [`@usage-accounting/source-github-actions`](packages/source-github-actions)   | Reads a repository's GitHub Actions jobs                                 |
 | [`@usage-accounting/vocabulary-model-usage`](packages/vocabulary-model-usage) | Shared meter IDs and dimension keys for model usage                      |
 | [`@usage-accounting/vocabulary-ci`](packages/vocabulary-ci)                   | Shared meter IDs and dimension keys for CI                               |
