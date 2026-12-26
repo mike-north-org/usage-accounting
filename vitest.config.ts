@@ -21,6 +21,12 @@ export default defineConfig({
           include: ['packages/agent-events/test/**/*.test.ts'],
         },
       },
+      {
+        test: {
+          name: 'source-agent-events',
+          include: ['packages/source-agent-events/test/**/*.test.ts'],
+        },
+      },
       { test: { name: 'core', include: ['packages/core/test/**/*.test.ts'] } },
       {
         test: {

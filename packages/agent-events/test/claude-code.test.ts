@@ -321,7 +321,7 @@ describe('checkEvent', () => {
         ...event,
         response: {
           ...(event as never as { response: object }).response,
-          complete: false,
+          complete: 'yes',
         },
       },
       'invalid-event',

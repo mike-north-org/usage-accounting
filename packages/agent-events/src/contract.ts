@@ -312,7 +312,10 @@ export function checkEvent(value: unknown): EventCheck {
       !isNativeId(response.vendor) ||
       !isModelName(response.model) ||
       !(response.stopReason === null || isStopReason(response.stopReason)) ||
-      response.complete !== (response.stopReason !== null) ||
+      typeof response.complete !== 'boolean' ||
+      // Claude Code marks completion only with a stop reason.
+      (event.source === 'claude-code' &&
+        response.complete !== (response.stopReason !== null)) ||
       (response.sidechain !== undefined &&
         typeof response.sidechain !== 'boolean') ||
       !isCount(usage.input) ||

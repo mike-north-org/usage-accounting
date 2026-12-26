@@ -37,7 +37,7 @@ Consumers order events by `occurredAt`, then `id`, never by arrival. There is no
 
 One observation of one model response.
 
-- `response`: `{ id, requestId?, vendor, model, stopReason, complete, sidechain? }`. `id` is the vendor's response id and is the grouping key. `complete` is true when the native record carries a stop reason. `sidechain` is true for subagent traffic when the format says so.
+- `response`: `{ id, requestId?, vendor, model, stopReason, complete, sidechain? }`. `id` is the vendor's response id and is the grouping key. `complete` is true when the producer knows the observation is final; for Claude Code, when the record carries a stop reason. `stopReason` is `null` when the format has none. `sidechain` is true for subagent traffic when the format says so.
 - `usage`: non-negative safe integers. `input`, `output`, `cacheRead` and `cacheWrite` are required. `cacheWrite5m`, `cacheWrite1h`, `reasoningOutput`, `webSearchRequests` and `webFetchRequests` are optional. The two cache-lifetime values are subsets of `cacheWrite`, not additions to it.
 
 ### 3.2 `turn-duration`
@@ -66,10 +66,10 @@ _Note._ This is best effort. Accounting never reads `raw`, so nothing in it reac
 
 The consumer `@usage-accounting/source-agent-events` (proposed name) records events through a scoped source handle and follows the reader contract in sources.md section 1: facts converge to the highest-ranked observation, attribution converges when copies agree, and disagreements are counted and named.
 
-- **Model responses.** The activity id is `<source>:<response.id>`, the same id the per-format readers use, so a mixed setup is detected as `unsupported-evidence` skips rather than counted twice. The source id is `agent-events:<source>`. Measurements use the model-usage vocabulary; dimensions are `vendor` and `model`. Hints are `<source>:session`, `<source>:project` (from `cwd`) and `<source>:branch`, at the event time. Observations rank by completeness, then output tokens, then total tokens, then the canonical measurement tuple, then event id, then the event-time-and-dimensions tuple.
-- **Turn durations.** The activity id is `<source>:turn/<turn.id>`, measured in `agent-time:wall-seconds` (unit `seconds`, scale up to 3), with dimension `agent` set to the source. Hints are the same as for model responses.
+- **Model responses.** The activity id is `<source>:<response.id>`, the same id the per-format Claude Code reader uses, so a mixed setup is detected as `unsupported-evidence` skips rather than counted twice. The source id is `agent-events:<source>`. Measurements use the model-usage vocabulary, leaving out a zero cache-write count (it carries no consumption, and some rate cards leave that meter unpriced); dimensions are `vendor` and `model`. Hints are `<source>:session`, `<source>:project` (from `cwd`) and `<source>:branch`, at the event time. Observations rank by completeness, then output tokens, then total tokens, then the canonical measurement tuple, then event id, then the event-time-and-dimensions tuple.
+- **Turn durations.** The activity id is `<source>:turn/<session.id>/<turn.id>`, since a tool's turn ids need not be unique across sessions, measured in `agent-time:wall-seconds` (unit `seconds`, scale up to 3), with dimension `agent` set to the source. Hints are the same as for model responses.
 - Cost is unknown with reason `not priced by source`; funding is unknown. A duration has no rate card, so its cost stays unknown until reports handle unpriced resources (issue 42).
-- Unsafe identifiers, paths and branch names are skipped as `unsafe-identifier`, with the rules the Claude Code reader uses. Invalid events are skipped as `invalid-event`, other schema versions as `unsupported-schema` and unknown kinds as `unsupported-kind`.
+- Events are checked with `checkEvent`, which applies the identifier, path and branch rules the Claude Code reader uses; an id core still refuses is skipped as `unsafe-identifier`. Invalid events are skipped as `invalid-event`, other schema versions as `unsupported-schema` and unknown kinds as `unsupported-kind`.
 
 ## 6. Entry points and disk helper
 
@@ -89,3 +89,14 @@ The package root holds the contract only and loads no Node module. Parsers are s
 - Claude Code subagent records share their parent's session id and set `isSidechain`, so the parser reports `response.sidechain` and never sets `session.parentId`.
 - Unknown fields do not make a record unreadable. Known fields are typed; everything else stays in `raw`.
 - Other record types are `ignored` by type. Records that are not JSON objects, or lack a required field, are `skipped` by reason.
+
+## 8. Codex parser
+
+`createCodexLineParser()` returns a parser for one rollout file, read whole and in order, since rows after the `session_meta` header take their session, working directory, branch and vendor (`model_provider`, default `openai`) from it.
+
+- `token_usage_record` rows give a `model-response` event per `response_id`, with the row's own `model`. These records are final, so `complete` is true and `stopReason` is `null`. Native `input_tokens` is taken to include cached reads and cache writes (provisional: `total_tokens` equals `input_tokens` plus `output_tokens`), so `input` is `input_tokens` minus `cached_input_tokens` minus `cache_write_input_tokens`, and a row where those exceed `input_tokens` is skipped; `cacheRead` is `cached_input_tokens`, `cacheWrite` is `cache_write_input_tokens` (0 when absent), and `reasoningOutput` is `reasoning_output_tokens`, a subset of `output`.
+- `event_msg` rows whose payload type is `task_complete` give a `turn-duration` event from `turn_id` and `duration_ms`. `last_agent_message` is content and never kept.
+- Event ids are `codex:<response_id>/<digest>` and `codex:turn/<turn_id>/<digest>`, with the digest as in section 7.
+- Timestamps with more than millisecond precision are truncated to milliseconds.
+- Rows before a header are skipped as `missing-session`; a second header naming another session, or a usage row naming another session, is skipped as a conflict.
+- The older cumulative `token_count` rows are ignored. Known limit: rollouts that have only those rows give no usage events.
