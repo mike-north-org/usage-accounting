@@ -28,3 +28,5 @@ Read model responses through this package or through a per-format reader, never 
 - Codex responses have different IDs, so **both copies are counted**.
 
 To add agent time to a setup that uses a per-format reader, pass this package only the events whose `kind` is `turn-duration`.
+
+A Codex fork can hold a copy of its parent's turns. If the fork has its own session ID, those turns are counted again.
