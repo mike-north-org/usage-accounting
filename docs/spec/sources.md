@@ -167,7 +167,8 @@ and may change; this section follows the
 in the public Codex source as read on 2026-12-26. Relevant rows are the
 `session_meta` header, with the thread `id`, `session_id`, `cwd`,
 `model_provider` and `git`, and `token_usage_record`, with `thread_id`,
-`session_id`, `response_id`, an optional `model` and the response's `usage`.
+`session_id`, `turn_id`, `response_id`, an optional `model` and the response's
+`usage`; `turn_context` rows carry a `turn_id` and model.
 Older rollouts may be compressed as `.jsonl.zst`. One that is not exactly one
 complete Zstandard frame is an I/O error, raised before anything is recorded.
 
@@ -191,7 +192,10 @@ contradict these relationships are skipped as `invalid-usage`. A rollout
 reports zero cache writes when the provider reports none, so a zero is omitted
 rather than recorded as a measurement.
 
-The `model` dimension is the row's own. The `vendor` dimension is the provider
+The `model` dimension is the row's own when present, even if unusable. When it
+is absent or null, the latest preceding `turn_context` with the same `turn_id`
+supplies it. Without a matching context it is unknown; another turn's model is
+never used. Context rows do not themselves report usage. The `vendor` dimension is the provider
 in effect: the header's `model_provider`, until a `thread_settings_applied`
 event of this thread names another in `model_provider_id`, as resuming on
 another provider does. It may name a gateway rather than the model's vendor.

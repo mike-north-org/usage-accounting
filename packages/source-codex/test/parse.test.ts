@@ -22,6 +22,124 @@ const quantities = (result: ReturnType<typeof recorded>) =>
     result.input.facts.measurements.map((m) => [m.meter, m.value.toString()]),
   );
 
+/** A turn's declared model, independent of any usage row. */
+const context = (turn: unknown, model: unknown) =>
+  JSON.stringify({ type: 'turn_context', payload: { turn_id: turn, model } });
+
+it.each([
+  ['fallback', [context('turn-a', 'model-b')], {}, 'model-b', []],
+  [
+    'null fallback',
+    [context('turn-a', 'model-b')],
+    { model: null },
+    'model-b',
+    [],
+  ],
+  [
+    'own model',
+    [context('turn-a', 'model-b')],
+    { model: 'model-c' },
+    'model-c',
+    [],
+  ],
+  [
+    'unusable own model',
+    [context('turn-a', 'model-b')],
+    { model: 'bad model' },
+    undefined,
+    ['model'],
+  ],
+  ['different turn', [context('turn-b', 'model-b')], {}, undefined, []],
+  [
+    'missing turn',
+    [context('turn-a', 'model-b')],
+    { turn_id: undefined },
+    undefined,
+    [],
+  ],
+  [
+    'model change',
+    [context('turn-a', 'model-b'), context('turn-b', 'model-c')],
+    {},
+    'model-b',
+    [],
+  ],
+  [
+    'later context',
+    [context('turn-a', 'model-b'), context('turn-a', 'model-c')],
+    {},
+    'model-c',
+    [],
+  ],
+  [
+    'unusable context',
+    [context('turn-a', 'bad model')],
+    {},
+    undefined,
+    ['model'],
+  ],
+  [
+    'cleared context',
+    [context('turn-a', 'model-b'), context('turn-a', null)],
+    {},
+    undefined,
+    [],
+  ],
+])('selects the model for %s', (_name, contexts, extra, model, omitted) => {
+  const result = recorded(
+    header(),
+    ...contexts,
+    usage('resp_1', { model: undefined, ...extra }),
+  );
+  expect(result.input.facts.dimensions.model).toBe(model);
+  expect(result.omitted).toEqual(omitted);
+  expect(last(header(), ...contexts)).toEqual({
+    kind: 'skip',
+    reason: 'context-record',
+  });
+});
+
+it('uses matching turn context in a fork holding parent rows', () => {
+  const result = recorded(
+    header({ forked_from_id: 'thread-parent' }),
+    header({ id: 'thread-parent' }),
+    context('parent-turn', 'model-parent'),
+    usage('resp_parent', {
+      thread_id: 'thread-parent',
+      turn_id: 'parent-turn',
+      model: undefined,
+    }),
+    context('turn-a', 'model-child'),
+    usage('resp_1', { model: undefined }),
+  );
+  expect(result.input.facts.dimensions.model).toBe('model-child');
+});
+
+it('uses the new turn model after earlier usage', () => {
+  const result = recorded(
+    header(),
+    context('turn-a', 'model-a'),
+    usage('resp_1', { model: undefined }),
+    context('turn-b', 'model-b'),
+    usage('resp_2', { turn_id: 'turn-b', model: undefined }),
+  );
+  expect(result.input.facts.dimensions.model).toBe('model-b');
+});
+
+it.each([false, true])(
+  'does not borrow a different turn model in a fork (extra context: %s)',
+  (extra) => {
+    const rows = [
+      header({ forked_from_id: 'thread-parent' }),
+      header({ id: 'thread-parent' }),
+      context('parent-turn', 'model-parent'),
+      ...(extra ? [context('other-turn', 'model-other')] : []),
+      usage('resp_1', { turn_id: 'child-turn', model: undefined }),
+    ];
+    expect(recorded(...rows).input.facts.dimensions.model).toBeUndefined();
+  },
+);
+
 it('maps one response to one activity with disjoint input classes', () => {
   const result = recorded(header(), usage('resp_1'));
   expect(result.input.id).toBe('codex:thread-a/resp_1');

@@ -42,6 +42,10 @@ const usage = (responseId: string, extra: Record<string, unknown> = {}) =>
     },
   });
 
+/** A turn's declared model, independent of any usage row. */
+const context = (turn: unknown, model: unknown) =>
+  JSON.stringify({ type: 'turn_context', payload: { turn_id: turn, model } });
+
 const complete = JSON.stringify({
   timestamp: '2026-02-01T10:01:00.000Z',
   type: 'event_msg',
@@ -66,6 +70,168 @@ async function read(lines: string[]) {
 }
 
 describe('createCodexLineParser', () => {
+  it.each([
+    ['fallback', [context('turn-1', 'model-b')], {}, 'model-b', undefined],
+    [
+      'null fallback',
+      [context('turn-1', 'model-b')],
+      { model: null },
+      'model-b',
+      undefined,
+    ],
+    [
+      'own model',
+      [context('turn-1', 'model-b')],
+      { model: 'model-c' },
+      'model-c',
+      undefined,
+    ],
+    [
+      'unusable own model',
+      [context('turn-1', 'model-b')],
+      { model: 'bad model' },
+      undefined,
+      'unsafe-identifier',
+    ],
+    [
+      'different turn',
+      [context('turn-2', 'model-b')],
+      {},
+      undefined,
+      'missing-model',
+    ],
+    [
+      'missing turn',
+      [context('turn-1', 'model-b')],
+      { turn_id: undefined },
+      undefined,
+      'missing-model',
+    ],
+    [
+      'model change',
+      [context('turn-1', 'model-b'), context('turn-2', 'model-c')],
+      {},
+      'model-b',
+      undefined,
+    ],
+    [
+      'later context',
+      [context('turn-1', 'model-b'), context('turn-1', 'model-c')],
+      {},
+      'model-c',
+      undefined,
+    ],
+    [
+      'unusable context',
+      [context('turn-1', 'bad model')],
+      {},
+      undefined,
+      'unsafe-identifier',
+    ],
+    [
+      'cleared context',
+      [context('turn-1', 'model-b'), context('turn-1', null)],
+      {},
+      undefined,
+      'missing-model',
+    ],
+  ])(
+    'selects the model for %s',
+    async (_name, contexts, extra, model, reason) => {
+      const { events, counts } = await read([
+        meta(),
+        ...contexts,
+        usage('resp_1', { model: undefined, ...extra }),
+      ]);
+      expect(
+        events.map(
+          (event) => event.kind === 'model-response' && event.response.model,
+        ),
+      ).toEqual(model ? [model] : []);
+      expect({ ...counts.skipped }).toEqual(reason ? { [reason]: 1 } : {});
+      expect(counts.ignored.turn_context).toBe(contexts.length);
+    },
+  );
+
+  it('uses matching turn context in a fork holding parent rows', async () => {
+    const fork = JSON.stringify({
+      type: 'session_meta',
+      payload: {
+        id: 'session-c',
+        forked_from_id: 'session-parent',
+        model_provider: 'openai',
+      },
+    });
+    const { events, counts } = await read([
+      fork,
+      meta('session-parent'),
+      context('parent-turn', 'model-parent'),
+      usage('resp_parent', {
+        thread_id: 'session-parent',
+        turn_id: 'parent-turn',
+        model: undefined,
+      }),
+      context('turn-1', 'model-child'),
+      usage('resp_1', { model: undefined }),
+    ]);
+    expect(
+      events.map(
+        (event) => event.kind === 'model-response' && event.response.model,
+      ),
+    ).toEqual(['model-child']);
+    expect({ ...counts.skipped }).toEqual({ 'inherited-record': 1 });
+  });
+  it('uses the new turn model after earlier usage', async () => {
+    const { events } = await read([
+      meta(),
+      context('turn-1', 'model-a'),
+      usage('resp_1', { model: undefined }),
+      context('turn-2', 'model-b'),
+      usage('resp_2', { turn_id: 'turn-2', model: undefined }),
+    ]);
+    expect(
+      events.map(
+        (event) => event.kind === 'model-response' && event.response.model,
+      ),
+    ).toEqual(['model-a', 'model-b']);
+  });
+
+  it.each([false, true])(
+    'does not borrow a different turn model in a fork (extra context: %s)',
+    async (extra) => {
+      const fork = JSON.stringify({
+        type: 'session_meta',
+        payload: {
+          id: 'session-c',
+          forked_from_id: 'session-parent',
+          model_provider: 'openai',
+        },
+      });
+      const { events, counts } = await read([
+        fork,
+        meta('session-parent'),
+        context('parent-turn', 'model-parent'),
+        ...(extra ? [context('other-turn', 'model-other')] : []),
+        usage('resp_1', { turn_id: 'child-turn', model: undefined }),
+      ]);
+      expect(events).toEqual([]);
+      expect({ ...counts.skipped }).toEqual({ 'missing-model': 1 });
+    },
+  );
+
+  it('uses pre-header turn context without reporting it as an event', async () => {
+    const { events, counts } = await read([
+      context('turn-1', 'model-a'),
+      meta(),
+      usage('resp_1', { model: undefined }),
+    ]);
+    expect(
+      events.map(
+        (event) => event.kind === 'model-response' && event.response.model,
+      ),
+    ).toEqual(['model-a']);
+    expect(counts.ignored.turn_context).toBe(1);
+  });
   it('reads per-response usage and turn time after the header', async () => {
     const { events, counts } = await read([
       meta(),
