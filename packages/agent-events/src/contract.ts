@@ -313,6 +313,9 @@ export function checkEvent(value: unknown): EventCheck {
       !isModelName(response.model) ||
       !(response.stopReason === null || isStopReason(response.stopReason)) ||
       typeof response.complete !== 'boolean' ||
+      // Claude Code marks completion only with a stop reason.
+      (event.source === 'claude-code' &&
+        response.complete !== (response.stopReason !== null)) ||
       (response.sidechain !== undefined &&
         typeof response.sidechain !== 'boolean') ||
       !isCount(usage.input) ||

@@ -192,7 +192,8 @@ function prepare(event: AgentEvent): Prepared {
     id = activityId(`${event.source}:${response.id}`);
     measurements = usageMeters.flatMap(([field, meter]) => {
       const value = usage[field];
-      return value === undefined
+      // A zero cache write carries no consumption, and some cards leave the meter unpriced.
+      return value === undefined || (field === 'cacheWrite' && value === 0)
         ? []
         : [{ meter, value: Decimal.parse(String(value)) }];
     });
@@ -204,7 +205,8 @@ function prepare(event: AgentEvent): Prepared {
     primary = BigInt(usage.output);
   } else {
     const { turn } = event;
-    id = activityId(`${event.source}:turn/${turn.id}`);
+    // Scoped by session: a tool's turn ids need not be unique across sessions.
+    id = activityId(`${event.source}:turn/${event.session.id}/${turn.id}`);
     measurements = [
       { meter: agentTime.names.wallSeconds, value: seconds(turn.durationMs) },
     ];

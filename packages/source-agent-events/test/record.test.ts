@@ -130,7 +130,9 @@ describe('recordEvents', () => {
         'agent-time:wall-seconds': '61.25',
       },
     });
-    const turn = await source.line(activityId('claude-code:turn/turn-1'));
+    const turn = await source.line(
+      activityId('claude-code:turn/session-1/turn-1'),
+    );
     expect(turn?.facts.dimensions).toEqual({ agent: 'claude-code' });
     const message = await source.line(activityId('claude-code:m1'));
     expect(message?.facts.dimensions).toEqual({
@@ -310,7 +312,6 @@ describe('recordEvents', () => {
         'model-usage:input-tokens': '30',
         'model-usage:output-tokens': '9',
         'model-usage:cache-read-input-tokens': '20',
-        'model-usage:cache-creation-input-tokens': '0',
         'model-usage:reasoning-output-tokens': '4',
         'agent-time:wall-seconds': '8.001',
       },

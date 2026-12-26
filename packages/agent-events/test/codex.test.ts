@@ -88,7 +88,7 @@ describe('createCodexLineParser', () => {
         complete: true,
       },
       usage: {
-        input: 40,
+        input: 35,
         cacheRead: 60,
         cacheWrite: 5,
         output: 30,

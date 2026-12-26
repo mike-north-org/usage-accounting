@@ -121,7 +121,10 @@ export function createCodexLineParser(): LineParser {
       if (!counts.every(isCount) || !isCount(write))
         return skipped('invalid-usage');
       const [input, cached, output, reasoning] = counts;
-      if ((cached ?? 0) > (input ?? 0) || (reasoning ?? 0) > (output ?? 0))
+      if (
+        (cached ?? 0) + write > (input ?? 0) ||
+        (reasoning ?? 0) > (output ?? 0)
+      )
         return skipped('invalid-usage');
       if (!isNativeId(payload.response_id) || !isModelName(payload.model))
         return skipped('unsafe-identifier');
@@ -139,8 +142,10 @@ export function createCodexLineParser(): LineParser {
           complete: true,
         },
         usage: {
-          // Native input includes cached input; the contract's classes are disjoint.
-          input: (input ?? 0) - (cached ?? 0),
+          // Provisional: native input is taken to include cached reads and cache
+          // writes (total_tokens = input_tokens + output_tokens); the contract's
+          // classes are disjoint.
+          input: (input ?? 0) - (cached ?? 0) - write,
           output: output ?? 0,
           cacheRead: cached ?? 0,
           cacheWrite: write,
