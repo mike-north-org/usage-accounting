@@ -51,27 +51,55 @@ const ordinaryUsage: Readonly<Record<string, readonly unknown[]>> = {
   speed: ['standard'],
   inference_geo: ['global', 'not_available', ''],
 };
-/** Steps of one request that only restate its totals; other kinds may cost extra. */
+const countFields: readonly string[] = [
+  'input_tokens',
+  'output_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+];
+/**
+ * Steps of one request that provably add nothing to its totals. Anything else
+ * a step says must match the request's own usage, which is read separately.
+ */
 function restatesTotals(
   steps: unknown,
   totals: Record<string, unknown>,
 ): boolean {
   if (!Array.isArray(steps)) return false;
-  const items = steps as (Record<string, unknown> | null)[];
+  const sums = new Map(countFields.map((key) => [key, 0]));
+  for (const step of steps as unknown[]) {
+    if (!step || typeof step !== 'object' || Array.isArray(step)) return false;
+    const fields = step as Record<string, unknown>;
+    if (fields.type !== 'message') return false;
+    for (const key of countFields) {
+      const count = fields[key];
+      if (
+        typeof count !== 'number' ||
+        !Number.isSafeInteger(count) ||
+        count < 0
+      )
+        return false;
+      sums.set(key, (sums.get(key) ?? 0) + count);
+    }
+    for (const [key, value] of Object.entries(fields)) {
+      if (key === 'type' || countFields.includes(key)) continue;
+      if (value === null || value === 0) continue;
+      if (!Object.hasOwn(totals, key) || !sameJson(value, totals[key]))
+        return false;
+    }
+  }
   return (
-    items.length === 0 ||
-    (items.every((item) => item?.type === 'message') &&
-      [
-        'input_tokens',
-        'output_tokens',
-        'cache_read_input_tokens',
-        'cache_creation_input_tokens',
-      ].every(
-        (key) =>
-          items.reduce((sum, item) => sum + Number(item?.[key] ?? 0), 0) ===
-          totals[key],
-      ))
+    steps.length === 0 ||
+    countFields.every((key) => sums.get(key) === totals[key])
   );
+}
+/** Equal as written; values too deep to compare are not. */
+function sameJson(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 /** Absent, zero and standard values, and restatements of measured counts. */
 function isOrdinaryUsage(

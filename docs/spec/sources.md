@@ -148,8 +148,9 @@ carry local metadata and skipping their records would lose usage. Usage fields
 that no meter covers are different, since they can change a charge: the record is
 kept and the field is counted by name in `unreadUsage`, unless its value is null,
 zero or the standard one (`service_tier`, `speed`, `inference_geo`) or it only restates
-measured counts (`output_tokens_details`, and `iterations` whose steps are all
-messages adding up to the totals). Both tallies count every copy read.
+measured counts (`output_tokens_details`, and `iterations` whose steps are all messages, add up to
+the totals and say nothing else that differs from them). A field name that is not
+a plain token is reported as `other`. Both tallies count every copy read.
 Emitted identifiers are bounded ASCII identifier strings; project paths and
 branch names also pass restricted path and ref syntax. A project or
 branch that does not is omitted and counted by name in `omitted`; a blank one is

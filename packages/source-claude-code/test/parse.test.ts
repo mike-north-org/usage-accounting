@@ -275,6 +275,17 @@ it.each([
   [{ iterations: [step({ type: 'message' })] }, []],
   [{ iterations: [step({ type: 'compaction' })] }, ['iterations']],
   [
+    { iterations: [step({ type: 'message', future_tokens: 5 })] },
+    ['iterations'],
+  ],
+  [{ iterations: [step({ type: 'message', speed: 'fast' })] }, ['iterations']],
+  [
+    {
+      iterations: [step({ type: 'message', output_tokens: { valueOf: null } })],
+    },
+    ['iterations'],
+  ],
+  [
     { iterations: [step({ type: 'message', output_tokens: 9 })] },
     ['iterations'],
   ],
