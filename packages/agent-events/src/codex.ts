@@ -43,25 +43,32 @@ function withId(event: UnidentifiedEvent, local: string): AgentEvent {
 
 /** Session facts from the rollout header that later rows need. */
 interface Header {
+  readonly thread: string;
+  readonly forked: boolean;
   readonly session: SessionRef;
-  readonly vendor: string;
 }
 
 function header(payload: Record<string, unknown>): Header | string {
+  const thread = payload.id;
   const id = payload.session_id ?? payload.id;
-  if (!isNativeId(id)) return 'missing-session';
+  if (!isNativeId(thread) || !isNativeId(id)) return 'missing-session';
   const git = asObject(payload.git);
   const cwd = isProjectPath(payload.cwd) ? payload.cwd : undefined;
   const branch = isBranchName(git?.branch) ? git.branch : undefined;
-  const provider = payload.model_provider;
   return {
+    thread,
+    forked: typeof payload.forked_from_id === 'string',
     session: {
       id,
       ...(cwd === undefined ? {} : { cwd }),
       ...(branch === undefined ? {} : { branch }),
     },
-    vendor: isNativeId(provider) ? provider.toLowerCase() : 'openai',
   };
+}
+
+/** A provider id, lowercased; anything else is unknown. */
+function providerOf(value: unknown): string | undefined {
+  return isNativeId(value) ? value.toLowerCase() : undefined;
 }
 
 /**
@@ -71,6 +78,8 @@ function header(payload: Record<string, unknown>): Header | string {
  */
 export function createCodexLineParser(): LineParser {
   let current: Header | undefined;
+  // Undefined until a header or settings row names it; null once it is ambiguous.
+  let provider: string | undefined | null;
   return (line) => {
     if (line.trim() === '') return { kind: 'ignored', reason: 'blank' };
     let value: unknown;
@@ -84,12 +93,31 @@ export function createCodexLineParser(): LineParser {
     const payload = asObject(row.payload);
     if (row.type === 'session_meta') {
       if (!payload) return skipped('invalid-header');
+      // The first header is the file's own; a fork then repeats its parent's.
+      if (current) return { kind: 'ignored', reason: 'inherited-header' };
       const parsed = header(payload);
       if (typeof parsed === 'string') return skipped(parsed);
-      if (current && current.session.id !== parsed.session.id)
-        return skipped('conflicting-header');
       current = parsed;
+      provider = providerOf(payload.model_provider);
       return { kind: 'ignored', reason: 'session_meta' };
+    }
+    if (
+      current &&
+      payload &&
+      (row.type === 'thread_settings_applied' ||
+        payload.type === 'thread_settings_applied')
+    ) {
+      // Resuming can change the provider. Rows that do not name their thread
+      // are the file's own only when it is not a fork.
+      const owner = payload.thread_id;
+      const named = providerOf(
+        asObject(payload.thread_settings)?.model_provider_id ??
+          payload.model_provider_id,
+      );
+      if (owner === current.thread || (owner === undefined && !current.forked))
+        provider = named;
+      else if (owner === undefined && named !== provider) provider = null;
+      return { kind: 'ignored', reason: 'thread_settings_applied' };
     }
     const isUsage = row.type === 'token_usage_record';
     const isComplete =
@@ -107,9 +135,15 @@ export function createCodexLineParser(): LineParser {
     if (!occurredAt) return skipped('invalid-timestamp');
     if (!current) return skipped('missing-session');
     if (isUsage) {
-      const rowSession = payload.session_id;
-      if (rowSession !== undefined && rowSession !== current.session.id)
-        return skipped('conflicting-session');
+      // A fork holds its parent's usage rows; only the file's own thread counts.
+      if (
+        payload.thread_id !== undefined &&
+        payload.thread_id !== current.thread
+      )
+        return skipped('inherited-record');
+      if (payload.model === undefined || payload.model === null)
+        return skipped('missing-model');
+      if (typeof provider !== 'string') return skipped('unknown-provider');
       const usage = asObject(payload.usage);
       const counts = [
         'input_tokens',
@@ -136,7 +170,7 @@ export function createCodexLineParser(): LineParser {
         session: current.session,
         response: {
           id: payload.response_id,
-          vendor: current.vendor,
+          vendor: provider,
           model: payload.model,
           stopReason: null,
           complete: true,
