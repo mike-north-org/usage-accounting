@@ -36,6 +36,9 @@ const usageFields = [
   'reasoning_output_tokens',
 ] as const;
 
+/** A provider the rollout names without saying for which thread; no usable label. */
+const ambiguous = Symbol('ambiguous provider');
+
 const skip = (reason: string): ParseResult => ({ kind: 'skip', reason });
 
 function object(value: unknown): Row | undefined {
@@ -297,7 +300,8 @@ export function createRolloutParser(): (line: string) => ParseResult {
       const settings = object(payload.thread_settings);
       if (owner === header.thread || (owner === undefined && !header.forked))
         provider = settings?.model_provider_id;
-      else if (owner === undefined) provider = undefined;
+      else if (owner === undefined && settings?.model_provider_id !== provider)
+        provider = ambiguous;
       return skip('context-record');
     }
     return skip('unsupported-type');

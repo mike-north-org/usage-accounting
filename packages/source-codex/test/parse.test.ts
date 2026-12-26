@@ -143,6 +143,17 @@ it.each([
   ).toBe(vendor);
 });
 
+it('counts a vendor left out because a fork’s settings are unowned', () => {
+  const fork = header({ forked_from_id: 'thread-parent' });
+  expect(recorded(fork, settings('vendor-b'), usage('resp_1')).omitted).toEqual(
+    ['vendor'],
+  );
+  // Settings that name the provider already in effect leave no doubt.
+  const same = recorded(fork, settings('vendor-a'), usage('resp_1'));
+  expect(same.omitted).toEqual([]);
+  expect(same.input.facts.dimensions.vendor).toBe('vendor-a');
+});
+
 it.each(['resp_abc+/=', `resp_${'a'.repeat(600)}`])(
   'accepts an opaque gateway response ID',
   (id) => {

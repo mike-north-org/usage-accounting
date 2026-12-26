@@ -184,8 +184,9 @@ The `model` dimension is the row's own. The `vendor` dimension is the provider
 in effect: the header's `model_provider`, until a `thread_settings_applied`
 event of this thread names another in `model_provider_id`, as resuming on
 another provider does. It may name a gateway rather than the model's vendor.
-In a fork, an older event without a `thread_id` may be the parent's, so the
-vendor is unknown from there until an event of this thread names it.
+In a fork, an older event without a `thread_id` may be the parent's. If it names
+another provider, the vendor is omitted from there until an event of this thread
+names one.
 Either is omitted, never guessed, when the rollout does not supply a usable
 value. Usage without them is still recorded.
 
