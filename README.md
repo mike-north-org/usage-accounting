@@ -2,6 +2,8 @@
 
 TypeScript libraries that observe metered usage and keep the books for it: what was consumed, against which meter, by which cost object, from which source of funding, and what it cost.
 
+The books count any resource: tokens, time, requests. Money is an optional view on top. Without a rate card you still get every quantity per task, per meter and per dimension.
+
 The goal of the first usable version (v0.1) is the total cost of each piece of development work: coding-agent usage and CI jobs, priced at list price, per task.
 
 ## What the libraries do, and what they do not
