@@ -181,6 +181,57 @@ describe('createCodexLineParser', () => {
     ).toEqual(['model-child']);
     expect({ ...counts.skipped }).toEqual({ 'inherited-record': 1 });
   });
+  it('uses the new turn model after earlier usage', async () => {
+    const { events } = await read([
+      meta(),
+      context('turn-1', 'model-a'),
+      usage('resp_1', { model: undefined }),
+      context('turn-2', 'model-b'),
+      usage('resp_2', { turn_id: 'turn-2', model: undefined }),
+    ]);
+    expect(
+      events.map(
+        (event) => event.kind === 'model-response' && event.response.model,
+      ),
+    ).toEqual(['model-a', 'model-b']);
+  });
+
+  it.each([false, true])(
+    'does not borrow a different turn model in a fork (extra context: %s)',
+    async (extra) => {
+      const fork = JSON.stringify({
+        type: 'session_meta',
+        payload: {
+          id: 'session-c',
+          forked_from_id: 'session-parent',
+          model_provider: 'openai',
+        },
+      });
+      const { events, counts } = await read([
+        fork,
+        meta('session-parent'),
+        context('parent-turn', 'model-parent'),
+        ...(extra ? [context('other-turn', 'model-other')] : []),
+        usage('resp_1', { turn_id: 'child-turn', model: undefined }),
+      ]);
+      expect(events).toEqual([]);
+      expect({ ...counts.skipped }).toEqual({ 'missing-model': 1 });
+    },
+  );
+
+  it('uses pre-header turn context without reporting it as an event', async () => {
+    const { events, counts } = await read([
+      context('turn-1', 'model-a'),
+      meta(),
+      usage('resp_1', { model: undefined }),
+    ]);
+    expect(
+      events.map(
+        (event) => event.kind === 'model-response' && event.response.model,
+      ),
+    ).toEqual(['model-a']);
+    expect(counts.ignored.turn_context).toBe(1);
+  });
   it('reads per-response usage and turn time after the header', async () => {
     const { events, counts } = await read([
       meta(),

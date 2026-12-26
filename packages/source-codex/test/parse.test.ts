@@ -115,6 +115,31 @@ it('uses matching turn context in a fork holding parent rows', () => {
   expect(result.input.facts.dimensions.model).toBe('model-child');
 });
 
+it('uses the new turn model after earlier usage', () => {
+  const result = recorded(
+    header(),
+    context('turn-a', 'model-a'),
+    usage('resp_1', { model: undefined }),
+    context('turn-b', 'model-b'),
+    usage('resp_2', { turn_id: 'turn-b', model: undefined }),
+  );
+  expect(result.input.facts.dimensions.model).toBe('model-b');
+});
+
+it.each([false, true])(
+  'does not borrow a different turn model in a fork (extra context: %s)',
+  (extra) => {
+    const rows = [
+      header({ forked_from_id: 'thread-parent' }),
+      header({ id: 'thread-parent' }),
+      context('parent-turn', 'model-parent'),
+      ...(extra ? [context('other-turn', 'model-other')] : []),
+      usage('resp_1', { turn_id: 'child-turn', model: undefined }),
+    ];
+    expect(recorded(...rows).input.facts.dimensions.model).toBeUndefined();
+  },
+);
+
 it('maps one response to one activity with disjoint input classes', () => {
   const result = recorded(header(), usage('resp_1'));
   expect(result.input.id).toBe('codex:thread-a/resp_1');
