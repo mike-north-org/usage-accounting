@@ -1,6 +1,6 @@
 /** Every command in the README quickstart is either run here or run by CI. */
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 
@@ -37,7 +37,8 @@ it('documents exactly the commands that are exercised', () => {
     'corepack enable',
     'pnpm install',
     'pnpm build',
-    'node examples/minimal-composer/compose.ts --task login=feature/login examples/minimal-composer/sample/transcript.jsonl',
+    'cp examples/total-cost/config.json examples/total-cost/quickstart.json',
+    'node examples/total-cost/compose.ts examples/total-cost/quickstart.json',
   ]);
 });
 
@@ -53,10 +54,21 @@ const report = (repeated: number, unsupported = 1) =>
 it('prints the report shown in the README from the sample transcript', () => {
   const command = quickstartCommands().find((line) => line.startsWith('node '));
   if (!command) throw new Error('README has no node command');
-  const output = run(command);
-  expect(output).toBe(report(1));
-  const readme = readFileSync(join(root, 'README.md'), 'utf8');
-  expect(readme).toContain('```text\n' + output + '```');
+  const copy = join(root, 'examples/total-cost/quickstart.json');
+  try {
+    const copyCommand = quickstartCommands().find((line) =>
+      line.startsWith('cp '),
+    );
+    if (!copyCommand) throw new Error('README has no copy command');
+    const [program, ...args] = copyCommand.split(/\s+/);
+    if (!program) throw new Error('README has an empty copy command');
+    execFileSync(program, args, { cwd: root });
+    const output = run(command);
+    const readme = readFileSync(join(root, 'README.md'), 'utf8');
+    expect(readme).toContain('```text\n' + output + '```');
+  } finally {
+    rmSync(copy, { force: true });
+  }
 });
 
 it('counts a message once when it appears in another file or is read again', () => {
