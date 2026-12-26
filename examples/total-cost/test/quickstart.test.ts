@@ -308,3 +308,32 @@ it('discovers nested transcript roots and attributes pull requests', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('prints a readable report without folding unknown cost or suspense', () => {
+  const text = execFileSync('node', ['examples/total-cost/compose.ts'], {
+    cwd: root,
+    encoding: 'utf8',
+  });
+  const rows = text.split('\n').map((line) => line.trim().split(/\s{2,}/));
+  expect(rows).toContainEqual([
+    'task-a',
+    '3 lines',
+    '0.01 USD list',
+    '2 unknown cost',
+  ]);
+  expect(rows).toContainEqual(['planning', '1 line', '0.01 USD list']);
+  expect(rows).toContainEqual([
+    'execution',
+    '2 lines',
+    'no known cost',
+    '2 unknown cost',
+  ]);
+  expect(rows).toContainEqual([
+    'suspense (matched no task)',
+    '1 line',
+    'no known cost',
+    '1 unknown cost',
+  ]);
+  expect(text).toContain('age: 1 a week or more; oldest 2026-12-20');
+  expect(rows).toContainEqual(['read claude-code', '3 recorded', '0 repeated']);
+});

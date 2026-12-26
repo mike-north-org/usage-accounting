@@ -192,6 +192,7 @@ function sink(name: string, sourceName: string) {
 /** One entry per reader keeps its registration and replay together. */
 const sourceWiring = [
   {
+    name: 'claude-code',
     register: transcripts.registerMeters,
     read: async () => {
       const result = [];
@@ -210,6 +211,7 @@ const sourceWiring = [
     },
   },
   {
+    name: 'github-actions',
     register: jobs.registerMeters,
     read: async () => {
       const observations: unknown = JSON.parse(
@@ -287,7 +289,8 @@ const sourceWiring = [
 for (const source of sourceWiring) source.register(meters);
 for (const meter of github.meters) meters.register(meter);
 const reads = [];
-for (const source of sourceWiring) reads.push(await source.read());
+for (const source of sourceWiring)
+  reads.push({ source: source.name, ...(await source.read()) });
 const breakdownKeys = ['model', 'tool', 'runner-vendor', 'runner-class'];
 const cut = await books.cut();
 const lines = await books.lines(cut);
@@ -408,4 +411,94 @@ const result = {
   },
   reads,
 };
-console.log(JSON.stringify(result, null, args.includes('--json') ? 0 : 2));
+
+type Totals = ReturnType<typeof totals>;
+/** Counts agree with their noun so small reports read naturally. */
+const count = (n: number, noun: string) =>
+  `${String(n)} ${noun}${n === 1 ? '' : 's'}`;
+/** An absent amount is stated as such; it is never shown as zero money. */
+const amounts = (money: Totals['money']) =>
+  money.length
+    ? money.map((m) => `${m.formatted} ${m.currency} ${m.basis}`).join(' + ')
+    : 'no known cost';
+/** One aligned row; unknown cost appears whenever any line lacks a price. */
+const row = (depth: number, label: string, value: Totals) =>
+  [
+    `${' '.repeat(depth * 2)}${label}`.padEnd(34),
+    count(value.lines, 'line').padStart(9),
+    value.lines ? amounts(value.money) : '-',
+    ...(value.unknownCost ? [`${String(value.unknownCost)} unknown cost`] : []),
+  ].join('  ');
+/** Non-zero reader counts, since a skip means the totals may be incomplete. */
+function readRow(read: (typeof result.reads)[number]): string {
+  const parts = 'files' in read ? read.files : [read];
+  const sum = (pick: (part: (typeof parts)[number]) => number) =>
+    parts.reduce((total, part) => total + pick(part), 0);
+  const skipped = new Map<string, number>();
+  for (const counts of new Set([read.skipped, ...parts.map((p) => p.skipped)]))
+    for (const [reason, n] of Object.entries(counts))
+      if (n) skipped.set(reason, (skipped.get(reason) ?? 0) + n);
+  const conflicts = sum((part) => part.conflictingHints);
+  return [
+    `read ${read.source}`.padEnd(34),
+    `${String(sum((part) => part.recorded))} recorded`,
+    `${String(sum((part) => part.superseded))} repeated`,
+    ...(conflicts ? [`${String(conflicts)} conflicting hints`] : []),
+    ...(skipped.size
+      ? [
+          `skipped: ${[...skipped]
+            .map(([reason, n]) => `${reason} ${String(n)}`)
+            .join(', ')}`,
+        ]
+      : []),
+  ].join('  ');
+}
+/** The same result as `--json`, laid out for a terminal. */
+function render(): string {
+  const out: string[] = [];
+  for (const task of result.tasks) {
+    out.push(row(0, task.id, task.total));
+    out.push(row(1, 'planning', task.planning));
+    out.push(row(1, 'execution', task.execution));
+    for (const { key, buckets } of task.breakdown) {
+      const present = buckets.filter((b) => b.value.kind === 'present');
+      if (!present.length) continue;
+      out.push(`  by ${key}`);
+      for (const { value, ...bucket } of buckets)
+        out.push(
+          row(
+            2,
+            value.kind === 'present' ? value.value : `(${key} n/a)`,
+            bucket,
+          ),
+        );
+    }
+    if (task.toolComponents.some((part) => part.name !== 'non-tool')) {
+      out.push('  known cost by tool');
+      for (const part of task.toolComponents)
+        out.push(
+          `${`    ${part.name}`.padEnd(34)}  ${''.padStart(9)}  ${part.formatted} ${part.currency} ${part.basis}`,
+        );
+    }
+    out.push('');
+  }
+  if (result.suspense.lines) {
+    const { ages, oldestOccurredAt } = result.suspense;
+    out.push(row(0, 'suspense (matched no task)', result.suspense));
+    const buckets = [
+      ['under an hour', ages.underHour],
+      ['under a day', ages.underDay],
+      ['under a week', ages.underWeek],
+      ['a week or more', ages.older],
+    ] as const;
+    out.push(
+      `  age: ${buckets
+        .filter(([, n]) => n)
+        .map(([label, n]) => `${String(n)} ${label}`)
+        .join(', ')}; oldest ${oldestOccurredAt ?? 'unknown'}`,
+    );
+  }
+  for (const read of result.reads) out.push(readRow(read));
+  return out.join('\n');
+}
+console.log(args.includes('--json') ? JSON.stringify(result) : render());
