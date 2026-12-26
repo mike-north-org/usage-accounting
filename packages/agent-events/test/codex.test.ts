@@ -199,4 +199,38 @@ describe('createCodexLineParser', () => {
     ]);
     expect({ ...missingModel.counts.skipped }).toEqual({ 'missing-model': 1 });
   });
+
+  it('never lets a later header replace a malformed first one, or counts unowned rows in a fork', async () => {
+    const badFirst = JSON.stringify({
+      timestamp: '2026-02-01T10:00:00.000Z',
+      type: 'session_meta',
+      payload: { id: '', forked_from_id: 'session-parent' },
+    });
+    const takeover = await read([
+      badFirst,
+      meta('session-parent'),
+      usage('resp_1', { thread_id: 'session-parent' }),
+    ]);
+    expect(takeover.events).toEqual([]);
+    const fork = JSON.stringify({
+      timestamp: '2026-02-01T10:00:00.000Z',
+      type: 'session_meta',
+      payload: {
+        id: 'session-c',
+        forked_from_id: 'session-parent',
+        model_provider: 'openai',
+      },
+    });
+    const unowned = await read([
+      fork,
+      meta('session-parent'),
+      usage('resp_1', { thread_id: undefined }),
+      complete,
+    ]);
+    expect(unowned.events).toEqual([]);
+    expect({ ...unowned.counts.skipped }).toEqual({
+      'missing-thread': 1,
+      'unattributable-turn': 1,
+    });
+  });
 });

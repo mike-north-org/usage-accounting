@@ -98,6 +98,7 @@ The package root holds the contract only and loads no Node module. Parsers are s
 - `event_msg` rows whose payload type is `task_complete` give a `turn-duration` event from `turn_id` and `duration_ms`. `last_agent_message` is content and never kept.
 - Event ids are `codex:<response_id>/<digest>` and `codex:turn/<turn_id>/<digest>`, with the digest as in section 7.
 - Timestamps with more than millisecond precision are truncated to milliseconds.
-- Rows before a header are skipped as `missing-session`. A fork's file repeats its parent's header and rows: later headers are ignored, and usage rows whose `thread_id` is not the first header's `id` are skipped as `inherited-record`. A usage row without `model` is skipped as `missing-model`.
+- Rows before a header are skipped as `missing-session`. The first header is the file's own even when malformed (then rows are skipped as `missing-session`). A fork's file repeats its parent's header and rows: later headers are ignored, usage rows whose `thread_id` is not the first header's `id` are skipped as `inherited-record`, and usage rows without `thread_id` as `missing-thread`. A usage row without `model` is skipped as `missing-model`. A settings row that names no provider keeps the known one.
+- `task_complete` rows name no thread, so in a fork they are skipped as `unattributable-turn` (a known limit: a fork's own turn time is not reported).
 - Known limits: response ids longer than 128 characters are skipped; usage that appears only in `token_count` growth is not reported; compressed rollouts are not read. The per-format Codex reader handles these.
 - The older cumulative `token_count` rows are ignored. Known limit: rollouts that have only those rows give no usage events.
