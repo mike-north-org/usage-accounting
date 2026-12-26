@@ -27,6 +27,11 @@ interface RateCard {
     disjointGroup?: string;
     requires?: MeterId;
   }[]; // child quantity cannot exceed parent
+  unpriced?: readonly {
+    meter: MeterId;
+    reason: string;
+    match?: Readonly<Record<string, string>>;
+  }[]; // known unsupported measurements
 }
 
 interface RateEntry {
@@ -49,6 +54,8 @@ interface RateEntry {
 `price({ measurements, dimensions, occurredAt }, card)` returns a `Cost` (core.md 5.1):
 
 - The card **bills** the meters that appear in at least one of its entries. Measurements of other meters are ignored (a card that bills billable minutes ignores wall minutes).
+- If a measurement appears in `unpriced` and its optional dimensional match applies, the result is unknown and names that meter and its reason. An unconditional unpriced meter cannot also have a rate entry; a conditional unpriced rule takes precedence over rates.
+- If a dimension listed in `dimensionValues` is present with a value outside its permitted list, the result is unknown and names the dimension. Absence does not impose a value.
 - `required` lists the billed meters every priced activity must measure (input and output tokens for a model card). A billed meter that is not required and is absent counts as zero (cached input on a request that had none). A required meter that is absent makes the cost unknown: the source did not see it, which is not the same as zero.
 - At least one billed measurement present, every required meter present, and every present billed measurement has an applicable entry → `{ kind: 'priced', amounts: [{ amount: Σ quantity × unitPrice / per, currency, basis: card.basis, rateCard: { id, version } }] }`. Because `per` is a power of ten the amount is exact; pricing never rounds.
 - Otherwise (no billed measurement present, a required meter absent, or a present billed measurement with no applicable entry) → `{ kind: 'unknown', reason }` naming the meters. A partial price is never returned as if it were the whole cost.

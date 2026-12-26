@@ -147,6 +147,12 @@ export interface RateCard {
     readonly disjointGroup?: string;
     readonly requires?: MeterId;
   }[];
+  /** Measurements that cannot be priced by this card, with their reason. */
+  readonly unpriced?: readonly {
+    readonly meter: MeterId;
+    readonly reason: string;
+    readonly match?: Readonly<Record<string, string>>;
+  }[];
 }
 
 /** Test a dimensional constraint against a fact's dimensions. */
@@ -179,6 +185,7 @@ function parseCard(input: RateCard): RateCard {
       'subsets',
       'excludedMatches',
       'unpricedMeters',
+      'unpriced',
     ],
   );
   const {
@@ -194,6 +201,7 @@ function parseCard(input: RateCard): RateCard {
     subsets,
     excludedMatches,
     unpricedMeters,
+    unpriced,
   } = input;
   if (
     typeof version !== 'string' ||
@@ -201,6 +209,7 @@ function parseCard(input: RateCard): RateCard {
     currency.normalize('NFC') !== currency ||
     !Array.isArray(entries) ||
     !Array.isArray(required) ||
+    (unpriced !== undefined && !Array.isArray(unpriced)) ||
     Object.keys(entries).length !== entries.length ||
     Object.keys(required).length !== required.length
   )
@@ -243,6 +252,23 @@ function parseCard(input: RateCard): RateCard {
     ...(subsets === undefined ? {} : { subsets }),
     ...(excludedMatches === undefined ? {} : { excludedMatches }),
     ...(unpricedMeters === undefined ? {} : { unpricedMeters }),
+    ...(unpriced === undefined
+      ? {}
+      : {
+          unpriced: Object.freeze(
+            (unpriced as NonNullable<RateCard['unpriced']>).map((item) => {
+              shape(item, ['meter', 'reason'], ['match']);
+              if (typeof item.reason !== 'string' || !item.reason.trim())
+                throw new AccountingError('InvalidRateCard');
+              if (item.match !== undefined) checkDimensions(item.match);
+              return Object.freeze({
+                meter: meterId(item.meter),
+                reason: item.reason,
+                ...(item.match === undefined ? {} : { match: item.match }),
+              });
+            }),
+          ),
+        }),
   });
   checkCard(parsed);
   return parsed;
@@ -351,6 +377,13 @@ function checkCard(card: RateCard): void {
     if (!card.entries.some((e) => e.meter === required))
       throw new AccountingError('InvalidRateCard');
   }
+  for (const item of card.unpriced ?? []) {
+    if (
+      (!item.match || Object.keys(item.match).length === 0) &&
+      card.entries.some((entry) => entry.meter === item.meter)
+    )
+      throw new AccountingError('InvalidRateCard');
+  }
   for (let i = 0; i < card.entries.length; i++)
     for (let j = i + 1; j < card.entries.length; j++) {
       const a = card.entries[i];
@@ -431,12 +464,29 @@ export function selectCard(
   return applicable[0];
 }
 
-/** Price every billed measurement exactly or return an explicit unknown. */
-export function price(
+/** Capture and validate both pricing inputs before any selection or arithmetic. */
+export function capturePricing(
   activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
   card: RateCard,
-): Cost {
-  card = parseCard(snapshot(card));
+): {
+  activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>;
+  card: RateCard;
+} {
+  try {
+    card = parseCard(snapshot(card));
+  } catch (error) {
+    // Failures while reading a card describe configuration, not activity data.
+    if (
+      error instanceof AccountingError &&
+      error.code !== 'InvalidRateCard' &&
+      error.code !== 'AmbiguousRate'
+    )
+      throw new AccountingError('InvalidRateCard', {
+        causeCode: error.code,
+        causeDetails: error.details,
+      });
+    throw error;
+  }
   if (!activity || typeof activity !== 'object' || Array.isArray(activity))
     throw new AccountingError('InvalidActivity', { rule: 'activity' });
   const fields = ['measurements', 'dimensions', 'occurredAt'] as const;
@@ -468,6 +518,15 @@ export function price(
     (card.effectiveTo && activity.occurredAt >= card.effectiveTo)
   )
     throw new AccountingError('RateCardNotEffective');
+  return { activity, card };
+}
+
+/** Price every billed measurement exactly or return an explicit unknown. */
+export function price(
+  activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
+  card: RateCard,
+): Cost {
+  ({ activity, card } = capturePricing(activity, card));
   const dimensionText = Object.entries(activity.dimensions)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, value]) => `${key}=${value}`)
@@ -559,6 +618,16 @@ export function price(
         reason: `Invalid disjoint subsets ${siblings.map((item) => item.child).join(', ')} of ${subset.parent} with ${dimensionText}`,
       };
   }
+  const unavailable = card.unpriced?.find(
+    (item) =>
+      activity.measurements.some((q) => q.meter === item.meter) &&
+      matches(item.match ?? {}, activity.dimensions),
+  );
+  if (unavailable)
+    return {
+      kind: 'unknown',
+      reason: `${unavailable.meter}: ${unavailable.reason}`,
+    };
   const billed = activity.measurements.filter((q) =>
     card.entries.some((e) => e.meter === q.meter),
   );
