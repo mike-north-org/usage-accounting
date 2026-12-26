@@ -82,16 +82,15 @@ it('prints the report shown in the README from the sample transcript', () => {
       line.startsWith('cp '),
     );
     if (!copyCommand) throw new Error('README has no copy command');
-    const [program, ...args] = copyCommand.split(/\s+/);
-    if (!program) throw new Error('README has an empty copy command');
-    execFileSync(program, args, { cwd: checkout });
-    const [node, ...nodeArgs] = command.split(/\s+/);
-    expect(node).toBe('node');
-    const output = execFileSync(process.execPath, nodeArgs, {
-      cwd: checkout,
-      encoding: 'utf8',
-    });
-    const readme = readFileSync(join(root, 'README.md'), 'utf8');
+    const output = execFileSync(
+      'sh',
+      ['-c', `${cd.join(' ')} && ${copyCommand} && ${command}`],
+      {
+        cwd: fixture,
+        encoding: 'utf8',
+      },
+    );
+    const readme = readFileSync(join(checkout, 'README.md'), 'utf8');
     expect(readme).toContain('```text\n' + output + '```');
   } finally {
     rmSync(fixture, { recursive: true, force: true });
