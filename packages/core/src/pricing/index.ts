@@ -16,6 +16,7 @@ import type {
   MeterRegistry,
   Quantity,
   RateCardId,
+  UnknownQuantity,
 } from '../index.js';
 import { minorUnits } from './iso4217.js';
 
@@ -464,12 +465,39 @@ export function selectCard(
   return applicable[0];
 }
 
+/** The facts a price depends on. */
+export type PriceableActivity = Pick<
+  ActivityFacts,
+  'measurements' | 'unknownMeasurements' | 'dimensions' | 'occurredAt'
+>;
+
+/** Check meters whose quantity is unknown, none of them also measured. */
+function checkUnknownMeasurements(activity: PriceableActivity): void {
+  const unknown = activity.unknownMeasurements;
+  if (unknown === undefined) return;
+  const invalid = () =>
+    new AccountingError('InvalidActivity', { rule: 'unknown measurements' });
+  if (!Array.isArray(unknown) || unknown.length === 0) throw invalid();
+  const seen = new Set<MeterId>(activity.measurements.map((q) => q.meter));
+  for (const quantity of unknown as readonly UnknownQuantity[]) {
+    shape(quantity, ['meter', 'reason']);
+    meterId(quantity.meter);
+    if (
+      typeof quantity.reason !== 'string' ||
+      !quantity.reason ||
+      seen.has(quantity.meter)
+    )
+      throw invalid();
+    seen.add(quantity.meter);
+  }
+}
+
 /** Capture and validate both pricing inputs before any selection or arithmetic. */
 export function capturePricing(
-  activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
+  activity: PriceableActivity,
   card: RateCard,
 ): {
-  activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>;
+  activity: PriceableActivity;
   card: RateCard;
 } {
   try {
@@ -496,12 +524,22 @@ export function capturePricing(
       throw new AccountingError('InvalidActivity', { rule: 'activity' });
     return [key, snapshot(descriptor.value as unknown)] as const;
   });
-  activity = Object.freeze(Object.fromEntries(captured)) as Pick<
-    ActivityFacts,
-    'measurements' | 'dimensions' | 'occurredAt'
-  >;
+  // Callers pass whole facts, where an absent optional field may be undefined.
+  const unknown = Object.getOwnPropertyDescriptor(
+    activity,
+    'unknownMeasurements',
+  );
+  if (unknown && (!unknown.enumerable || !('value' in unknown)))
+    throw new AccountingError('InvalidActivity', { rule: 'activity' });
+  activity = Object.freeze({
+    ...Object.fromEntries(captured),
+    ...(unknown?.value === undefined
+      ? {}
+      : { unknownMeasurements: snapshot(unknown.value as unknown) }),
+  }) as PriceableActivity;
   checkDimensions(activity.dimensions);
   checkMeasurements(activity.measurements);
+  checkUnknownMeasurements(activity);
   activity = Object.freeze({
     ...activity,
     occurredAt: instant(activity.occurredAt),
@@ -522,15 +560,37 @@ export function capturePricing(
 }
 
 /** Price every billed measurement exactly or return an explicit unknown. */
-export function price(
-  activity: Pick<ActivityFacts, 'measurements' | 'dimensions' | 'occurredAt'>,
-  card: RateCard,
-): Cost {
+export function price(activity: PriceableActivity, card: RateCard): Cost {
   ({ activity, card } = capturePricing(activity, card));
   const dimensionText = Object.entries(activity.dimensions)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, value]) => `${key}=${value}`)
     .join(', ');
+  const measured = (meter: MeterId) =>
+    activity.measurements.some((q) => q.meter === meter);
+  // A charge that depends on an unseen quantity is unknown, never a lower price.
+  const unseen = (activity.unknownMeasurements ?? []).filter(
+    ({ meter }) =>
+      card.entries.some((entry) => entry.meter === meter) ||
+      card.unpricedMeters?.includes(meter) ||
+      // An unseen part shows that its whole, and any companion rate, applied.
+      card.subsets?.some(
+        ({ child, parent, requires }) =>
+          child === meter &&
+          ((requires !== undefined && !measured(requires)) ||
+            !measured(parent)),
+      ) ||
+      card.unpriced?.some(
+        (item) =>
+          item.meter === meter &&
+          matches(item.match ?? {}, activity.dimensions),
+      ),
+  );
+  if (unseen.length)
+    return {
+      kind: 'unknown',
+      reason: `Unknown quantity of ${unseen.map((q) => `${q.meter} (${q.reason})`).join(', ')}`,
+    };
   const unpriced = activity.measurements.filter((quantity) =>
     card.unpricedMeters?.includes(quantity.meter),
   );

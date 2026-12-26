@@ -10,6 +10,8 @@ import type { LineView } from './books.js';
 export interface Totals {
   lines: number;
   quantities: Array<{ meter: MeterId; value: Decimal }>;
+  /** Lines per meter whose quantity is unknown; that meter's sum is a lower bound. */
+  unknownQuantities: Array<{ meter: MeterId; lines: number }>;
   money: Array<{
     currency: string;
     basis: 'reported' | 'estimate' | 'list' | 'included';
@@ -101,6 +103,7 @@ function empty(): Totals {
   return {
     lines: 0,
     quantities: [],
+    unknownQuantities: [],
     money: [],
     draws: [],
     unknownCost: 0,
@@ -113,6 +116,13 @@ function add(total: Totals, line: LineView): void {
     const existing = total.quantities.find((item) => item.meter === q.meter);
     if (existing) existing.value = existing.value.add(q.value);
     else total.quantities.push({ meter: q.meter, value: q.value });
+  }
+  for (const { meter } of line.facts.unknownMeasurements ?? []) {
+    const existing = total.unknownQuantities.find(
+      (item) => item.meter === meter,
+    );
+    if (existing) existing.lines++;
+    else total.unknownQuantities.push({ meter, lines: 1 });
   }
   if (line.facts.cost.kind === 'unknown') total.unknownCost++;
   else
@@ -147,6 +157,7 @@ function add(total: Totals, line: LineView): void {
 function sortTotals(total: Totals): void {
   const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
   total.quantities.sort((a, b) => compare(a.meter, b.meter));
+  total.unknownQuantities.sort((a, b) => compare(a.meter, b.meter));
   total.money.sort(
     (a, b) => compare(a.currency, b.currency) || compare(a.basis, b.basis),
   );

@@ -16,7 +16,7 @@ import type {
   SourceId,
 } from './ids.js';
 import type { Instant } from './instant.js';
-import type { Quantity } from './meters.js';
+import type { Quantity, UnknownQuantity } from './meters.js';
 
 /** A reference to evidence retained outside the accounting books. */
 export interface EvidenceRef {
@@ -49,6 +49,8 @@ export interface ActivityFacts {
   readonly occurredAt: Instant;
   readonly evidence: readonly EvidenceRef[];
   readonly measurements: readonly Quantity[];
+  /** Meters that apply but could not be observed. Absent when there are none. */
+  readonly unknownMeasurements?: readonly UnknownQuantity[];
   readonly dimensions: Readonly<Record<string, string>>;
   readonly cost: Cost;
   readonly funding: Funding;
@@ -340,6 +342,7 @@ export function decodeRecord(input: unknown): LedgerRecord {
       'occurredAt',
       'evidence',
       'measurements',
+      'unknownMeasurements',
       'dimensions',
       'cost',
       'funding',
@@ -349,6 +352,11 @@ export function decodeRecord(input: unknown): LedgerRecord {
       rejectExtra(evidence, ['source', 'ref']);
     for (const quantity of facts.measurements)
       rejectExtra(quantity, ['meter', 'value']);
+    if (facts.unknownMeasurements !== undefined) {
+      rejectMalformedArray(facts.unknownMeasurements);
+      for (const quantity of facts.unknownMeasurements)
+        rejectExtra(quantity, ['meter', 'reason']);
+    }
     rejectExtra(
       facts.cost,
       facts.cost.kind === 'priced' ? ['kind', 'amounts'] : ['kind', 'reason'],
@@ -415,6 +423,9 @@ export function decodeRecord(input: unknown): LedgerRecord {
           maxScale: quantity.value.scale,
         });
     }
+    for (const { meter } of result.facts.unknownMeasurements ?? [])
+      if (!meters.get(meter))
+        meters.register({ id: meter, unit: '', maxScale: 0 });
     validateFacts(result.facts, meters);
     if (
       result.revision === 0 &&

@@ -1,6 +1,11 @@
 /** List pricing covers the shared vocabulary without dropping measurements. */
 import { expect, it } from 'vitest';
-import { Decimal, instant, MeterRegistry } from '@usage-accounting/core';
+import {
+  Decimal,
+  instant,
+  meterId,
+  MeterRegistry,
+} from '@usage-accounting/core';
 import {
   price as corePrice,
   selectCard,
@@ -750,4 +755,29 @@ it('prices the published long-context rates for the general coding entry', () =>
   expect(result.kind).toBe('priced');
   if (result.kind === 'priced')
     expect(result.amounts[0]?.amount.toString()).toBe('0.01275');
+});
+
+// pricing.md section 3: an unseen quantity must not yield a lower price.
+it('does not price around an unknown quantity', () => {
+  const activity = {
+    occurredAt: instant('2026-12-19T12:00:00Z'),
+    dimensions: { vendor: 'openai', model: 'gpt-5.4' },
+    measurements: [
+      { meter: names.input, value: Decimal.parse('1000') },
+      { meter: names.output, value: Decimal.parse('300') },
+    ],
+  };
+  expect(price(activity).kind).toBe('priced');
+  const unmentioned = meterId('source-a:unmentioned');
+  for (const meter of [names.cacheRead, names.webFetch, unmentioned]) {
+    const result = price({
+      ...activity,
+      unknownMeasurements: [{ meter, reason: 'not logged' }],
+    });
+    expect(result.kind).toBe('unknown');
+    if (result.kind === 'unknown') {
+      expect(result.reason).toContain(meter);
+      expect(result.reason).toContain('not logged');
+    }
+  }
 });

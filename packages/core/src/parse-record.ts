@@ -15,6 +15,7 @@ type Shape = {
 };
 const evidence = { source: 'value', ref: 'value' } as const;
 const quantity = { meter: 'value', value: 'value' } as const;
+const unknownQuantity = { meter: 'value', reason: 'value' } as const;
 const price = {
   amount: 'value',
   currency: 'value',
@@ -26,6 +27,7 @@ const facts = {
   occurredAt: 'value',
   evidence: [evidence],
   measurements: [quantity],
+  unknownMeasurements: [unknownQuantity],
   dimensions: 'dimensions',
   cost: { kind: 'value', reason: 'value', amounts: [price] },
   funding: { kind: 'value', reason: 'value', draws: [draw] },
@@ -159,6 +161,9 @@ export function parseLedgerRecord(value: unknown): LedgerRecord {
             maxScale: quantity.value.scale,
           });
       }
+      for (const { meter } of input.facts.unknownMeasurements ?? [])
+        if (!meters.get(meter))
+          meters.register({ id: meter, unit: '', maxScale: 0 });
       validateFacts(input.facts, meters);
     }
     const record = decodeRecord(encodeCapturedRecord(input));
