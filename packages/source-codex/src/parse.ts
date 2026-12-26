@@ -11,8 +11,8 @@ export type ParseResult =
   | {
       readonly kind: 'record';
       readonly input: RecordInput;
-      /** Attribution fields the rollout carried but no hint could represent. */
-      readonly omittedHints: readonly string[];
+      /** Labels the rollout carried whose values are not usable, by name. */
+      readonly omitted: readonly string[];
     }
   | { readonly kind: 'skip'; readonly reason: string };
 
@@ -22,7 +22,8 @@ type Row = Record<string, unknown>;
 interface Header {
   readonly thread: string;
   readonly session: unknown;
-  readonly vendor: string | undefined;
+  readonly provider: unknown;
+  readonly forked: boolean;
   readonly attribution: readonly { kind: string; value: string }[];
   readonly omitted: readonly string[];
 }
@@ -52,12 +53,17 @@ function identifier(value: unknown): value is string {
   );
 }
 
+/** Gateways issue long opaque response IDs, so only free text is excluded. */
+function responseId(value: unknown): value is string {
+  return typeof value === 'string' && /^[\x21-\x7e]{1,1024}$/.test(value);
+}
+
 /** Model names may also be qualified by a provider path. */
 function modelName(value: unknown): value is string {
   return (
     typeof value === 'string' &&
     value.length <= 128 &&
-    /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(value)
+    /^@?[A-Za-z0-9][A-Za-z0-9._:/@-]*$/.test(value)
   );
 }
 
@@ -108,9 +114,8 @@ function parseHeader(payload: Row | undefined): Header | undefined {
   return {
     thread: payload.id,
     session: payload.session_id ?? payload.id,
-    vendor: identifier(payload.model_provider)
-      ? payload.model_provider
-      : undefined,
+    provider: payload.model_provider,
+    forked: typeof payload.forked_from_id === 'string',
     attribution,
     omitted,
   };
@@ -161,18 +166,24 @@ function parseUsage(
   row: Row,
   payload: Row,
   header: Header,
+  provider: unknown,
 ): ParseResult {
   if (payload.response_id === undefined || payload.thread_id === undefined)
     return skip('missing-native-id');
-  if (!identifier(payload.response_id) || !identifier(payload.thread_id))
+  if (!responseId(payload.response_id) || !identifier(payload.thread_id))
     return skip('unsafe-identifier');
   // A fork can begin with its parent's rows; the parent's own rollout has them.
   if (payload.thread_id !== header.thread) return skip('inherited-record');
   const session = payload.session_id ?? header.session;
   if (!identifier(session)) return skip('unsafe-identifier');
-  const model = payload.model ?? undefined;
-  if (model !== undefined && !modelName(model))
-    return skip('unsafe-identifier');
+  // Losing a label is better than losing the usage it describes.
+  const omitted = [...header.omitted];
+  const labels: Record<string, string> = {};
+  if (identifier(provider)) labels[dimensions.vendor] = provider;
+  else if (provider !== undefined && provider !== null) omitted.push('vendor');
+  if (modelName(payload.model)) labels[dimensions.model] = payload.model;
+  else if (payload.model !== undefined && payload.model !== null)
+    omitted.push('model');
   let at: Instant;
   try {
     at = instant(row.timestamp as string);
@@ -191,7 +202,7 @@ function parseUsage(
     .join('/');
   return {
     kind: 'record',
-    omittedHints: header.omitted,
+    omitted,
     input: {
       id: activityId(`codex:${local}`),
       hints: [
@@ -213,12 +224,7 @@ function parseUsage(
           meter,
           value: Decimal.parse(String(value)),
         })),
-        dimensions: {
-          ...(header.vendor === undefined
-            ? {}
-            : { [dimensions.vendor]: header.vendor }),
-          ...(model === undefined ? {} : { [dimensions.model]: model }),
-        },
+        dimensions: labels,
         cost: { kind: 'unknown', reason: 'not priced by source' },
         funding: { kind: 'unknown', reason: 'not observed' },
         evidence: [{ source: SOURCE, ref: local }],
@@ -226,6 +232,14 @@ function parseUsage(
       },
     },
   };
+}
+
+/** Input plus output, loosely: this only detects usage no record explains. */
+function spent(usage: unknown): number | undefined {
+  const { input_tokens: input, output_tokens: output } = object(usage) ?? {};
+  return typeof input === 'number' && typeof output === 'number'
+    ? input + output
+    : undefined;
 }
 
 /**
@@ -236,7 +250,10 @@ function parseUsage(
 export function createRolloutParser(): (line: string) => ParseResult {
   let header: Header | undefined;
   let headerSeen = false;
-  let perResponse = false;
+  let provider: unknown;
+  // The running counter's last value, and the records seen since then.
+  let counter = 0;
+  let explained = 0;
   return (line) => {
     let value: unknown;
     try {
@@ -251,24 +268,37 @@ export function createRolloutParser(): (line: string) => ParseResult {
       if (headerSeen) return skip('context-record');
       headerSeen = true;
       header = parseHeader(payload);
+      provider = header?.provider;
       return skip(header ? 'context-record' : 'malformed-context');
     }
     if (row.type === 'token_usage_record') {
       if (!payload) return skip('malformed-record');
+      // Skipped records count too: their own skip already shows them.
+      explained += spent(payload.usage) ?? 0;
       if (!header) return skip('missing-session');
-      if (payload.thread_id === header.thread) perResponse = true;
-      return parseUsage(line, row, payload, header);
+      return parseUsage(line, row, payload, header, provider);
     }
-    if (row.type === 'event_msg') {
-      // Usage seen only as a running counter cannot be tied to a response.
-      if (
-        payload?.type === 'token_count' &&
-        object(payload.info) &&
-        !perResponse
-      )
-        return skip('cumulative-usage');
-      if (payload?.type === 'raw_response_completed' && payload.guardian)
-        return skip('guardian-usage');
+    if (row.type !== 'event_msg' || !payload) return skip('unsupported-type');
+    if (payload.type === 'token_count' && object(payload.info)) {
+      // A record is written before the counter that includes it. Growth beyond
+      // the records is usage that cannot be tied to a response.
+      const total = spent(object(payload.info)?.total_token_usage);
+      const covered = total !== undefined && total - counter <= explained;
+      counter = total ?? counter;
+      explained = 0;
+      return skip(covered ? 'unsupported-type' : 'cumulative-usage');
+    }
+    if (payload.type === 'raw_response_completed' && object(payload.guardian))
+      return skip('guardian-usage');
+    if (payload.type === 'thread_settings_applied' && header) {
+      // Resuming can change the provider. A fork also holds its parent's rows.
+      const own =
+        payload.thread_id === undefined || payload.thread_id === null
+          ? !header.forked
+          : payload.thread_id === header.thread;
+      const settings = object(payload.thread_settings);
+      if (own && settings) provider = settings.model_provider_id;
+      return skip('context-record');
     }
     return skip('unsupported-type');
   };

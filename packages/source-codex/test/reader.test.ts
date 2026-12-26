@@ -31,7 +31,7 @@ function observation(line: string) {
 it('totals per-response usage, not the running counter', async () => {
   const { source, totals } = fixture();
   const summary = await readLines(
-    [header(), usage('resp_1'), counter(500), usage('resp_2'), counter(900)],
+    [header(), usage('resp_1'), counter(130), usage('resp_2'), counter(260)],
     source,
   );
   expect(summary).toEqual({
@@ -39,7 +39,7 @@ it('totals per-response usage, not the running counter', async () => {
     superseded: 0,
     conflictingHints: 0,
     conflictingActivities: [],
-    omittedHints: {},
+    omitted: {},
     skipped: { 'context-record': 1, 'unsupported-type': 2 },
   });
   expect(await totals()).toEqual({
@@ -124,6 +124,28 @@ it('settles disagreeing copies on the same facts in every read order', async () 
     for (const line of lines) await readLines([header(), line], source);
     return (await source.line(activityId('codex:thread-a/resp_1')))?.facts;
   };
+  // Copies that differ in one quantity or label only, against the first.
+  const pairs = [
+    { counts: { reasoning_output_tokens: 6 } },
+    { counts: { cache_write_input_tokens: 11 } },
+    { counts: { cached_input_tokens: 51 } },
+    { payload: { model: 'model-b' } },
+    { provider: 'vendor-b' },
+  ].map(({ counts, payload, provider }) => [
+    [header(), usage('resp_1')],
+    [
+      header(provider ? { model_provider: provider } : {}),
+      usage('resp_1', payload, counts),
+    ],
+  ]);
+  for (const [a = [], b = []] of pairs) {
+    const outcome = async (...rollouts: string[][]) => {
+      const { source } = fixture();
+      for (const rollout of rollouts) await readLines(rollout, source);
+      return (await source.line(activityId('codex:thread-a/resp_1')))?.facts;
+    };
+    expect(await outcome(a, b)).toEqual(await outcome(b, a));
+  }
   for (const size of [5, 6]) {
     const pool = copies.slice(0, size);
     const expected = await facts(pool);

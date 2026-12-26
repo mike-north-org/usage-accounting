@@ -28,8 +28,8 @@ export interface ReadSummary {
   conflictingHints: number;
   /** The lines those conflicts concern, for the composer to reassign. */
   conflictingActivities: string[];
-  /** Observations recorded without an attribution field, by field. */
-  omittedHints: Record<string, number>;
+  /** Labels left out of recorded observations as unusable, by name. */
+  omitted: Record<string, number>;
   /** Rows that yielded no observation, by reason. */
   skipped: Record<string, number>;
 }
@@ -56,7 +56,7 @@ function emptySummary(): ReadSummary {
     superseded: 0,
     conflictingHints: 0,
     conflictingActivities: [],
-    omittedHints: {},
+    omitted: {},
     skipped: {},
   };
 }
@@ -193,7 +193,7 @@ async function readInto(
       count(summary.skipped, parsed.reason);
       continue;
     }
-    for (const field of parsed.omittedHints) count(summary.omittedHints, field);
+    for (const label of parsed.omitted) count(summary.omitted, label);
     await reconcile(parsed.input, source, summary);
   }
 }

@@ -6,11 +6,13 @@ Use `registerMeters` on your meter registry, then `readRoot(directory, sink)`, `
 
 Rows that yield no usage are counted in `skipped` by reason. These reasons mean usage may be missing from the totals:
 
-- `cumulative-usage`: a running counter with no per-response record before it. Older Codex versions wrote only this counter, which does not say which response or model used the tokens. A fork can also begin with such rows.
+- `cumulative-usage`: the running token counter grew by more than the per-response records before it explain. Older Codex versions wrote only this counter, which does not say which response or model used the tokens. A fork that starts from its parent's counter is also counted here once, although nothing is missing.
 - `inherited-record`: a fork's copy of its parent's usage. It is counted from the parent's own rollout, so read that one too.
 - `guardian-usage`: usage by an automatic reviewer, noted in the rollout it reviewed.
 - `invalid-usage`, `malformed-json`, `malformed-record`, `malformed-context`, `missing-session`, `missing-native-id`, `unsafe-identifier` and `unsupported-evidence`: rows the reader could not interpret or lines it did not write.
 
-`unsupported-type` and `context-record` are normal. `omittedHints` counts usage recorded without a project, branch or commit because the value was not a usable one.
+`unsupported-type` and `context-record` are normal. `omitted` counts usage recorded without a project, branch, commit, vendor or model because its value was not a usable one. `conflictingHints` counts copies of a response that disagree about when or where it happened; it would also reveal a provider that reuses response IDs within a thread, in which case only the larger usage is kept.
+
+Codex keeps active threads in `sessions` and archived ones in `archived_sessions`, side by side in its home directory. Read both for full coverage. Codex can also drop rows of rolled-back turns when it rewrites an old rollout, and usage it dropped before a read cannot be recovered.
 
 This package is pre-release.

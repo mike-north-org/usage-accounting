@@ -80,15 +80,23 @@ it('keeps usage whose model or vendor is not recorded, without guessing', () => 
   expect(result.input.facts.dimensions).toEqual({});
 });
 
-it('keeps usage and names the attribution fields it cannot represent', () => {
+it('keeps usage and names the labels it cannot represent', () => {
   const result = recorded(
     header({
       cwd: 'relative/path',
       git: { branch: 'two words', commit_hash: 'not-a-hash' },
+      model_provider: 'my gateway',
     }),
-    usage('resp_1'),
+    usage('resp_1', { model: 'two words' }),
   );
-  expect(result.omittedHints).toEqual(['project', 'branch', 'commit']);
+  expect(result.omitted).toEqual([
+    'project',
+    'branch',
+    'commit',
+    'vendor',
+    'model',
+  ]);
+  expect(result.input.facts.dimensions).toEqual({});
   expect(result.input.hints.map((hint) => hint.kind)).toEqual([
     'codex:session',
   ]);
@@ -102,6 +110,61 @@ it.each(['/work/My Project (2)', 'C:\\work\\example', '/work/é+@'])(
     ).toMatchObject({ kind: 'codex:project', value: cwd });
   },
 );
+
+/** The event Codex writes when a thread's effective settings change. */
+const settings = (provider: string, thread?: string) =>
+  JSON.stringify({
+    type: 'event_msg',
+    payload: {
+      type: 'thread_settings_applied',
+      thread_id: thread,
+      thread_settings: { model_provider_id: provider },
+    },
+  });
+
+it.each([
+  ['its own settings', header(), settings('vendor-b', 'thread-a'), 'vendor-b'],
+  ['unowned settings', header(), settings('vendor-b'), 'vendor-b'],
+  [
+    'a parent’s settings',
+    header({ forked_from_id: 'thread-parent' }),
+    settings('vendor-b', 'thread-parent'),
+    'vendor-a',
+  ],
+  [
+    'unowned settings in a fork',
+    header({ forked_from_id: 'thread-parent' }),
+    settings('vendor-b'),
+    'vendor-a',
+  ],
+])('takes the vendor in effect after %s', (_name, first, event, vendor) => {
+  expect(
+    recorded(first, event, usage('resp_1')).input.facts.dimensions.vendor,
+  ).toBe(vendor);
+});
+
+it.each(['resp_abc+/=', `resp_${'a'.repeat(600)}`])(
+  'accepts an opaque gateway response ID',
+  (id) => {
+    expect(recorded(header(), usage(id)).input.id).toBe(
+      `codex:thread-a/${encodeURIComponent(id)}`,
+    );
+  },
+);
+
+it('takes the session from the row, or from an older header', () => {
+  const session = (...lines: string[]) =>
+    recorded(...lines).input.hints[0]?.value;
+  expect(session(header(), usage('resp_1', { session_id: 'root' }))).toBe(
+    'root',
+  );
+  expect(
+    session(
+      header({ session_id: undefined }),
+      usage('resp_1', { session_id: undefined }),
+    ),
+  ).toBe('thread-a');
+});
 
 it('takes attribution from the first header only', () => {
   const result = recorded(
@@ -132,10 +195,26 @@ it.each([
     [header(), usage('resp_1', { response_id: undefined })],
   ],
   ['unsafe-identifier', [header(), usage('two words')]],
-  ['unsafe-identifier', [header(), usage('resp_1', { model: 'two words' })]],
   ['malformed-record', [header(), usage('resp_1', {}, {}, 'yesterday')]],
   ['cumulative-usage', [header(), counter(100)]],
-  ['unsupported-type', [header(), usage('resp_1'), counter(100)]],
+  ['unsupported-type', [header(), usage('resp_1'), counter(130)]],
+  // The counter grew by more than the record before it: 131 against 130.
+  ['cumulative-usage', [header(), usage('resp_1'), counter(131)]],
+  // A record explains only the growth that follows it, not later growth.
+  ['cumulative-usage', [header(), usage('resp_1'), counter(130), counter(260)]],
+  ['unsupported-type', [header(), counter(100), counter(100)]],
+  [
+    'unsupported-type',
+    [header(), '{"type":"event_msg","payload":{"type":"token_count"}}'],
+  ],
+  // An ordinary completed response is not a reviewer's.
+  [
+    'unsupported-type',
+    [
+      header(),
+      '{"type":"event_msg","payload":{"type":"raw_response_completed","guardian":null}}',
+    ],
+  ],
   [
     'guardian-usage',
     [

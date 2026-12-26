@@ -179,10 +179,12 @@ contradict these relationships are skipped as `invalid-usage`. A rollout
 reports zero cache writes when the provider reports none, so a zero is omitted
 rather than recorded as a measurement.
 
-The `vendor` dimension is the header's `model_provider`, which may name a
-gateway rather than the model's vendor, and `model` is the row's own. Either is
-omitted, never guessed, when the rollout does not supply it. Usage without
-them is still recorded.
+The `model` dimension is the row's own. The `vendor` dimension is the provider
+in effect: the header's `model_provider`, until a `thread_settings_applied`
+event of this thread names another in `model_provider_id`, as resuming on
+another provider does. It may name a gateway rather than the model's vendor.
+Either is omitted, never guessed, when the rollout does not supply a usable
+value. Usage without them is still recorded.
 
 A file is read whole and in order. Its first `session_meta` row is its header.
 A fork can embed its parent's header and rows: later headers are ignored, and a
@@ -195,8 +197,9 @@ and `codex:commit`, from the header, all at the response's time. They describe
 where the thread started; later changes of directory or branch are not
 followed. A project is an absolute path without control characters, a branch
 satisfies `git check-ref-format`, and a commit is a full hash. A value that
-does not is omitted and counted by field in `omittedHints`, because losing
-attribution is better than losing usage.
+does not is omitted, because losing a label is better than losing usage. Values
+present but omitted, including vendor and model, are counted by name in
+`omitted`.
 
 Copies of a record normally agree. When they do not, the greater is effective,
 comparing total tokens, output, reasoning, cache writes, cache reads, event
@@ -204,12 +207,14 @@ time, model and vendor in that order, quantities numerically and the rest
 lexically. A line whose evidence is not this reader's for the same activity is
 skipped as `unsupported-evidence`.
 
-Two forms of usage are visible but not recorded. A `token_count` event with
-usage and no earlier per-response record of the thread is counted as
-`cumulative-usage`: older versions wrote only that counter, which identifies
-neither response nor model. Usage of an automatic reviewer noted in the
-reviewed thread is counted as `guardian-usage`. Both may repeat usage recorded
-from another rollout, so they mark a possible gap, not its size.
+Two forms of usage are visible but not recorded. A `token_count` event is
+counted as `cumulative-usage` when its cumulative input plus output grew since
+the previous such event by more than the per-response records between them.
+Older versions wrote only that counter, and current ones can add usage to it
+without a record; it identifies neither response nor model. Usage of an
+automatic reviewer noted in the reviewed thread is counted as `guardian-usage`.
+Both may repeat usage recorded from another rollout, so they mark a possible
+gap, not its size.
 
 ## 4. GitHub Actions workflow jobs
 
