@@ -170,6 +170,7 @@ function parseUsage(
   payload: Row,
   header: Header,
   provider: unknown,
+  model: unknown,
 ): ParseResult {
   if (payload.response_id === undefined || payload.thread_id === undefined)
     return skip('missing-native-id');
@@ -184,9 +185,8 @@ function parseUsage(
   const labels: Record<string, string> = {};
   if (identifier(provider)) labels[dimensions.vendor] = provider;
   else if (provider !== undefined && provider !== null) omitted.push('vendor');
-  if (modelName(payload.model)) labels[dimensions.model] = payload.model;
-  else if (payload.model !== undefined && payload.model !== null)
-    omitted.push('model');
+  if (modelName(model)) labels[dimensions.model] = model;
+  else if (model !== undefined && model !== null) omitted.push('model');
   let at: Instant;
   try {
     at = instant(row.timestamp as string);
@@ -254,6 +254,8 @@ export function createRolloutParser(): (line: string) => ParseResult {
   let header: Header | undefined;
   let headerSeen = false;
   let provider: unknown;
+  // Context is scoped by turn and retained even when its model is unusable.
+  const models = new Map<string, unknown>();
   // The running counter's last value, and the records seen since then.
   let counter = 0;
   let explained = 0;
@@ -274,12 +276,22 @@ export function createRolloutParser(): (line: string) => ParseResult {
       provider = header?.provider;
       return skip(header ? 'context-record' : 'malformed-context');
     }
+    if (row.type === 'turn_context') {
+      if (typeof payload?.turn_id === 'string' && payload.turn_id.length > 0)
+        models.set(payload.turn_id, payload.model);
+      return skip('context-record');
+    }
     if (row.type === 'token_usage_record') {
       if (!payload) return skip('malformed-record');
       // Skipped records count too: their own skip already shows them.
       explained += spent(payload.usage) ?? 0;
       if (!header) return skip('missing-session');
-      return parseUsage(line, row, payload, header, provider);
+      const model =
+        payload.model ??
+        (typeof payload.turn_id === 'string'
+          ? models.get(payload.turn_id)
+          : undefined);
+      return parseUsage(line, row, payload, header, provider, model);
     }
     if (row.type !== 'event_msg' || !payload) return skip('unsupported-type');
     if (payload.type === 'token_count' && object(payload.info)) {

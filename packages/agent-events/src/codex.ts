@@ -81,6 +81,8 @@ export function createCodexLineParser(): LineParser {
   let headerSeen = false;
   // Undefined until a header or settings row names it; null once it is ambiguous.
   let provider: string | undefined | null;
+  // Each turn retains its latest context, including an unusable model.
+  const models = new Map<string, unknown>();
   return (line) => {
     if (line.trim() === '') return { kind: 'ignored', reason: 'blank' };
     let value: unknown;
@@ -103,6 +105,11 @@ export function createCodexLineParser(): LineParser {
       current = parsed;
       provider = providerOf(payload.model_provider);
       return { kind: 'ignored', reason: 'session_meta' };
+    }
+    if (row.type === 'turn_context') {
+      if (typeof payload?.turn_id === 'string' && payload.turn_id.length > 0)
+        models.set(payload.turn_id, payload.model);
+      return { kind: 'ignored', reason: 'turn_context' };
     }
     if (
       current &&
@@ -152,7 +159,12 @@ export function createCodexLineParser(): LineParser {
         return skipped('missing-thread');
       if (payload.thread_id !== current.thread)
         return skipped('inherited-record');
-      if (payload.model === undefined || payload.model === null)
+      const model =
+        payload.model ??
+        (typeof payload.turn_id === 'string'
+          ? models.get(payload.turn_id)
+          : undefined);
+      if (model === undefined || model === null)
         return skipped('missing-model');
       if (typeof provider !== 'string') return skipped('unknown-provider');
       const usage = asObject(payload.usage);
@@ -171,7 +183,7 @@ export function createCodexLineParser(): LineParser {
         (reasoning ?? 0) > (output ?? 0)
       )
         return skipped('invalid-usage');
-      if (!isNativeId(payload.response_id) || !isModelName(payload.model))
+      if (!isNativeId(payload.response_id) || !isModelName(model))
         return skipped('unsafe-identifier');
       const event: UnidentifiedEvent = {
         schema: SCHEMA,
@@ -182,7 +194,7 @@ export function createCodexLineParser(): LineParser {
         response: {
           id: payload.response_id,
           vendor: provider,
-          model: payload.model,
+          model,
           stopReason: null,
           complete: true,
         },
