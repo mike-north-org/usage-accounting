@@ -2,7 +2,23 @@
 
 Reads local Codex CLI rollouts (`.jsonl` and compressed `.jsonl.zst`) into unpriced activities, one per model response: token counts by class, vendor, model and event time, with session, project, branch and commit attribution hints. It never copies conversation content. A truncated or undecodable compressed file is an error, not a shorter rollout. The working directory, branch and commit are those the session started with, and are kept only as attribution hints.
 
-Use `registerMeters` on your meter registry, then `readRoot(directory, sink)`, `readFile(path, sink)` or `readLines(lines, sink)` with a source handle from `books.source(...)`, where the handle owns source `codex:session-log` and namespace `codex`. Each file is one rollout and is read from its start. Pricing is the composer's job; see the root README.
+## Resources measured
+
+| Resource                                                       | Unit   |
+| -------------------------------------------------------------- | ------ |
+| Input, cache-read, cache-creation, output and reasoning tokens | tokens |
+
+The first three are disjoint parts of the input. Reasoning tokens are part of the output count; do not add them to it. These are recorded and reported with or without prices. The reader does not measure time yet.
+
+## Pricing
+
+The reader prices nothing. Which of these meters have a price depends on the rate card the composer applies.
+
+## Use
+
+Use `registerMeters` on your meter registry, then `readRoot(directory, sink)`, `readFile(path, sink)` or `readLines(lines, sink)` with a source handle from `books.source(...)`, where the handle owns source `codex:session-log` and namespace `codex`. Each file is one rollout and is read from its start. See the root README for a complete composer.
+
+## Coverage
 
 Rows that yield no usage are counted in `skipped` by reason. These reasons mean usage may be missing from the totals:
 

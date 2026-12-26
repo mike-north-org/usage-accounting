@@ -2,6 +2,8 @@
 
 TypeScript libraries that observe metered usage and keep the books for it: what was consumed, against which meter, by which cost object, from which source of funding, and what it cost.
 
+The books count any resource: tokens, time, requests. Money is an optional view on top. Without a rate card you still get every quantity per task, per meter and per dimension.
+
 The goal of the first usable version (v0.1) is the total cost of each piece of development work: coding-agent usage and CI jobs, priced at list price, per task.
 
 ## What the libraries do, and what they do not
@@ -64,6 +66,7 @@ A composer is the application code that wires the libraries together for your se
 | [`@usage-accounting/core`](packages/core)                                     | Books, ledgers, cost objects, reports, and generic pricing (`./pricing`) |
 | [`@usage-accounting/source-claude-code`](packages/source-claude-code)         | Reads local Claude Code transcripts                                      |
 | [`@usage-accounting/source-codex`](packages/source-codex)                     | Reads local Codex CLI rollouts                                           |
+| [`@usage-accounting/source-claude-projects`](packages/source-claude-projects) | Reads usage reports copied from Claude projects, as rounded ranges       |
 | [`@usage-accounting/source-github-actions`](packages/source-github-actions)   | Reads a repository's GitHub Actions jobs                                 |
 | [`@usage-accounting/vocabulary-model-usage`](packages/vocabulary-model-usage) | Shared meter IDs and dimension keys for model usage                      |
 | [`@usage-accounting/vocabulary-ci`](packages/vocabulary-ci)                   | Shared meter IDs and dimension keys for CI                               |
