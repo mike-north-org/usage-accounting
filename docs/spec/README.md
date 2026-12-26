@@ -7,7 +7,7 @@ This folder is the source of truth for what the usage-accounting libraries promi
 | [domain.md](domain.md)             | Purpose, the axes the packages are split along, concepts and who owns them, system-wide invariants                                              | Proposed                   |
 | [core.md](core.md)                 | `@usage-accounting/core`: ids, numbers, meters, activities, corrections, assignments, suspense, ledgers, identity, cost objects, reporting cuts | Proposed (section 9 Draft) |
 | [pricing.md](pricing.md)           | `@usage-accounting/core/pricing`: rate cards, derived meters, presentation rounding                                                             | Proposed                   |
-| [funding.md](funding.md)           | `@usage-accounting/core/funding`: pools, windows, readings, grants, pool events, split inference                                                | Draft                      |
+| [funding.md](funding.md)           | `@usage-accounting/core/funding`: pools, windows, grants, resets, readings, payer arrangements, draws worked out when read                      | Proposed                   |
 | [agent-events.md](agent-events.md) | Parsed agent events: a provisional event contract between agent log parsers and accounting, the Claude Code parser and the accounting consumer  | Proposed (provisional)     |
 | [decisions.md](decisions.md)       | Decisions these specs rely on, with status                                                                                                      | Living                     |
 
